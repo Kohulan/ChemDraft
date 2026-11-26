@@ -1,0 +1,220 @@
+// Clean Up 2D after a Spin 3D flatten (1.2.4). The polygon-and-tree layout used to place each
+// chain atom around its incoming bond as the OLD drawing had it, while putting it in the NEW
+// layout. After a flatten the drawn bonds point anywhere, so a child could fold back onto the
+// ring: aspirin's acetyl landed on the ring (3-8 px), R-ibuprofen's carboxyl carbon on a ring
+// carbon. Even in a consistent frame, two ortho chains could pick zigzags that meet on one
+// lattice point. These tests flatten the way the Spin 3D command does (`flattenSpunMolecule`
+// with the app's perceivers), run Clean Up as MainWindow does (with the stereo guard), and
+// check the geometry and what the app writes for the molecule.
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { insertSmilesMolecule, moleculeSmiles, nativeSingleBondGraphMetadata, pastedStructureDepictionFromMolfile, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS, evaluateLayoutGeometry } from "@chemdraft/layout-engine";
+import * as ocl from "@chemdraft/ocl-adapter";
+import { generateSmiles2DMolfile, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
+import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
+import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
+import * as w from "./documentWorkflow";
+import { PRESERVE_CHEMISTRY, policyChemistryRefusals } from "./commitChemistryGuard";
+import type { CleanUpStereoRefusal } from "./cleanUpStereoGuard";
+import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
+
+vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
+beforeAll(async () => { installRealRdkitModuleLoader(); await ocl.ensureOclResources(); });
+afterAll(() => resetRdkitForTesting());
+
+const ASPIRIN_CARBOXYLATE = "CC(=O)Oc1ccccc1C(=O)[O-]";
+const ASPIRIN = "CC(=O)Oc1ccccc1C(=O)O";
+const R_IBUPROFEN = "[C@H](C)(C(=O)O)c1ccc(CC(C)C)cc1";
+const VIEWS = 12;
+
+const moleculesOf = (d: ChemDraftDocument) => d.pages[0]!.objects.filter((o): o is MoleculeObject => o.type === "molecule");
+const byId = (d: ChemDraftDocument, id: string) => moleculesOf(d).find(m => m.id === id)!;
+
+async function drawn(smiles: string) {
+  const depiction = pastedStructureDepictionFromMolfile(await generateSmiles2DMolfile(smiles));
+  const d = w.normalizeCommittedDocument(insertSmilesMolecule(w.createPhase4Document("t"), { x: 300, y: 300 }, depiction, smiles, w.SMILES_PASTE_OPTIONS));
+  return { d, m: moleculesOf(d).at(-1)! };
+}
+/** MainWindow `prepareDocumentCommit` + `commitChemistryRefusal`. */
+function committed(before: ChemDraftDocument, next: ChemDraftDocument): ChemDraftDocument {
+  const after = w.normalizeCommittedDocument(w.carryElectronMarksWithMovedAtoms(before, next, PRESERVE_CHEMISTRY));
+  expect(policyChemistryRefusals(PRESERVE_CHEMISTRY, { before, next, after, normalize: w.committedNormalForm, markAtoms: w.committedElectronMarkAtoms })).toEqual([]);
+  return after;
+}
+/** What Copy As SMILES writes (RDKit isomeric canonical SMILES of the drawn graph) and the formula. */
+async function written(m: MoleculeObject): Promise<string> {
+  return `${await moleculeSmiles(m, 0, [] as never, computeStructureIdentifiers)} ${nativeSingleBondGraphMetadata(m.atoms, m.bonds).formula}`;
+}
+/** Clean Up 2D with the stereo guard, as MainWindow runs it. */
+function guardedCleanUp(d: ChemDraftDocument, id: string) {
+  const skipped: { objectId: string; reason: CleanUpStereoRefusal }[] = [];
+  return { document: w.cleanUpNativeMolecules2d(d, [id], { stereoEngine: ocl, skipped }), skipped };
+}
+function geometry(m: MoleculeObject) {
+  const index = new Map(m.atoms.map((atom, i) => [atom.id, i]));
+  const bonds = m.bonds.map(b => ({ from: index.get(b.fromAtomId)!, to: index.get(b.toAtomId)! }));
+  const bonded = new Set(bonds.map(b => `${Math.min(b.from, b.to)},${Math.max(b.from, b.to)}`));
+  let nearest = Infinity;
+  for (let i = 0; i < m.atoms.length; i++) for (let j = i + 1; j < m.atoms.length; j++) {
+    if (!bonded.has(`${i},${j}`)) nearest = Math.min(nearest, Math.hypot(m.atoms[i]!.x - m.atoms[j]!.x, m.atoms[i]!.y - m.atoms[j]!.y));
+  }
+  const bondLength = nativeDrawingStyleFromObjectStyle(m.style).bondLengthPx;
+  return { nearest, bondLength, crossings: evaluateLayoutGeometry(m.atoms, bonds, bondLength).crossings.length };
+}
+/** The threshold: two non-bonded atoms closer than half a bond length read as one point. It is
+ *  the layout engine's own contact distance; an ideal hexagonal layout keeps them a full bond apart. */
+function expectNoOverlaps(m: MoleculeObject, label: string) {
+  const { nearest, bondLength, crossings } = geometry(m);
+  expect(nearest, `${label}: nearest non-bonded pair ${nearest.toFixed(1)} px`).toBeGreaterThanOrEqual(ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS * bondLength);
+  expect(crossings, `${label}: crossing bonds`).toBe(0);
+}
+/** Spin 3D flatten as the command commits it, from a fixed-seed conformer and view `k`. */
+async function flattenedViews(smiles: string) {
+  const { d, m } = await drawn(smiles);
+  const conformer = await ocl.oclConformerGenerator.generate3DConformer({ molfile: stereoPerceptionMolfile(m) }, { seed: 42, optimize: "auto" });
+  const views: { k: number; flat: ChemDraftDocument }[] = [];
+  for (let k = 0; k < VIEWS; k++) {
+    const axis = [1, 2, 3].map(v => v / Math.sqrt(14)) as [number, number, number];
+    const outcome = w.flattenSpunMolecule(d, m.id, conformer.mapping.coords3dByOriginalAtom, quatToViewMatrix(quatFromAxisAngle(axis, 0.3 + k * 0.5)), {
+      perceiveStereo: ocl.perceiveStereoCentersFromMolfile, perceiveDoubleBondStereo: ocl.perceiveDoubleBondStereoFromMolfile
+    });
+    if (outcome.status === "committed") views.push({ k, flat: committed(d, outcome.document) });
+  }
+  return { d, m, views };
+}
+
+describe("Clean Up 2D after a Spin 3D flatten leaves no overlapping atoms", () => {
+  for (const smiles of [ASPIRIN_CARBOXYLATE, ASPIRIN]) {
+    it(`${smiles}: every flattened view cleans to a layout without contacts or crossings, chemistry unchanged`, async () => {
+      const { m, views } = await flattenedViews(smiles);
+      const before = await written(m);
+      expect(views.length).toBeGreaterThanOrEqual(8);
+      for (const { k, flat } of views) {
+        expect(await written(byId(flat, m.id)), `view ${k} flatten`).toBe(before);
+        const { document, skipped } = guardedCleanUp(flat, m.id);
+        expect(skipped, `view ${k}`).toEqual([]);
+        expect(document, `view ${k} was cleaned`).not.toBe(flat);
+        const after = byId(committed(flat, document), m.id);
+        expectNoOverlaps(after, `${smiles} view ${k}`);
+        expect(await written(after), `view ${k}`).toBe(before);
+      }
+    }, 120000);
+  }
+
+  it("R-ibuprofen: Clean Up never puts two atoms on one point, and never changes its stereo", async () => {
+    const { m, views } = await flattenedViews(R_IBUPROFEN);
+    const before = await written(m);
+    expect(before).toContain("@");
+    expect(views.length).toBeGreaterThanOrEqual(8);
+    for (const { k, flat } of views) {
+      // The layout itself, before the stereo guard decides whether to keep it.
+      expectNoOverlaps(byId(w.cleanUpNativeMolecules2d(flat, [m.id]), m.id), `view ${k} layout`);
+      const { document, skipped } = guardedCleanUp(flat, m.id);
+      if (skipped.length) {
+        expect(skipped, `view ${k}`).toEqual([{ objectId: m.id, reason: "changed" }]);
+        expect(document).toBe(flat);
+      } else {
+        expectNoOverlaps(byId(document, m.id), `view ${k}`);
+      }
+      expect(await written(byId(committed(flat, document), m.id)), `view ${k}`).toBe(before);
+    }
+    // The pasted drawing too.
+    const pasted = await drawn(R_IBUPROFEN);
+    expectNoOverlaps(byId(w.cleanUpNativeMolecules2d(pasted.d, [pasted.m.id]), pasted.m.id), "pasted");
+  }, 120000);
+});
+
+// Crowded ortho groups. Two isopropyls or two wedged 1-hydroxyethyls fit on the hexagonal
+// lattice once the branches are reflected the right way. Two tert-butyls do not: a methyl of each
+// must point at the same lattice point, whichever way they turn. That layout is worse than the
+// drawing, so Clean Up keeps the drawing and says why, instead of committing atoms on top of
+// each other.
+describe("crowded ortho groups never come out overlapping", () => {
+  for (const smiles of ["CC(C)c1ccccc1C(C)C", "C[C@H](O)c1ccccc1[C@@H](C)O", "CC(C)(C)c1ccccc1C(C)(C)C"]) {
+    it(`${smiles}: pasted, nudged and flattened drawings clean without contacts or are kept`, async () => {
+      const { d, m, views } = await flattenedViews(smiles);
+      const before = await written(m);
+      for (const [label, drawing] of [["pasted", d], ["nudged", scuffed(d, m.id)], ...views.map(v => [`view ${v.k}`, v.flat] as const)] as const) {
+        const unguarded = w.cleanUpNativeMolecules2d(drawing, [m.id]);
+        if (unguarded !== drawing) expectNoOverlaps(byId(unguarded, m.id), `${smiles} ${label} unguarded`);
+        const { document } = guardedCleanUp(drawing, m.id);
+        if (document !== drawing) expectNoOverlaps(byId(document, m.id), `${smiles} ${label}`);
+        expect(await written(byId(committed(drawing, document), m.id)), `${smiles} ${label}`).toBe(before);
+      }
+    }, 120000);
+  }
+
+  it("keeps nudged 1,2-di-tert-butylbenzene as drawn and says why", async () => {
+    const { d: pasted, m } = await drawn("CC(C)(C)c1ccccc1C(C)(C)C");
+    const d = scuffed(pasted, m.id);
+    const { document, skipped } = guardedCleanUp(d, m.id);
+    expect(skipped).toEqual([]);
+    expect(document).toBe(d);
+    expect(w.cleanUpStructureStatus(document, [m.id], false)).toBe(
+      "Clean Up skipped 1 structure: tidying it would have put atoms on top of each other or crossed bonds.");
+    // An ordinary molecule that is already clean still says so.
+    const benzoic = await drawn("OC(=O)c1ccccc1");
+    const tidy = w.cleanUpNativeMolecules2d(benzoic.d, [benzoic.m.id]);
+    expect(w.cleanUpStructureStatus(tidy, [benzoic.m.id], false)).toBe("Selected structure already clean");
+  }, 60000);
+});
+
+// Ordinary molecules (one ring at most, so the polygon-and-tree route), pasted and nudged by up
+// to 3 px so there is something to clean. Before the fix, 4 of these 20 (benzoic acid,
+// acetophenone, paracetamol, ibuprofen) already came out with overlapping atoms, and chains kept
+// the nudge in their angles (old incoming bond +/- 120 degrees). Now every one comes out with
+// ideal bond lengths and no contacts; the six whose layout was already ideal before the fix are
+// pinned to exactly the coordinates it produced then.
+const ORDINARY = ["CCO", "CCCCCC", "OC(=O)c1ccccc1", "OC1CCCCC1", "Cc1ccccc1", "CC(=O)c1ccccc1", "Nc1ccccc1", "c1ccncc1",
+  "CCCC(=O)O", "CC(C)CO", "OCC(O)CO", "CCN(CC)CC", "CC(C)(C)c1ccc(O)cc1", "OC(=O)CCC(=O)O", "CC(=O)Nc1ccc(O)cc1",
+  "COc1ccccc1O", "C=CC(=O)OCC", "ClCCCl", "CC(C)Cc1ccc(cc1)C(C)C(=O)O", "Cn1ccnc1"];
+const UNCHANGED: Record<string, string> = {
+  "CCO": "[[\"a0\",280.6,300.3],[\"a1\",301.5,293.3],[\"a2\",317.9,307.9]]",
+  "OC1CCCCC1": "[[\"a0\",317.9,264.8],[\"a1\",310.1,285.3],[\"a2\",323.9,302.4],[\"a3\",316,323],[\"a4\",294.3,326.4],[\"a5\",280.4,309.3],[\"a6\",288.3,288.8]]",
+  "Cc1ccccc1": "[[\"a0\",317.9,264.8],[\"a1\",310.1,285.3],[\"a2\",323.9,302.4],[\"a3\",316,323],[\"a4\",294.3,326.4],[\"a5\",280.4,309.3],[\"a6\",288.3,288.8]]",
+  "Nc1ccccc1": "[[\"a0\",317.9,264.8],[\"a1\",310.1,285.3],[\"a2\",323.9,302.4],[\"a3\",316,323],[\"a4\",294.3,326.4],[\"a5\",280.4,309.3],[\"a6\",288.3,288.8]]",
+  "c1ccncc1": "[[\"a0\",321.4,296.7],[\"a1\",313.4,317.2],[\"a2\",291.7,320.5],[\"a3\",277.9,303.3],[\"a4\",285.9,282.8],[\"a5\",307.7,279.5]]",
+  "Cn1ccnc1": "[[\"a0\",271.7,300.2],[\"a1\",293.7,300.1],[\"a2\",306.6,282.2],[\"a3\",327.5,288.9],[\"a4\",327.7,310.9],[\"a5\",306.8,317.8]]",
+};
+
+function scuffed(d: ChemDraftDocument, id: string): ChemDraftDocument {
+  return {
+    ...d,
+    pages: d.pages.map(page => ({
+      ...page,
+      objects: page.objects.map(o => o.type === "molecule" && o.id === id
+        ? { ...o, atoms: o.atoms.map((a, i) => ({ ...a, x: a.x + ((i * 7) % 5) - 2, y: a.y + ((i * 11) % 7) - 3 })) }
+        : o)
+    }))
+  };
+}
+const coordinates = (m: MoleculeObject) => JSON.stringify(m.atoms.map(a => [a.id, Math.round(a.x * 10) / 10, Math.round(a.y * 10) / 10]));
+
+describe("ordinary molecules still clean up", () => {
+  it("20 ordinary molecules: ideal bond lengths, no contacts, chemistry unchanged; already-ideal layouts unchanged", async () => {
+    expect(ORDINARY).toHaveLength(20);
+    const printed: Record<string, string> = {};
+    const results: { smiles: string; before: MoleculeObject; after: MoleculeObject; skipped: unknown[] }[] = [];
+    for (const smiles of ORDINARY) {
+      const pasted = await drawn(smiles);
+      const d = scuffed(pasted.d, pasted.m.id);
+      const { document, skipped } = guardedCleanUp(d, pasted.m.id);
+      const after = byId(committed(d, document), pasted.m.id);
+      printed[smiles] = coordinates(after);
+      results.push({ smiles, before: pasted.m, after, skipped });
+    }
+    for (const { smiles, before, after, skipped } of results) {
+      expect(skipped, smiles).toEqual([]);
+      expectNoOverlaps(after, smiles);
+      expect(await written(after), smiles).toBe(await written(before));
+      const lengths = after.bonds.map(b => {
+        const from = after.atoms.find(a => a.id === b.fromAtomId)!, to = after.atoms.find(a => a.id === b.toAtomId)!;
+        return Math.hypot(from.x - to.x, from.y - to.y);
+      });
+      const target = nativeDrawingStyleFromObjectStyle(after.style).bondLengthPx;
+      for (const length of lengths) expect(Math.abs(length - target), `${smiles} bond length ${length}`).toBeLessThan(0.5);
+      if (smiles in UNCHANGED) expect(printed[smiles], smiles).toBe(UNCHANGED[smiles]);
+    }
+  }, 120000);
+});
