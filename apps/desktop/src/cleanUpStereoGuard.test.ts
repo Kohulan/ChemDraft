@@ -73,9 +73,14 @@ function countingEngine() {
 
 // The 16 recorded flips from the 2026-11-25 sweep (glucose, menthol, a sulfoxide, 1-phenylethanol,
 // ibuprofen, cinnamic acid, an imine, an oxime ...). Whether a molecule breaks depends on how the
-// paste happens to draw it.
-const CLEAN_UP_BREAKS = ["O[C@H]1[C@H](O)[C@@H](O)[C@H](O)[C@H](CO)O1", "CC(C)[C@@H]1CC[C@@H](C)C[C@H]1O", "C[S@](=O)c1ccccc1", "C[C@@H](O)c1ccccc1", "C[C@H](O)c1ccccc1", "C[C@H]1CCCCO1", "C[C@H](N)c1ccccc1",
-  "C[C@H](O)c1ccncc1", "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O", "C[C@@H](C(=O)O)c1ccc(cc1)CC(C)C", "O=C(O)/C=C/c1ccccc1", "C/N=C/c1ccccc1", "C1=C/CCCCCC/1", "C/C=C/c1ccccc1", "CC/C=C/C1CCCCC1", "O/N=C/c1ccccc1"];
+// paste happens to draw it. In 1.2.4 the layout stopped measuring each chain atom's incoming bond
+// in the old drawing while placing it in the new layout (cleanUpOverlap124.test.ts); that frame
+// mix-up caused 12 of them. The four left flip through ring winding, which the layout still
+// does not keep, so the guard is what holds them.
+// The recorded flips the layout still makes (see FIXED_IN_124 below for the rest).
+const CLEAN_UP_BREAKS = ["O[C@H]1[C@H](O)[C@@H](O)[C@H](O)[C@H](CO)O1", "CC(C)[C@@H]1CC[C@@H](C)C[C@H]1O", "C[C@H]1CCCCO1", "C1=C/CCCCCC/1"];
+const FIXED_IN_124 = ["C[S@](=O)c1ccccc1", "C[C@@H](O)c1ccccc1", "C[C@H](O)c1ccccc1", "C[C@H](N)c1ccccc1",
+  "C[C@H](O)c1ccncc1", "CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O", "C[C@@H](C(=O)O)c1ccc(cc1)CC(C)C", "O=C(O)/C=C/c1ccccc1", "C/N=C/c1ccccc1", "C/C=C/c1ccccc1", "CC/C=C/C1CCCCC1", "O/N=C/c1ccccc1"];
 
 // Common stereo molecules with at most one ring per component (so Clean Up 2D takes the
 // polygon-and-tree route), drawn as pasted SMILES.
@@ -104,7 +109,7 @@ const COMMON_STEREO = [
   "CC[C@H](C)O", "C[C@@H]1CCCCC1=O", "ClC[C@@H]1CO1", "C[C@H]1CO1", "C[C@H]1CCCC[C@@H]1C", "C[C@H]1CCCC[C@H]1C", "F[C@H](Cl)Br",
   "C[N+](C)(C)C[C@@H](O)CC(=O)[O-]", "CC[C@@H](C)Cl"
 ];
-const STEREO_SET = [...new Set([...CLEAN_UP_BREAKS, ...COMMON_STEREO])];
+const STEREO_SET = [...new Set([...CLEAN_UP_BREAKS, ...FIXED_IN_124, ...COMMON_STEREO])];
 
 const NON_STEREO = ["CCO", "CCCCCC", "OC(=O)c1ccccc1", "OC1CCCCC1", "Cc1ccccc1", "CC(=O)c1ccccc1", "Nc1ccccc1", "c1ccncc1", "CCCC(=O)O", "CC(C)CO"];
 
@@ -124,6 +129,17 @@ describe("Clean Up 2D stereo guard", () => {
       const after = byId(committed(d, document), m.id);
       expect(coordinates(after), smiles).toBe(coordinates(m));
       expect(await written(after), smiles).toBe(before);
+    }
+  }, 120000);
+
+  it("cleans the 12 flips the 1.2.4 layout fix removed, with their stereo unchanged", async () => {
+    for (const smiles of FIXED_IN_124) {
+      const { d, m } = await drawn(smiles);
+      const before = await written(m);
+      const { document, skipped } = guardedCleanUp(d, [m.id]);
+      expect(skipped, smiles).toEqual([]);
+      expect(document, smiles).not.toBe(d);
+      expect(await written(byId(committed(d, document), m.id)), smiles).toBe(before);
     }
   }, 120000);
 
@@ -169,7 +185,7 @@ describe("Clean Up 2D stereo guard", () => {
   }, 120000);
 
   it("skips only the molecule that would flip in a mixed selection", async () => {
-    const first = await drawn("C[S@](=O)c1ccccc1");
+    const first = await drawn("C[C@H]1CCCCO1");
     const second = await drawn("CC(=O)c1ccccc1", first.d, { x: 600, y: 300 });
     const d = scuffed(second.d, second.m.id);
     const breaking = first.m, ordinary = byId(d, second.m.id);
@@ -238,16 +254,17 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     return { d: next, m: byId(next, id), bondId };
   }
 
-  it("keeps the recorded cinnamic-acid flip as drawn when an unrelated bond is a query bond", async () => {
+  it("keeps cinnamic acid as drawn when an unrelated bond is a query bond", async () => {
     const pasted = await drawn("O=C(O)/C=C/c1ccccc1");
     const { d, m, bondId } = queried(pasted.d, pasted.m.id);
     expect(m.bonds.some(b => b.order === "unknown")).toBe(true);
     expect(m.bonds.some(b => b.display?.bondStyle === "wedge" || b.display?.bondStyle === "hashed")).toBe(false);
     expect(w.cleanUpMayChangeStereo(m)).toBe(true);
-    // Without the guard the layout really does flip the alkene this drawing carries.
+    // Since 1.2.4 the layout keeps this alkene's E/Z (it used to flip it); the query bond alone
+    // still means the guard cannot read the stereo, so the drawing is kept.
     const unguarded = byId(w.cleanUpNativeMolecules2d(d, [m.id]), m.id);
     expect(sameCleanUpStereo(cleanUpStereoSignature(withOrder(m, bondId, "single"), engine),
-      cleanUpStereoSignature(withOrder(unguarded, bondId, "single"), engine))).toBe(false);
+      cleanUpStereoSignature(withOrder(unguarded, bondId, "single"), engine))).toBe(true);
 
     const { document, skipped } = guardedCleanUp(d, [m.id]);
     expect(skipped).toEqual([{ objectId: m.id, reason: "unchecked" }]);
@@ -488,7 +505,7 @@ describe("Clean Up Selection keeps the stereo of the recorded flips", () => {
 
   it("each partial cleanup keeps every R/S and E/Z or refuses with the drawing untouched", async () => {
     let cleaned = 0, refused = 0;
-    for (const smiles of CLEAN_UP_BREAKS) {
+    for (const smiles of [...CLEAN_UP_BREAKS, ...FIXED_IN_124]) {
       const { m: pasted } = await drawn(smiles);
       for (const ids of selections(pasted)) {
         for (const m of [pasted, moved(pasted, ids)]) {
