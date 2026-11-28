@@ -4540,14 +4540,19 @@ function transposePoint(point: Point): Point {
 interface ExpandedCdxmlNodes {
   atomElements: XmlElementView[];
   bondElements: XmlElementView[];
-  /** Abbreviation node id -> the nested atom id its outer bonds should attach to. */
-  attachmentByCdxmlId: Map<string, string>;
-  /** Abbreviation node id -> the label to keep when the nested fragment could not be expanded. */
-  literalLabelByCdxmlId: Map<string, string>;
+  /**
+   * Every expanded abbreviation (an alias), inner ones before the abbreviation holding them, with
+   * the id its connection point names in its nested fragment. A list, never a map keyed by id: two
+   * aliases carrying one id are both kept, so `resolveCdxmlFragmentSourceIds` sees the clash.
+   */
+  aliases: { aliasCdxmlId: string; attachmentCdxmlId: string }[];
+  /** Node -> the label it keeps as a literal one. Keyed by the node itself, never by its id. */
+  literalLabelByNode: Map<XmlElementView, string>;
   abbreviations: {
     source: XmlElementView;
     /** The expanded nodes this abbreviation stands for, by element: membership never resolves an id. */
     atomNodes: XmlElementView[];
+    /** The id its connection point names; resolved, like every id, by `resolveCdxmlFragmentSourceIds`. */
     attachmentCdxmlId?: string;
     expanded: boolean;
     depth: number;
@@ -4562,8 +4567,8 @@ function expandCdxmlAbbreviationNodes(
 ): ExpandedCdxmlNodes {
   const expandedAtoms: XmlElementView[] = [];
   const expandedBonds: XmlElementView[] = [...bondElements];
-  const attachmentByCdxmlId = new Map<string, string>();
-  const literalLabelByCdxmlId = new Map<string, string>();
+  const aliases: ExpandedCdxmlNodes["aliases"] = [];
+  const literalLabelByNode = new Map<XmlElementView, string>();
   const abbreviations: ExpandedCdxmlNodes["abbreviations"] = [];
 
   for (const atomElement of atomElements) {
@@ -4579,7 +4584,7 @@ function expandCdxmlAbbreviationNodes(
         (statedElement === undefined || atomicNumberForElementSymbol(statedElement) === undefined) && cdxmlAtomLabelText(atomElement);
       if (["Nickname", "Fragment", "Formula", "GenericNickname", "Monomer", "4", "5", "6", "7", "14"].includes(atomElement.attributes.NodeType) || unspecifiedLabel) {
         const label = cdxmlAtomLabelText(atomElement);
-        literalLabelByCdxmlId.set(nodeId, label ?? "*");
+        literalLabelByNode.set(atomElement, label ?? "*");
         // Keep the source kind, charge, annotations and label runs for visible interchange.
         abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
         warnings.push({
@@ -4629,7 +4634,7 @@ function expandCdxmlAbbreviationNodes(
       expandedAtoms.push(atomElement);
       abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
       if (label) {
-        literalLabelByCdxmlId.set(nodeId, label);
+        literalLabelByNode.set(atomElement, label);
       }
       continue;
     }
@@ -4643,24 +4648,24 @@ function expandCdxmlAbbreviationNodes(
     );
     expandedAtoms.push(...inner.atomElements);
     expandedBonds.push(...inner.bondElements);
-    inner.attachmentByCdxmlId.forEach((value, key) => attachmentByCdxmlId.set(key, value));
-    inner.literalLabelByCdxmlId.forEach((value, key) => literalLabelByCdxmlId.set(key, value));
-    const attachmentCdxmlId = attachment === undefined ? undefined : inner.attachmentByCdxmlId.get(attachment) ?? attachment;
+    aliases.push(...inner.aliases);
+    inner.literalLabelByNode.forEach((value, node) => literalLabelByNode.set(node, value));
     if (!label) warnings.push({ code: "cdxml.abbreviation_label_missing",
       message: `Expanded abbreviation node ${nodeId} has no label text; its source node is retained as compatibility data.` });
     abbreviations.push({ source: atomElement, expanded: true, depth,
-      atomNodes: inner.atomElements, attachmentCdxmlId });
+      atomNodes: inner.atomElements, attachmentCdxmlId: attachment });
     abbreviations.push(...inner.abbreviations);
     if (attachment !== undefined) {
-      attachmentByCdxmlId.set(nodeId, inner.attachmentByCdxmlId.get(attachment) ?? attachment);
+      // The attachment may name a nested abbreviation; the chain is followed when ids are resolved.
+      aliases.push({ aliasCdxmlId: nodeId, attachmentCdxmlId: attachment });
     }
   }
 
   return {
     atomElements: expandedAtoms,
     bondElements: expandedBonds,
-    attachmentByCdxmlId,
-    literalLabelByCdxmlId,
+    aliases,
+    literalLabelByNode,
     abbreviations
   };
 }
@@ -4670,6 +4675,83 @@ function cdxmlAtomLabelText(atomElement: XmlElementView): string | undefined {
   const labelElement = childElements(atomElement, "t")[0];
   const text = labelElement ? textContent(labelElement.children).trim() : "";
   return text || atomElement.attributes.GenericNickname?.trim() || undefined;
+}
+
+/**
+ * A fragment's one resolution of source ids (AGENTS.md §7), decided before anything reads an id and
+ * independent of node order. Phase A counts, in a single pass, every carrier of an id: each node of
+ * the expanded fragment (plain atoms, expanded abbreviation internals, kept abbreviations) and each
+ * expanded abbreviation (an alias). Attachment ids are references, not carriers. Phase B reads only
+ * those counts: an id names a node only when exactly one carrier holds it and that carrier is a node;
+ * an alias names an atom only when its own id and its attachment id (followed through nested
+ * aliases) both resolve. Nothing is decided while the counts are still incomplete, so the order in
+ * which nodes or aliases appear cannot change the result.
+ */
+interface CdxmlSourceIdResolution {
+  /** Source id -> index of the one node it names. Node ids in node order, then aliases in expansion order. */
+  nodeIndexBySourceId: Map<string, number>;
+  /** How many nodes and aliases of the fragment carry each id. */
+  carrierCountBySourceId: Map<string, number>;
+  /** Alias id -> why a reference to it names no atom, when the reason is a shared id. */
+  aliasProblemById: Map<string, string>;
+  /** The literal label each node keeps: its own, never one looked up through an id. */
+  literalLabels: readonly (string | undefined)[];
+}
+
+function resolveCdxmlFragmentSourceIds(
+  nodes: readonly { sourceId: string; literalLabel?: string }[],
+  aliases: readonly { aliasCdxmlId: string; attachmentCdxmlId: string }[]
+): CdxmlSourceIdResolution {
+  // Phase A: every carrier of every id, counted once over the whole fragment.
+  const carrierCountBySourceId = new Map<string, number>();
+  const count = (id: string) => carrierCountBySourceId.get(id) ?? 0;
+  for (const node of nodes) carrierCountBySourceId.set(node.sourceId, count(node.sourceId) + 1);
+  for (const alias of aliases) carrierCountBySourceId.set(alias.aliasCdxmlId, count(alias.aliasCdxmlId) + 1);
+
+  // Phase B: resolution from the finished counts only.
+  const nodeIndexBySourceId = new Map<string, number>();
+  nodes.forEach((node, index) => {
+    if (count(node.sourceId) === 1) nodeIndexBySourceId.set(node.sourceId, index);
+  });
+  const uniqueAliasById = new Map(aliases.filter(alias => count(alias.aliasCdxmlId) === 1)
+    .map(alias => [alias.aliasCdxmlId, alias]));
+  const aliasProblemById = new Map<string, string>();
+  for (const alias of aliases) {
+    if (count(alias.aliasCdxmlId) > 1) {
+      aliasProblemById.set(alias.aliasCdxmlId, "an id carried by an expanded abbreviation and by another node; " +
+        "it was not joined to either and was skipped.");
+    }
+  }
+  const aliasOutcome = new Map<string, { nodeIndex?: number; problem?: string }>();
+  const resolveAlias = (alias: { aliasCdxmlId: string; attachmentCdxmlId: string }, visiting: Set<string>): { nodeIndex?: number; problem?: string } => {
+    const known = aliasOutcome.get(alias.aliasCdxmlId);
+    if (known) return known;
+    // A cycle of abbreviations naming each other resolves to nothing; no shared id caused it.
+    if (visiting.has(alias.aliasCdxmlId)) return {};
+    visiting.add(alias.aliasCdxmlId);
+    const attachment = alias.attachmentCdxmlId;
+    let outcome: { nodeIndex?: number; problem?: string } = {};
+    if (count(attachment) > 1) {
+      outcome = { problem: `an expanded abbreviation whose attachment atom id ${attachment} is carried by ` +
+        `${count(attachment)} nodes of its fragment; it was not joined to any of them and was skipped.` };
+    } else if (nodeIndexBySourceId.has(attachment)) {
+      outcome = { nodeIndex: nodeIndexBySourceId.get(attachment) };
+    } else {
+      const nested = uniqueAliasById.get(attachment);
+      const inner = nested ? resolveAlias(nested, visiting) : {};
+      outcome = inner.problem ? { problem: `an expanded abbreviation attached through node ${attachment}, ${inner.problem}` } : inner;
+    }
+    visiting.delete(alias.aliasCdxmlId);
+    aliasOutcome.set(alias.aliasCdxmlId, outcome);
+    return outcome;
+  };
+  for (const alias of aliases) {
+    if (count(alias.aliasCdxmlId) !== 1) continue;
+    const outcome = resolveAlias(alias, new Set());
+    if (outcome.nodeIndex !== undefined) nodeIndexBySourceId.set(alias.aliasCdxmlId, outcome.nodeIndex);
+    else if (outcome.problem !== undefined) aliasProblemById.set(alias.aliasCdxmlId, outcome.problem);
+  }
+  return { nodeIndexBySourceId, carrierCountBySourceId, aliasProblemById, literalLabels: nodes.map(node => node.literalLabel) };
 }
 
 function importFragment(
@@ -4700,12 +4782,26 @@ function importFragment(
   }
 
   const objectId = `cdxml_molecule_${pageIndex + 1}_${objectIndex}`;
+  const atomIdAt = (atomIndex: number) => `atom_${String(atomIndex + 1).padStart(3, "0")}`;
+  // One resolution of source ids per fragment, decided before any reference is read and before any
+  // atom is built (`resolveCdxmlFragmentSourceIds`). Every consumer below (literal labels, bond
+  // endpoints, abbreviation aliases, double-bond sides, superatom attachments, the retained id map and
+  // lone-pair anchors) reads `atomIdBySourceId` or this resolution and nothing else, so no reference
+  // resolves to the last of several nodes. A node without an id is keyed by its generated atom id.
+  const nodeSourceIds = atomElements.map((atomElement, atomIndex) => atomElement.attributes.id ?? atomIdAt(atomIndex));
+  const resolution = resolveCdxmlFragmentSourceIds(
+    atomElements.map((atomElement, atomIndex) => ({ sourceId: nodeSourceIds[atomIndex],
+      literalLabel: expansion.literalLabelByNode.get(atomElement) })),
+    expansion.aliases);
+  const carrierCount = (cdxmlId: string) => resolution.carrierCountBySourceId.get(cdxmlId) ?? 0;
+  const duplicatedNodeId = (cdxmlId: string | undefined) => cdxmlId !== undefined && carrierCount(cdxmlId) > 1;
+  const atomIdBySourceId = new Map([...resolution.nodeIndexBySourceId].map(([sourceId, atomIndex]) => [sourceId, atomIdAt(atomIndex)]));
   const cdxmlAtomStereochemistryByAtomId: Record<string, { assignment: "R" | "S"; cdxmlAtomId: string; geometry?: string }> = {};
   const statedHydrogensByAtomId = new Map<string, number>();
   const atomLabelColors: Record<string, string> = {};
   const bondColors: Record<string, string> = {};
   const atoms: MoleculeAtom[] = atomElements.map((atomElement, atomIndex) => {
-    const atomId = `atom_${String(atomIndex + 1).padStart(3, "0")}`;
+    const atomId = atomIdAt(atomIndex);
     const cdxmlId = atomElement.attributes.id ?? atomId;
     const label = childElements(atomElement, "t")[0];
     const labelRun = label ? childElements(label, "s")[0] : undefined;
@@ -4731,7 +4827,13 @@ function importFragment(
     const z = spatial && Math.abs(cdxmlToCssPx(spatial[0]) - point.x) < 0.0001 &&
       Math.abs(cdxmlToCssPx(spatial[1]) - point.y) < 0.0001 ? cdxmlToCssPx(spatial[2]) : undefined;
     const labelPoint = cdxmlAtomLabelPoint(atomElement);
-    const literalLabel = expansion.literalLabelByCdxmlId.get(cdxmlId);
+    const literalLabel = resolution.literalLabels[atomIndex];
+    if (literalLabel !== undefined && duplicatedNodeId(cdxmlId)) {
+      // The label is this node's own; a node sharing its id keeps its own element (AGENTS.md §7).
+      warnings.push({ code: "cdxml.atom_label_id_duplicated", sourceObjectId: objectId, atomIds: [atomId],
+        message: `${context.sourceFormat} node ${cdxmlId} ("${literalLabel}") shares its id with ${carrierCount(cdxmlId) - 1} other ` +
+          `node${carrierCount(cdxmlId) === 2 ? "" : "s"} of its fragment; the label was kept on that node only, and no node sharing the id took it.` });
+    }
     let element = elementFromCdxmlAtom(atomElement.attributes.Element);
     if (element === undefined) {
       // Kept as an unknown atom with its bonds, never carbon: the file names no element here, and
@@ -4765,51 +4867,18 @@ function importFragment(
       ...(labelPoint ? { labelOffset: { x: labelPoint.x - point.x, y: labelPoint.y - point.y } } : {})
     };
   });
-  // One resolution of source ids per fragment, decided before any reference is read (AGENTS.md §7):
-  // an id names an atom only when exactly one node of the fragment carries it. Every consumer below
-  // (bond endpoints, abbreviation aliases, double-bond sides, superatom attachments, the retained id
-  // map and lone-pair anchors) reads `atomIdBySourceId` and nothing else, so no reference resolves to
-  // the last of several nodes. A node without an id is keyed by its generated atom id.
-  const nodeSourceIds = atomElements.map((atomElement, atomIndex) => atomElement.attributes.id ?? atoms[atomIndex].id);
-  // Counted once: rescanning every node per id made large fragments quadratic.
-  const nodeCountBySourceId = new Map<string, number>();
-  for (const sourceId of nodeSourceIds) nodeCountBySourceId.set(sourceId, (nodeCountBySourceId.get(sourceId) ?? 0) + 1);
-  const duplicatedNodeId = (cdxmlId: string | undefined) => cdxmlId !== undefined && (nodeCountBySourceId.get(cdxmlId) ?? 0) > 1;
-  const atomIdBySourceId = new Map<string, string>();
-  nodeSourceIds.forEach((sourceId, atomIndex) => {
-    if (!duplicatedNodeId(sourceId)) atomIdBySourceId.set(sourceId, atoms[atomIndex].id);
-  });
   // How warnings name an atom: its own source id, or the abbreviation id that stands for it.
   const cdxmlIdByAtomId = new Map(atoms.map((atom, atomIndex) => [atom.id, nodeSourceIds[atomIndex]]));
   // A bond drawn to an expanded abbreviation lands on the atom its connection point marked: the
-  // sulfur of an expanded SO3, not the vanished node. The alias resolves only when no node and no
-  // other expanded abbreviation carries its id, and exactly one node carries its attachment id.
-  // Otherwise a bond naming it could mean more than one atom, so it resolves to none and is skipped
-  // with a warning saying why, as a lone pair naming a shared id stays unattached.
-  const expandedCountByCdxmlId = new Map<string, number>();
-  for (const item of expansion.abbreviations) {
-    const id = item.source.attributes.id;
-    if (item.expanded && id !== undefined) expandedCountByCdxmlId.set(id, (expandedCountByCdxmlId.get(id) ?? 0) + 1);
+  // sulfur of an expanded SO3, not the vanished node. Where the resolution found the alias ambiguous,
+  // a bond naming it is skipped with a warning saying why (`ambiguousAliasIds`).
+  for (const alias of expansion.aliases) {
+    const atomId = atomIdBySourceId.get(alias.aliasCdxmlId);
+    // Resolved only when no node carries its id, so this never renames a node's own atom.
+    if (atomId !== undefined) cdxmlIdByAtomId.set(atomId, alias.aliasCdxmlId);
   }
   /** Alias id -> why a bond naming it was skipped. */
-  const ambiguousAliasIds = new Map<string, string>();
-  expansion.attachmentByCdxmlId.forEach((attachmentCdxmlId, abbreviationCdxmlId) => {
-    if (nodeCountBySourceId.has(abbreviationCdxmlId) || (expandedCountByCdxmlId.get(abbreviationCdxmlId) ?? 0) > 1) {
-      // Shared with a node: the id names neither, so the node's own resolution goes too.
-      atomIdBySourceId.delete(abbreviationCdxmlId);
-      ambiguousAliasIds.set(abbreviationCdxmlId, "an id carried by an expanded abbreviation and by another node; " +
-        "it was not joined to either and was skipped.");
-    } else if (duplicatedNodeId(attachmentCdxmlId)) {
-      ambiguousAliasIds.set(abbreviationCdxmlId, `an expanded abbreviation whose attachment atom id ${attachmentCdxmlId} is ` +
-        `carried by ${nodeCountBySourceId.get(attachmentCdxmlId)} nodes of its fragment; it was not joined to any of them and was skipped.`);
-    } else {
-      const atomId = atomIdBySourceId.get(attachmentCdxmlId);
-      if (atomId !== undefined) {
-        atomIdBySourceId.set(abbreviationCdxmlId, atomId);
-        cdxmlIdByAtomId.set(atomId, abbreviationCdxmlId);
-      }
-    }
-  });
+  const ambiguousAliasIds = resolution.aliasProblemById;
   const resolvedAtomId = (cdxmlId: string | undefined) => cdxmlId === undefined ? undefined : atomIdBySourceId.get(cdxmlId);
   const atomById = new Map(atoms.map((atom) => [atom.id, atom]));
   const atomForSourceId = (cdxmlId: string | undefined) => {
@@ -4849,7 +4918,7 @@ function importFragment(
       ? [bondElement.attributes.B, bondElement.attributes.E].find(duplicatedNodeId) : undefined;
     if (duplicatedEnd !== undefined) warnings.push({ code: "cdxml.bond_node_id_duplicated", sourceObjectId: objectId,
       message: `${context.sourceFormat} bond ${bondElement.attributes.id ?? bondId} names node ${duplicatedEnd}, an id carried by ` +
-        `${nodeCountBySourceId.get(duplicatedEnd)} nodes of its fragment; it was not joined to any of them and was skipped.` });
+        `${carrierCount(duplicatedEnd)} nodes of its fragment; it was not joined to any of them and was skipped.` });
     const cdxmlBondId = bondElement.attributes.id ?? bondId;
     const ref = { objectId, bondId };
     context.bondRefsByCdxmlId.set(cdxmlBondId, ref);

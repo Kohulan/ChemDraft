@@ -466,6 +466,40 @@ describe("issue #424: malformed input fails safely", () => {
     expect(codes(opened.warnings)).not.toContain("cdxml.bond_endpoints_invalid");
   });
 
+  // B3 follow-up (OpenAI review, RC9 round 6): aliases were resolved one by one, so alias 9 (attached
+  // to its nested atom 21) resolved before a second abbreviation carrying id 21 made 21 ambiguous: in
+  // one node order the bond joined with no warning, in the other it was dropped with none.
+  it.each([
+    ["alias 9 first", `${abbreviation("9", 140, 20, 8, "OH")}${abbreviation("21", 180, 30, 7, "NH2")}`],
+    ["alias 21 first", `${abbreviation("21", 180, 30, 7, "NH2")}${abbreviation("9", 140, 20, 8, "OH")}`]
+  ])("resolves an alias whose attachment id another abbreviation carries the same way in either order (%s)", (_order, abbreviations) => {
+    const { molecule, bonds, opened } = moleculeOf(`<n id="2" p="100 100"/>${abbreviations}<b id="4" B="2" E="9"/>`);
+    expect(molecule.atoms.map(atom => atom.element).sort()).toEqual(["C", "N", "O"]);
+    expect(bonds).toEqual([]);
+    expect(opened.warnings.filter(w => w.code === "cdxml.bond_alias_id_ambiguous").map(w => w.message)).toEqual([
+      "CDXML bond 4 names node 9, an expanded abbreviation whose attachment atom id 21 is carried by 2 nodes of its fragment; " +
+        "it was not joined to any of them and was skipped."
+    ]);
+  });
+
+  // B3 follow-up (OpenAI review, RC9 round 6): literal labels were looked up by id, so a plain oxygen
+  // sharing id 7 with a Me nickname imported as Me too, with no warning that the oxygen had changed.
+  it.each([
+    ["oxygen first", '<n id="7" p="100 100" Element="8"/><n id="7" p="120 100" NodeType="Nickname"><t p="116 104"><s font="3" size="10" face="0">Me</s></t></n>'],
+    ["nickname first", '<n id="7" p="120 100" NodeType="Nickname"><t p="116 104"><s font="3" size="10" face="0">Me</s></t></n><n id="7" p="100 100" Element="8"/>']
+  ])("keeps a plain atom sharing an id with a kept label as its own element, with a warning (%s)", (_order, nodes) => {
+    const { molecule, opened } = moleculeOf(nodes);
+    const oxygen = molecule.atoms.find(atom => atom.x === pt(100))!;
+    const methyl = molecule.atoms.find(atom => atom.x === pt(120))!;
+    expect(oxygen.element).toBe("O");
+    expect(oxygen.labelLiteral).toBeUndefined();
+    expect(methyl).toMatchObject({ element: "Me", labelLiteral: true });
+    expect(opened.warnings.filter(w => w.code === "cdxml.atom_label_id_duplicated").map(w => w.message)).toEqual([
+      'CDXML node 7 ("Me") shares its id with 1 other node of its fragment; the label was kept on that node only, ' +
+        "and no node sharing the id took it."
+    ]);
+  });
+
   // B3 follow-up (CodeRabbit on PR 529): circular-ordering inference read the raw bond list, so bonds
   // dropped for a duplicated endpoint (11, 12 name node 7, carried twice) made 1=2 look like a ring
   // bond and gave it a side toward the last node 7, a ring the imported graph does not contain.
