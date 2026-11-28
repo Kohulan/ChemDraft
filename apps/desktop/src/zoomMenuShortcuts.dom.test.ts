@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { editShortcut, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
+import { editShortcut, type ShortcutOverrides, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { buildAppMenuModel, flattenAppMenuCommands, nativeRoutedCommandIds } from "./appMenu";
 import { createLayerActions, createQuickActions } from "./commands";
 import { keyboardShortcutActions, nativeMenuShortcutOverrides } from "./customKeyboardShortcuts";
@@ -17,6 +17,7 @@ import { createPhase4Document } from "./documentWorkflow";
 import { withStandaloneDrawingToolCommands } from "./drawingTools";
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
 import { createDesktopShortcutRegistry, createMainWindowShortcutCommands, isZoomChordInTextField } from "./keyboardShortcuts";
+import { saveKeybindingSettings } from "./keybindingSettings";
 import { MainWindow } from "./MainWindow";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { desktopToolsetRegistry, getToolsetCommandSpecs } from "./toolsets";
@@ -27,15 +28,20 @@ vi.mock("@scena/react-ruler", () => ({ default: () => null }));
 const PLATFORMS = ["macos", "windows"] as const;
 const mod = (platform: ShortcutPlatform) => platform === "macos" ? { metaKey: true } : { ctrlKey: true };
 
-function registryFor(platform: ShortcutPlatform) {
+function registryFor(platform: ShortcutPlatform, overrides?: ShortcutOverrides) {
   const document = createPhase4Document("Zoom shortcuts");
   const commands = createMainWindowShortcutCommands({
     quickActions: createQuickActions(document, undefined, { canUndo: true, canRedo: true }),
     layerActions: createLayerActions(document),
     toolCommandSpecs: applyKeybindingSchemeToCommands(withStandaloneDrawingToolCommands(getToolsetCommandSpecs(desktopToolsetRegistry)))
-  }, undefined, platform);
-  return createDesktopShortcutRegistry(commands, { platform, includeDisabled: true });
+  }, overrides, platform);
+  return createDesktopShortcutRegistry(commands, { platform, includeDisabled: true, overrides });
 }
+
+/** Zoom keys a user gave without Cmd/Ctrl, which Preferences > Keyboard accepts. */
+const BARE_ZOOM_KEYS: ShortcutOverrides = {
+  commands: { "view.zoomIn": ["="], "view.zoomOut": ["Shift+-"], [ACTUAL_SIZE_COMMAND_ID]: ["Alt+0"] }
+};
 
 function viewMenu(platform: ShortcutPlatform) {
   const sections = buildAppMenuModel({
@@ -109,6 +115,32 @@ describe.each(PLATFORMS)("View menu zoom items (%s)", platform => {
       expect(isZoomChordInTextField({ key: "=", ...mod(platform), target: fields[0], defaultPrevented: true }, registry)).toBe(false);
     } finally {
       for (const element of [...fields, atomLabel, textBox, editable, canvas]) element.remove();
+    }
+  });
+
+  it("never claims a zoom key without Cmd/Ctrl in a text field, so a bare key the user gave zoom still types", () => {
+    const registry = registryFor(platform, BARE_ZOOM_KEYS);
+    const canvas = document.createElement("div"); canvas.className = "canvas-region";
+    const field = Object.assign(document.createElement("input"), { type: "text" });
+    const textBox = document.createElement("textarea"); textBox.className = "text-object-editor";
+    document.body.append(canvas, field, textBox);
+    try {
+      const presses = [
+        [{ key: "=", code: "Equal" }, "view.zoomIn"],
+        [{ key: "_", code: "Minus", shiftKey: true }, "view.zoomOut"],
+        [{ key: "0", code: "Digit0", altKey: true }, ACTUAL_SIZE_COMMAND_ID]
+      ] as const;
+      for (const [press, command] of presses) {
+        // The user's keys do zoom from the canvas ...
+        expect(registry.resolve({ ...press, target: canvas }), press.key).toBe(command);
+        for (const target of [field, textBox]) {
+          // ... but are typed, never claimed, in a text field.
+          expect(isZoomChordInTextField({ ...press, target }, registry), `${target.tagName} ${press.key}`).toBe(false);
+          expect(registry.resolve({ ...press, target }), `${target.tagName} ${press.key}`).toBeUndefined();
+        }
+      }
+    } finally {
+      for (const element of [canvas, field, textBox]) element.remove();
     }
   });
 
@@ -196,5 +228,25 @@ describe.each(PLATFORMS)("zoom keys in the document window (%s)", platform => {
       expect(scale(), init.key).toBe(1);
     }
     field.remove();
+  });
+
+  it("types a bare key the user gave zoom into a focused text field, and zooms with it elsewhere", async () => {
+    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: BARE_ZOOM_KEYS } });
+    await act(async () => root.render(createElement(MainWindow, { initialDocument: createPhase4Document("Bare zoom keys"),
+      initialPaletteMode: "hidden", nativePalette: true, initialRulersVisible: false, initialCrosshairsVisible: false,
+      shortcutPlatform: platform })));
+    const canvas = container.querySelector<HTMLElement>('[aria-label="Document workspace"]')!;
+    const bare = async (target: EventTarget) => {
+      const event = new KeyboardEvent("keydown", { key: "=", code: "Equal", bubbles: true, cancelable: true });
+      await act(async () => { target.dispatchEvent(event); });
+      return event;
+    };
+    const field = document.createElement("input"); field.type = "text";
+    canvas.append(field); field.focus();
+    expect((await bare(field)).defaultPrevented).toBe(false);
+    expect(scale()).toBe(1);
+    field.remove();
+    expect((await bare(canvas)).defaultPrevented).toBe(true);
+    expect(scale()).toBe(1.25);
   });
 });

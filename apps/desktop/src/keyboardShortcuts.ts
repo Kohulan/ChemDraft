@@ -153,12 +153,17 @@ const ZOOM_CHORD_COMMAND_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_ID
  * unclaimed to the native menu's key equivalent, which would zoom anyway, so the document window
  * claims these chords (preventDefault) without acting on them. Resolved without the target filter,
  * so the user's own keys for these commands count.
+ *
+ * Only chords with Cmd or Ctrl held are claimed. Preferences > Keyboard accepts a bare key (or
+ * Shift or Alt with one) for these commands, and claiming such a key would stop it from being typed:
+ * a field must always receive its printable keys, and a key without Cmd/Ctrl is never a menu key
+ * equivalent, so there is nothing to keep from the menu.
  */
 export function isZoomChordInTextField(
   event: Pick<KeyboardEventLike, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "defaultPrevented" | "target">,
   registry: ShortcutRegistry
 ): boolean {
-  if (event.defaultPrevented || !isEditableTarget(event.target ?? null)) return false;
+  if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || !isEditableTarget(event.target ?? null)) return false;
   const commandId = registry.resolve({
     key: event.key, code: event.code, altKey: event.altKey, ctrlKey: event.ctrlKey,
     metaKey: event.metaKey, shiftKey: event.shiftKey
