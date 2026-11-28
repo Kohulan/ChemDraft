@@ -140,6 +140,55 @@ export function reservedShortcutReason(
   return undefined;
 }
 
+/**
+ * The keys in effect when a user's saved command key and a built-in default share a chord: the
+ * saved key wins, and the default yields. A command the user never customized loses each default
+ * whose chord another command's saved keys use, and is bound to the defaults it has left, possibly
+ * none. Without this both commands claimed the chord, the engine treated it as a conflict, and
+ * neither ran: a default added in a later version (Cmd/Ctrl+0 for Actual Size) silently killed a
+ * key the user had saved for something else (Show Rulers) before that default existed.
+ *
+ * Only the commands scope takes part; hover keys shadow commands by design. Locked system actions
+ * keep their keys (Preferences never lets a user save one of them). The result is a view, not a
+ * migration: callers apply it where keys are bound or shown and keep saving the user's own map, so
+ * a default comes back once the user's key moves off its chord. Returns `overrides` itself when
+ * nothing yields.
+ */
+export function withSavedShortcutsWinning(
+  actions: readonly ShortcutAction[],
+  overrides: ShortcutOverrides | undefined,
+  platform: ShortcutPlatform = detectShortcutPlatform()
+): ShortcutOverrides | undefined {
+  const saved = overrides?.commands;
+  if (!saved) return overrides;
+  const chordOf = (id: string, key: string) => {
+    try {
+      return shortcutChord(normalizeShortcut({ commandId: id, keys: keysForScope(key, "commands") }, platform));
+    } catch {
+      return undefined; // A key the engine cannot parse claims nothing.
+    }
+  };
+  const claimed = new Map<string, string>();
+  for (const [id, keys] of Object.entries(saved)) {
+    if (!Array.isArray(keys)) continue;
+    for (const key of keys) {
+      const chord = typeof key === "string" ? chordOf(id, key) : undefined;
+      if (chord) claimed.set(chord, id);
+    }
+  }
+  if (!claimed.size) return overrides;
+  let commands: Record<string, readonly string[]> | undefined;
+  for (const action of actions) {
+    if (action.scope !== "commands" || action.lockedReason || Object.hasOwn(saved, action.id)) continue;
+    const kept = action.defaults.filter(key => {
+      const owner = claimed.get(chordOf(action.id, key) ?? "");
+      return owner === undefined || owner === action.id;
+    });
+    if (kept.length !== action.defaults.length) (commands ??= { ...saved })[action.id] = kept;
+  }
+  return commands ? { ...overrides, commands } : overrides;
+}
+
 export type ShortcutEdit = { kind: "assign"; key: string } | { kind: "clear" } | { kind: "reset" };
 
 export type ShortcutEditResult =
@@ -162,6 +211,11 @@ export function editShortcut(
     const reason = reservedShortcutReason(keysForScope(edit.key, action.scope), platform);
     if (reason) return { kind: "refused", reason };
   }
+  // Other rows hold the keys in effect: a default that yields to another command's saved key claims
+  // nothing. The edited command's own saved keys are being replaced, so they make nothing yield. The
+  // result below is still built from the user's own map, so no yielded default is ever saved.
+  const { [action.id]: _replaced, ...otherSaved } = overrides[action.scope] ?? {};
+  const effective = withSavedShortcutsWinning(actions, { ...overrides, [action.scope]: otherSaved }, platform) ?? {};
   const rows = actions.filter(other => (other.id !== action.id || other.scope !== action.scope) &&
     (other.scope === action.scope || other.scope === "commands" || action.scope === "commands") &&
     // Defaults can overlap by design. Reset only collides with an explicit customization.
@@ -172,7 +226,7 @@ export function editShortcut(
   const candidateId = "candidate";
   const conflicts = createShortcutRegistry([
     ...bindings(action, keys, candidateId),
-    ...rows.flatMap((row, index) => bindings(row, actionShortcutKeys(row, overrides), String(index)))
+    ...rows.flatMap((row, index) => bindings(row, actionShortcutKeys(row, effective), String(index)))
   ], { platform }).conflicts().filter(conflict => conflict.commandIds.includes(candidateId));
   const conflictingRows = rows.filter((_, index) => conflicts.some(conflict => conflict.commandIds.includes(String(index))));
   const locked = conflictingRows.find(row => row.lockedReason);
@@ -181,7 +235,7 @@ export function editShortcut(
 
   const next = { ...overrides };
   for (const row of conflictingRows) {
-    const remaining = actionShortcutKeys(row, overrides).filter(key => {
+    const remaining = actionShortcutKeys(row, effective).filter(key => {
       const chord = shortcutChord(normalizeShortcut({ commandId: row.id, keys: keysForScope(key, row.scope) }, platform));
       return !conflicts.some(conflict => conflict.chord === chord);
     });

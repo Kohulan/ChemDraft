@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { editShortcut, type ShortcutOverrides, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
+import { actionShortcutKeys, editShortcut, type ShortcutOverrides, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { buildAppMenuModel, flattenAppMenuCommands, nativeRoutedCommandIds } from "./appMenu";
 import { createLayerActions, createQuickActions } from "./commands";
 import { keyboardShortcutActions, nativeMenuShortcutOverrides } from "./customKeyboardShortcuts";
@@ -18,6 +18,7 @@ import { withStandaloneDrawingToolCommands } from "./drawingTools";
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
 import { createDesktopShortcutRegistry, createMainWindowShortcutCommands, isZoomChordInTextField } from "./keyboardShortcuts";
 import { saveKeybindingSettings } from "./keybindingSettings";
+import { effectiveShortcutOverrides } from "./keybindingPrecedence";
 import { MainWindow } from "./MainWindow";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { desktopToolsetRegistry, getToolsetCommandSpecs } from "./toolsets";
@@ -163,6 +164,59 @@ describe.each(PLATFORMS)("View menu zoom items (%s)", platform => {
   });
 });
 
+/** Keys a user saved before 1.2.3 made Cmd/Ctrl+0, = and - the zoom defaults. */
+const SAVED_ON_ZOOM_CHORDS: ShortcutOverrides = {
+  commands: { "view.toggleRulers": ["Cmd+0"], "view.toggleCrosshairs": ["Cmd+="], "layout.sendBackward": ["Cmd+-"] }
+};
+
+describe.each(PLATFORMS)("saved keys on the new zoom chords (%s)", platform => {
+  const effective = () => effectiveShortcutOverrides(SAVED_ON_ZOOM_CHORDS, platform);
+
+  it("binds the user's saved keys and leaves the zoom defaults on those chords unbound", () => {
+    const primary = mod(platform);
+    // The defect: both commands claimed the chord, so neither ran.
+    expect(registryFor(platform, SAVED_ON_ZOOM_CHORDS).resolve({ key: "0", code: "Digit0", ...primary })).toBeUndefined();
+
+    const registry = registryFor(platform, effective());
+    expect(registry.resolve({ key: "0", code: "Digit0", ...primary })).toBe("view.toggleRulers");
+    expect(registry.resolve({ key: "=", code: "Equal", ...primary })).toBe("view.toggleCrosshairs");
+    expect(registry.resolve({ key: "+", code: "Equal", shiftKey: true, ...primary })).toBe("view.toggleCrosshairs");
+    expect(registry.resolve({ key: "-", code: "Minus", ...primary })).toBe("layout.sendBackward");
+    // The zoom commands keep the defaults no saved key took.
+    expect(registry.resolve({ key: ">", code: "Period", shiftKey: true, ...primary })).toBe("view.zoomIn");
+    expect(registry.resolve({ key: "<", code: "Comma", shiftKey: true, ...primary })).toBe("view.zoomOut");
+    expect(registry.conflicts()).toEqual([]);
+    // Nothing yields without a saved key on its chord.
+    const unrelated = { commands: { "view.toggleRulers": ["Alt+Cmd+9"] } };
+    expect(effectiveShortcutOverrides(unrelated, platform)).toBe(unrelated);
+  });
+
+  it("shows the yielded zoom keys as unassigned in Preferences, its conflict check, and both menus", () => {
+    const actions = keyboardShortcutActions(platform);
+    const row = (id: string) => actions.find(action => action.id === id && action.scope === "commands")!;
+    expect(actionShortcutKeys(row(ACTUAL_SIZE_COMMAND_ID), effective())).toEqual([]);
+    expect(actionShortcutKeys(row("view.zoomIn"), effective())).toEqual(["Shift+Cmd+>"]);
+    expect(actionShortcutKeys(row("view.zoomOut"), effective())).toEqual(["Shift+Cmd+<"]);
+    expect(actionShortcutKeys(row("view.toggleRulers"), effective())).toEqual(["Cmd+0"]);
+    // Cmd/Ctrl+0 is Show Rulers' alone: taking it for Actual Size, or resetting Actual Size, asks first.
+    for (const edit of [{ kind: "assign", key: "Cmd+0" }, { kind: "reset" }] as const) {
+      const result = editShortcut(actions, SAVED_ON_ZOOM_CHORDS, row(ACTUAL_SIZE_COMMAND_ID), edit, platform);
+      expect(result.kind === "conflict" && result.actions.map(action => action.id), edit.kind).toEqual(["view.toggleRulers"]);
+    }
+    // The native menu drops the yielded accelerators instead of carrying the same key twice.
+    const native = nativeMenuShortcutOverrides(effective(), platform);
+    expect(native[ACTUAL_SIZE_COMMAND_ID]).toBeNull();
+    expect(native["view.toggleRulers"]).toBe(platform === "macos" ? "Cmd+0" : "Ctrl+0");
+    const view = buildAppMenuModel({
+      rulersVisible: true, crosshairsVisible: true, canUndo: true, canRedo: true, hasSelection: true,
+      hasSelectedMolecule: true, toolbars: [], platform, keybindingOverrides: effective()
+    }).find(section => section.id === "view")!;
+    const item = (id: string) => view.items.find(entry => entry.kind === "command" && entry.commandId === id);
+    expect(item(ACTUAL_SIZE_COMMAND_ID)).not.toHaveProperty("accelerator", "Cmd+0");
+    expect(item("view.toggleRulers")).toMatchObject({ accelerator: "Cmd+0" });
+  });
+});
+
 describe("native View menu", () => {
   const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src-tauri/src/lib.rs"), "utf8");
 
@@ -247,6 +301,22 @@ describe.each(PLATFORMS)("zoom keys in the document window (%s)", platform => {
     expect(scale()).toBe(1);
     field.remove();
     expect((await bare(canvas)).defaultPrevented).toBe(true);
+    expect(scale()).toBe(1.25);
+  });
+
+  it("runs the user's saved keys on the new zoom chords, and zooms with the classic chords", async () => {
+    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: SAVED_ON_ZOOM_CHORDS } });
+    await act(async () => root.render(createElement(MainWindow, { initialDocument: createPhase4Document("Saved keys"),
+      initialPaletteMode: "hidden", nativePalette: true, initialRulersVisible: false, initialCrosshairsVisible: false,
+      shortcutPlatform: platform })));
+    const canvas = container.querySelector<HTMLElement>('[aria-label="Document workspace"]')!;
+    expect(container.querySelector(".ruler-corner")).toBeNull();
+    expect((await press(canvas, { key: "0", code: "Digit0" })).defaultPrevented).toBe(true);
+    expect(container.querySelector(".ruler-corner")).not.toBeNull();
+    await press(canvas, { key: "=", code: "Equal" });
+    await press(canvas, { key: "-", code: "Minus" });
+    expect(scale()).toBe(1);
+    await press(canvas, { key: ">", code: "Period", shiftKey: true });
     expect(scale()).toBe(1.25);
   });
 });

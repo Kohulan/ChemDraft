@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   actionShortcutKeys, createHoverShortcutRegistry, editShortcut, hoverKeyFromEvent, recordedHoverKeyFromEvent, resolveHoverKey,
-  shiftedHoverKeyAlternate, type ShortcutAction
+  shiftedHoverKeyAlternate, withSavedShortcutsWinning, type ShortcutAction
 } from "./index";
 
 const save: ShortcutAction = { id: "document.save", scope: "commands", title: "Save", defaults: ["Mod+S"] };
@@ -26,6 +26,44 @@ describe.each(["macos", "windows"] as const)("shortcut edits on %s", platform =>
     if (reset.kind !== "updated") throw new Error("Expected reset shortcut");
     expect(actionShortcutKeys(save, reset.overrides)).toEqual(["Mod+S"]);
     expect(actionShortcutKeys(tool, reset.overrides)).toEqual([]);
+  });
+
+  it("lets a saved key win over a default added later on the same chord", () => {
+    // A user saved Mod+0 for Show Rulers before a release made Mod+0 Actual Size's default, and
+    // Mod+= for Zoom Out; Zoom In's default Mod+= (and "Mod++", the same chord) then yields too.
+    const rulers: ShortcutAction = { id: "view.toggleRulers", scope: "commands", title: "Show Rulers", defaults: ["Mod+;"] };
+    const actualSize: ShortcutAction = { id: "view.zoomPercent.100", scope: "commands", title: "Actual Size", defaults: ["Mod+0"] };
+    const zoomIn: ShortcutAction = { id: "view.zoomIn", scope: "commands", title: "Zoom In", defaults: ["Mod+=", "Shift+Mod+>"] };
+    const zoomOut: ShortcutAction = { id: "view.zoomOut", scope: "commands", title: "Zoom Out", defaults: ["Mod+-"] };
+    const quit: ShortcutAction = { id: "app.quit", scope: "commands", title: "Quit", defaults: ["Mod+Q"], lockedReason: "Reserved." };
+    const rows = [...actions, rulers, actualSize, zoomIn, zoomOut, quit];
+    const saved = { commands: { [rulers.id]: ["Mod+0"], [zoomOut.id]: ["Mod++"] }, atom: { [bromine.id]: ["0"] } };
+    const effective = withSavedShortcutsWinning(rows, saved, platform)!;
+    expect(effective.commands).toEqual({ ...saved.commands, [actualSize.id]: [], [zoomIn.id]: ["Shift+Mod+>"] });
+    expect(effective.atom).toBe(saved.atom);
+    // A command's own saved key never makes it yield, hover keys claim nothing, and nothing else moves.
+    expect(actionShortcutKeys(save, effective)).toEqual(["Mod+S"]);
+    const lockedChord = { commands: { [tool.id]: ["Mod+Q"] } };
+    expect(withSavedShortcutsWinning(rows, lockedChord, platform)).toBe(lockedChord);
+    expect(withSavedShortcutsWinning(rows, { commands: { [actualSize.id]: ["Mod+0", "Alt+Mod+0"] } }, platform))
+      .toEqual({ commands: { [actualSize.id]: ["Mod+0", "Alt+Mod+0"] } });
+    const untouched = { commands: { [rulers.id]: ["Mod+9"] } };
+    expect(withSavedShortcutsWinning(rows, untouched, platform)).toBe(untouched);
+    expect(withSavedShortcutsWinning(rows, undefined, platform)).toBeUndefined();
+
+    // The conflict check sees the keys in effect: Mod+0 belongs to Show Rulers, not to both ...
+    expect(editShortcut(rows, saved, tool, { kind: "assign", key: "Mod+0" }, platform)).toEqual({ kind: "conflict", actions: [rulers] });
+    expect(editShortcut(rows, saved, actualSize, { kind: "assign", key: "Mod+0" }, platform)).toEqual({ kind: "conflict", actions: [rulers] });
+    expect(editShortcut(rows, saved, actualSize, { kind: "reset" }, platform)).toEqual({ kind: "conflict", actions: [rulers] });
+    // ... a yielded default is free to take, and an edit never saves the yielded defaults.
+    expect(editShortcut(rows, saved, tool, { kind: "assign", key: "Mod+=" }, platform))
+      .toEqual({ kind: "conflict", actions: [zoomOut] });
+    const moved = editShortcut(rows, saved, tool, { kind: "assign", key: "Mod+7" }, platform);
+    expect(moved).toEqual({ kind: "updated", overrides: { ...saved, commands: { ...saved.commands, [tool.id]: ["Mod+7"] } } });
+    // Once the user's key leaves the chord, the default is back.
+    const freed = editShortcut(rows, saved, rulers, { kind: "reset" }, platform);
+    if (freed.kind !== "updated") throw new Error("Expected reset shortcut");
+    expect(actionShortcutKeys(actualSize, withSavedShortcutsWinning(rows, freed.overrides, platform))).toEqual(["Mod+0"]);
   });
 
   it("reports uppercase and lowercase hover conflicts independently", () => {

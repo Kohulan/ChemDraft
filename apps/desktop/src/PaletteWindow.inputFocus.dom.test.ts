@@ -577,6 +577,20 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     else expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("document.save", { preserveInputFocus: true });
   });
 
+  it("routes a key the user saved on a new zoom chord to the user's command, not to zoom", async () => {
+    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: { commands: { "view.toggleRulers": ["Cmd+0"] } } } });
+    await mountSettings();
+    const event = await press(document.body, "0", { code: "Digit0", metaKey: platform === "macos", ctrlKey: platform === "windows" });
+    // macOS leaves a menu chord to the app menu, which now carries Cmd+0 on Show Rulers only.
+    expect(event.defaultPrevented).toBe(platform === "windows");
+    if (platform === "windows") expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("view.toggleRulers");
+    else expect(sendPaletteCommand).not.toHaveBeenCalled();
+    // Zoom In and Zoom Out keep the chords no saved key took.
+    vi.mocked(sendPaletteCommand).mockClear();
+    await press(document.body, "-", { code: "Minus", metaKey: platform === "macos", ctrlKey: platform === "windows" });
+    expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("view.zoomOut");
+  });
+
   it("forwards without preserveInputFocus when no lease exists", async () => {
     await mountSettings();
     const event = await press(document.body, ">", { metaKey: platform === "macos", ctrlKey: platform === "windows", shiftKey: true });

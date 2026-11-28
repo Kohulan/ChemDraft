@@ -33,6 +33,7 @@ import { editHistoryDirection, forceDocumentHistoryCommandId, isCleanPaletteNumb
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
 import { useCompoundLayoutSettings } from "./useCompoundLayoutTools";
 import { KEYBINDING_SCHEME, loadKeybindingSettings } from "./keybindingSettings";
+import { effectiveShortcutOverrides } from "./keybindingPrecedence";
 import { TOOLBAR_SELECTION_KINDS, type ToolbarSelectionModel } from "./toolbars/toolbarSelectionKind";
 import { filterToolbarCustomizationCommands } from "./toolbars/toolbarCustomizationCommands";
 import { ToolbarCustomizeController } from "./toolbars/CustomizeMainToolbar/ToolbarCustomizeController";
@@ -250,7 +251,11 @@ export function PaletteWindow({
   const commandSpecsRef = useRef(commandSpecs);
   const commandSpecsSignatureRef = useRef(toolsetCommandSpecsSignature(commandSpecs));
   const [keybindingSettings, setKeybindingSettings] = useState(loadKeybindingSettings);
-  const shortcutOverrides = keybindingSettings.overrides?.[KEYBINDING_SCHEME];
+  // The keys in effect, as the document window binds them: a saved key wins over a default.
+  const shortcutOverrides = useMemo(
+    () => effectiveShortcutOverrides(keybindingSettings.overrides?.[KEYBINDING_SCHEME], platform),
+    [keybindingSettings.overrides, platform]
+  );
   useEffect(() => installPopoverEscapeRouting(), []);
 
   useEffect(() => {

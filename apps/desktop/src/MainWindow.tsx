@@ -1036,6 +1036,7 @@ import { arrangeSelectedDocumentObjects, arrangementSpacingRange, selectedArrang
 import { arrangementLayoutForCommand, arrangementGridAlignmentForCommand } from "./commands";
 import { KEYBINDING_SCHEME } from "./keybindingSettings";
 import { nativeMenuShortcutOverrides } from "./customKeyboardShortcuts";
+import { effectiveShortcutOverrides } from "./keybindingPrecedence";
 import { useShortcutPreference } from "./useShortcutPreference";
 import { confirmShortcutSetNoticeShown, peekShortcutSetNotice } from "./shortcutDefaultMigration";
 import { aboutCommand, openAbout } from "./about/aboutCommand";
@@ -3854,7 +3855,11 @@ export function MainWindow({
     }
   }, [activeTool]);
   const shortcutSettings = useShortcutPreference();
-  const shortcutOverrides = shortcutSettings.overrides?.[KEYBINDING_SCHEME];
+  // The keys in effect: a key the user saved wins over a default on the same chord.
+  const shortcutOverrides = useMemo(
+    () => effectiveShortcutOverrides(shortcutSettings.overrides?.[KEYBINDING_SCHEME], shortcutPlatform),
+    [shortcutSettings.overrides, shortcutPlatform]
+  );
   const hoverShortcuts = useMemo(() => createHoverShortcutTables(shortcutOverrides), [shortcutOverrides]);
   const hoverShortcutsRef = useRef(hoverShortcuts);
   hoverShortcutsRef.current = hoverShortcuts;
