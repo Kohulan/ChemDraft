@@ -482,6 +482,47 @@ describe("issue #424: malformed input fails safely", () => {
     ]);
   });
 
+  // B3 follow-up (RC9 round 7): only expanded abbreviations with an attachment were counted as
+  // carriers of their id. An attachment-free one (here nested in a sibling wrapper, whose own
+  // attachment is its carbon) sharing id 9 with a connected abbreviation went uncounted, so a bond
+  // naming 9 joined with no warning and 9 was retained as that atom's source id, in either order.
+  const unattachedWrapper = (id: string) =>
+    '<n id="50" p="220 100" NodeType="Fragment"><fragment id="51"><n id="52" p="220 100"/>' +
+    '<n id="53" p="210 100" NodeType="ExternalConnectionPoint"/><b id="54" B="53" E="52"/>' +
+    `<n id="${id}" p="240 100" NodeType="Fragment"><fragment id="60"><n id="61" p="240 100" Element="7"/></fragment>` +
+    '<t p="236 104"><s font="3" size="10" face="0">NH</s></t></n></fragment>' +
+    '<t p="216 104"><s font="3" size="10" face="0">R</s></t></n>';
+  const retainedIdsOf = (source: string) => {
+    const opened = openChemDraftPayload(`<CDXML>${fontTable}<page><fragment id="1">${source}</fragment><scheme id="99"/></page></CDXML>`);
+    const molecule = objectsOf<MoleculeObject>(opened.document!, "molecule")[0]!;
+    const atomIds = (molecule.compatibility?.unknown.cdxmlAtomIdsByAtomId ?? {}) as Record<string, string>;
+    const bonds = molecule.bonds.map(bond => [bond.fromAtomId, bond.toAtomId].map(id => molecule.atoms.find(atom => atom.id === id)!.element).join("-"));
+    return { opened, molecule, bonds, retained: Object.values(atomIds) };
+  };
+  it.each([
+    ["connected first", `${abbreviation("9", 140, 20, 8, "OH")}${unattachedWrapper("9")}`],
+    ["unattached first", `${unattachedWrapper("9")}${abbreviation("9", 140, 20, 8, "OH")}`]
+  ])("skips a bond naming an id an attachment-free abbreviation shares with a connected one (%s)", (_order, nodes) => {
+    const { molecule, bonds, opened, retained } = retainedIdsOf(`<n id="2" p="100 100"/>${nodes}<b id="4" B="2" E="9"/>`);
+    expect(molecule.atoms.map(atom => atom.element).sort()).toEqual(["C", "C", "N", "O"]);
+    expect(bonds).toEqual([]);
+    expect(opened.warnings.filter(w => w.code === "cdxml.bond_alias_id_ambiguous").map(w => w.message)).toEqual([
+      "CDXML bond 4 names node 9, an id carried by an expanded abbreviation and by another node; it was not joined to either and was skipped."
+    ]);
+    expect(retained).not.toContain("9");
+    expect(retained).toEqual(expect.arrayContaining(["2", "21", "50", "61"]));
+  });
+
+  it("still imports an attachment-free abbreviation whose id is unique", () => {
+    const { molecule, bonds, opened, retained } = retainedIdsOf(`<n id="2" p="100 100"/>${abbreviation("9", 140, 20, 8, "OH")}` +
+      `${unattachedWrapper("70")}<b id="4" B="2" E="9"/>`);
+    expect(molecule.atoms.map(atom => atom.element).sort()).toEqual(["C", "C", "N", "O"]);
+    expect(bonds).toEqual(["C-O"]);
+    expect(codes(opened.warnings)).not.toContain("cdxml.bond_alias_id_ambiguous");
+    expect(codes(opened.warnings)).not.toContain("cdxml.bond_endpoints_invalid");
+    expect(retained).toEqual(expect.arrayContaining(["2", "9", "50", "61"]));
+  });
+
   // B3 follow-up (OpenAI review, RC9 round 6): literal labels were looked up by id, so a plain oxygen
   // sharing id 7 with a Me nickname imported as Me too, with no warning that the oxygen had changed.
   it.each([

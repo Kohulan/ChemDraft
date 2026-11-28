@@ -4542,10 +4542,11 @@ interface ExpandedCdxmlNodes {
   bondElements: XmlElementView[];
   /**
    * Every expanded abbreviation (an alias), inner ones before the abbreviation holding them, with
-   * the id its connection point names in its nested fragment. A list, never a map keyed by id: two
-   * aliases carrying one id are both kept, so `resolveCdxmlFragmentSourceIds` sees the clash.
+   * the id its connection point names in its nested fragment, if it has one. A list, never a map
+   * keyed by id: two aliases carrying one id are both kept, so `resolveCdxmlFragmentSourceIds` sees
+   * the clash. An abbreviation without an attachment is listed too: it still carries its id.
    */
-  aliases: { aliasCdxmlId: string; attachmentCdxmlId: string }[];
+  aliases: { aliasCdxmlId: string; attachmentCdxmlId?: string }[];
   /** Node -> the label it keeps as a literal one. Keyed by the node itself, never by its id. */
   literalLabelByNode: Map<XmlElementView, string>;
   abbreviations: {
@@ -4655,9 +4656,11 @@ function expandCdxmlAbbreviationNodes(
     abbreviations.push({ source: atomElement, expanded: true, depth,
       atomNodes: inner.atomElements, attachmentCdxmlId: attachment });
     abbreviations.push(...inner.abbreviations);
-    if (attachment !== undefined) {
-      // The attachment may name a nested abbreviation; the chain is followed when ids are resolved.
-      aliases.push({ aliasCdxmlId: nodeId, attachmentCdxmlId: attachment });
+    // Every expanded wrapper carries its own id, attached or not, so a clash with it is always seen.
+    // The attachment may name a nested abbreviation; the chain is followed when ids are resolved.
+    // A wrapper with neither an id nor an attachment carries nothing and names nothing.
+    if (nodeId !== "" || attachment !== undefined) {
+      aliases.push({ aliasCdxmlId: nodeId, ...(attachment === undefined ? {} : { attachmentCdxmlId: attachment }) });
     }
   }
 
@@ -4681,7 +4684,7 @@ function cdxmlAtomLabelText(atomElement: XmlElementView): string | undefined {
  * A fragment's one resolution of source ids (AGENTS.md §7), decided before anything reads an id and
  * independent of node order. Phase A counts, in a single pass, every carrier of an id: each node of
  * the expanded fragment (plain atoms, expanded abbreviation internals, kept abbreviations) and each
- * expanded abbreviation (an alias). Attachment ids are references, not carriers. Phase B reads only
+ * expanded abbreviation (an alias), with or without an attachment. Attachment ids are references, not carriers. Phase B reads only
  * those counts: an id names a node only when exactly one carrier holds it and that carrier is a node;
  * an alias names an atom only when its own id and its attachment id (followed through nested
  * aliases) both resolve. Nothing is decided while the counts are still incomplete, so the order in
@@ -4700,7 +4703,7 @@ interface CdxmlSourceIdResolution {
 
 function resolveCdxmlFragmentSourceIds(
   nodes: readonly { sourceId: string; literalLabel?: string }[],
-  aliases: readonly { aliasCdxmlId: string; attachmentCdxmlId: string }[]
+  aliases: readonly { aliasCdxmlId: string; attachmentCdxmlId?: string }[]
 ): CdxmlSourceIdResolution {
   // Phase A: every carrier of every id, counted once over the whole fragment.
   const carrierCountBySourceId = new Map<string, number>();
@@ -4723,7 +4726,7 @@ function resolveCdxmlFragmentSourceIds(
     }
   }
   const aliasOutcome = new Map<string, { nodeIndex?: number; problem?: string }>();
-  const resolveAlias = (alias: { aliasCdxmlId: string; attachmentCdxmlId: string }, visiting: Set<string>): { nodeIndex?: number; problem?: string } => {
+  const resolveAlias = (alias: { aliasCdxmlId: string; attachmentCdxmlId?: string }, visiting: Set<string>): { nodeIndex?: number; problem?: string } => {
     const known = aliasOutcome.get(alias.aliasCdxmlId);
     if (known) return known;
     // A cycle of abbreviations naming each other resolves to nothing; no shared id caused it.
@@ -4731,7 +4734,9 @@ function resolveCdxmlFragmentSourceIds(
     visiting.add(alias.aliasCdxmlId);
     const attachment = alias.attachmentCdxmlId;
     let outcome: { nodeIndex?: number; problem?: string } = {};
-    if (count(attachment) > 1) {
+    if (attachment === undefined) {
+      // An abbreviation with no attachment names no atom; it only carries its id.
+    } else if (count(attachment) > 1) {
       outcome = { problem: `an expanded abbreviation whose attachment atom id ${attachment} is carried by ` +
         `${count(attachment)} nodes of its fragment; it was not joined to any of them and was skipped.` };
     } else if (nodeIndexBySourceId.has(attachment)) {
