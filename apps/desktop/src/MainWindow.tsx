@@ -971,6 +971,7 @@ import {
   defaultClipboardShortcut,
   detectDesktopShortcutPlatform,
   enableLastDocumentCloseAction,
+  installTextGuardedZoomMenuCommands,
   isZoomChordInTextField
 } from "./keyboardShortcuts";
 import { installBrowserReloadGuard, wasBrowserReloadPrevented } from "./browserReloadGuard";
@@ -16839,6 +16840,12 @@ export function MainWindow({
     window.addEventListener("pointerdown", handlePointerDown, true);
     return () => window.removeEventListener("pointerdown", handlePointerDown, true);
   }, [effectiveNativePalette]);
+
+  // The native View menu's zoom items off macOS: never while a text field here has focus, since
+  // their accelerators can fire before this page sees the key (keyboardShortcuts.ts).
+  useEffect(() => installTextGuardedZoomMenuCommands((commandId) => {
+    invokeCommandRef.current(commandId);
+  }), []);
 
   useEffect(() => {
     let active = true;

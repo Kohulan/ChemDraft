@@ -171,6 +171,33 @@ export function isZoomChordInTextField(
   return commandId !== undefined && ZOOM_CHORD_COMMAND_IDS.has(commandId);
 }
 
+/** The DOM event the native View menu's zoom items arrive on off macOS. Mirrors
+ * `DOM_ZOOM_MENU_COMMAND_EVENT` in src-tauri/src/lib.rs. */
+export const ZOOM_MENU_TEXT_GUARDED_EVENT = "chemdraft:native-zoom-menu-command";
+
+/**
+ * Run View ▸ Zoom In, Zoom Out and Actual Size from the native menu, unless a text field in this
+ * window has focus. Off macOS a menu accelerator can fire before the webview sees the key (Windows
+ * translates accelerators in the app's message loop), so `isZoomChordInTextField` never gets to
+ * claim the chord; Rust sends these items here instead of the ordinary command event
+ * (`zoom_menu_command_respects_text_focus`). A click on the item while a field has focus is dropped
+ * too: the menu cannot tell a click from its accelerator. Anything but a zoom command is ignored.
+ */
+export function installTextGuardedZoomMenuCommands(
+  run: (commandId: string) => void,
+  target: Window = window
+): () => void {
+  const listener = (event: Event) => {
+    const detail = (event as CustomEvent<{ commandId?: unknown } | null | undefined>).detail;
+    const commandId = detail?.commandId;
+    if (typeof commandId !== "string" || !ZOOM_CHORD_COMMAND_IDS.has(commandId)) return;
+    if (isEditableTarget(target.document.activeElement)) return;
+    run(commandId);
+  };
+  target.addEventListener(ZOOM_MENU_TEXT_GUARDED_EVENT, listener);
+  return () => target.removeEventListener(ZOOM_MENU_TEXT_GUARDED_EVENT, listener);
+}
+
 export function commandPlatformAlternates(commandId: string, platform: ShortcutPlatform): string[] {
   return PLATFORM_ALTERNATE_SHORTCUTS.filter(shortcut => shortcut.commandId === commandId && (shortcut.platform ?? platform) === platform)
     .map(shortcut => shortcut.keys.join("+"));

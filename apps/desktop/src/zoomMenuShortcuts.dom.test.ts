@@ -16,7 +16,10 @@ import { ACTUAL_SIZE_COMMAND_ID, ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
 import { createPhase4Document } from "./documentWorkflow";
 import { withStandaloneDrawingToolCommands } from "./drawingTools";
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
-import { createDesktopShortcutRegistry, createMainWindowShortcutCommands, isZoomChordInTextField } from "./keyboardShortcuts";
+import {
+  createDesktopShortcutRegistry, createMainWindowShortcutCommands, installTextGuardedZoomMenuCommands, isZoomChordInTextField,
+  ZOOM_MENU_TEXT_GUARDED_EVENT
+} from "./keyboardShortcuts";
 import { saveKeybindingSettings } from "./keybindingSettings";
 import { effectiveShortcutOverrides } from "./keybindingPrecedence";
 import { MainWindow } from "./MainWindow";
@@ -220,6 +223,56 @@ describe.each(PLATFORMS)("saved keys on the new zoom chords (%s)", platform => {
 describe("native View menu", () => {
   const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src-tauri/src/lib.rs"), "utf8");
 
+  it("sends its zoom items off macOS to the event that respects text focus", () => {
+    expect(source).toContain(`const DOM_ZOOM_MENU_COMMAND_EVENT: &str = "${ZOOM_MENU_TEXT_GUARDED_EVENT}";`);
+    const respects = source.split("fn zoom_menu_command_respects_text_focus(command_id: &str) -> bool {")[1]!.split("\n}\n")[0]!;
+    expect(respects).toContain('cfg!(not(target_os = "macos"))');
+    for (const id of ["ZOOM_IN_COMMAND_ID", "ZOOM_OUT_COMMAND_ID", "ACTUAL_SIZE_COMMAND_ID"]) expect(respects).toContain(id);
+    const emit = source.split("fn emit_menu_command<R: Runtime>(")[1]!.split("\nfn ")[0]!;
+    const guarded = emit.indexOf("zoom_menu_command_respects_text_focus(command_id)");
+    expect(guarded).toBeGreaterThan(-1);
+    expect(emit.indexOf("DOM_ZOOM_MENU_COMMAND_EVENT", guarded)).toBeGreaterThan(guarded);
+    // Ahead of the ordinary route to the document window.
+    expect(guarded).toBeLessThan(emit.indexOf("return emit_command_to_main(app, command_id);"));
+  });
+
+  it("runs a guarded zoom item only while no text field has focus", () => {
+    const run = vi.fn();
+    const stop = installTextGuardedZoomMenuCommands(run);
+    const send = (detail: unknown) => window.dispatchEvent(new CustomEvent(ZOOM_MENU_TEXT_GUARDED_EVENT, { detail }));
+    const canvas = document.createElement("div"); canvas.tabIndex = 0;
+    const field = Object.assign(document.createElement("input"), { type: "number" });
+    const textBox = document.createElement("textarea"); textBox.className = "text-object-editor";
+    const checkbox = Object.assign(document.createElement("input"), { type: "checkbox" });
+    document.body.append(canvas, field, textBox, checkbox);
+    try {
+      for (const focused of [field, textBox]) {
+        focused.focus();
+        for (const id of ZOOM_MENU_COMMAND_IDS) send({ commandId: id });
+        expect(run, focused.outerHTML).not.toHaveBeenCalled();
+      }
+      for (const focused of [canvas, checkbox]) {
+        focused.focus();
+        send({ commandId: "view.zoomIn" });
+        expect(run).toHaveBeenCalledExactlyOnceWith("view.zoomIn");
+        run.mockClear();
+      }
+      (document.activeElement as HTMLElement | null)?.blur();
+      send({ commandId: ACTUAL_SIZE_COMMAND_ID });
+      expect(run).toHaveBeenCalledExactlyOnceWith(ACTUAL_SIZE_COMMAND_ID);
+      run.mockClear();
+      // Only the zoom items come this way.
+      for (const detail of [{ commandId: "view.toggleRulers" }, { commandId: 1 }, null, undefined]) send(detail);
+      expect(run).not.toHaveBeenCalled();
+      stop();
+      send({ commandId: "view.zoomIn" });
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      for (const element of [canvas, field, textBox, checkbox]) element.remove();
+    }
+  });
+
   it("builds the three zoom items first in View, the same on every platform", () => {
     const viewMenu = source.split("fn create_view_menu<R: Runtime>")[1]!.split("fn create_toolbars_menu")[0]!;
     const items = viewMenu.split('"View",')[1]!;
@@ -282,6 +335,25 @@ describe.each(PLATFORMS)("zoom keys in the document window (%s)", platform => {
       expect(scale(), init.key).toBe(1);
     }
     field.remove();
+  });
+
+  it("runs the native menu's guarded zoom items, except while a text field has focus", async () => {
+    await act(async () => root.render(createElement(MainWindow, { initialDocument: createPhase4Document("Menu zoom"),
+      initialPaletteMode: "hidden", nativePalette: true, initialRulersVisible: false, initialCrosshairsVisible: false,
+      shortcutPlatform: platform })));
+    const canvas = container.querySelector<HTMLElement>('[aria-label="Document workspace"]')!;
+    const menu = async (commandId: string) => {
+      await act(async () => { window.dispatchEvent(new CustomEvent(ZOOM_MENU_TEXT_GUARDED_EVENT, { detail: { commandId } })); });
+    };
+    await menu("view.zoomIn");
+    expect(scale()).toBe(1.25);
+    const field = document.createElement("input"); field.type = "text";
+    canvas.append(field); field.focus();
+    for (const id of ZOOM_MENU_COMMAND_IDS) await menu(id);
+    expect(scale()).toBe(1.25);
+    field.remove();
+    await menu(ACTUAL_SIZE_COMMAND_ID);
+    expect(scale()).toBe(1);
   });
 
   it("types a bare key the user gave zoom into a focused text field, and zooms with it elsewhere", async () => {

@@ -202,6 +202,10 @@ const LINUX_CLOSE_WINDOW_FILE_MENU_ID: &str = "window.close.fileMenu";
 #[cfg(any(target_os = "linux", test))]
 const WINDOW_ACTION_EVENT: &str = "chemdraft://window-action";
 const DOM_COMMAND_EVENT: &str = "chemdraft:native-command";
+/// View > Zoom In, Zoom Out and Actual Size off macOS (`zoom_menu_command_respects_text_focus`):
+/// the document window runs them only while none of its text fields has focus. Mirrors
+/// `ZOOM_MENU_TEXT_GUARDED_EVENT` in apps/desktop/src/keyboardShortcuts.ts.
+const DOM_ZOOM_MENU_COMMAND_EVENT: &str = "chemdraft:native-zoom-menu-command";
 /// Which toolbar control a drawing tool was chosen through, dispatched by Rust into the toolbar
 /// windows (`toolbarToolChoice.ts`). Only Rust can put a DOM event into another webview.
 const TOOLBAR_TOOL_CHOICE_DOM_EVENT: &str = "chemdraft:toolbar-tool-choice";
@@ -10140,6 +10144,24 @@ fn menu_command_target_label<'a>(command_id: &str, focused_label: Option<&'a str
     }
 }
 
+/// Whether a View menu zoom item must leave the document alone while a text field has focus.
+///
+/// Off macOS a menu accelerator can fire before the webview sees the key: on Windows Tauri's
+/// message hook runs `TranslateAcceleratorW` on each queued key message ahead of dispatch, and GTK
+/// accelerators on Linux likewise act on the window first. The page then never gets to claim a
+/// zoom chord typed in a text field (`isZoomChordInTextField`), so these items go to a DOM event
+/// the document window drops while one of its text fields has focus. A click on the item while
+/// a field has focus is dropped the same way; the menu cannot tell a click from its accelerator.
+/// macOS needs no such route: AppKit offers a key to the page before the menu, the page claims a
+/// zoom chord typed in a text field, and a View menu zoom that arrives is a click.
+fn zoom_menu_command_respects_text_focus(command_id: &str) -> bool {
+    cfg!(not(target_os = "macos"))
+        && matches!(
+            command_id,
+            ZOOM_IN_COMMAND_ID | ZOOM_OUT_COMMAND_ID | ACTUAL_SIZE_COMMAND_ID
+        )
+}
+
 fn emit_menu_command<R: Runtime>(
     app: &tauri::AppHandle<R>,
     command_id: &str,
@@ -10173,6 +10195,18 @@ fn emit_menu_command<R: Runtime>(
         // Match the normal AppKit edit menus and dispatch to the key window's first responder.
         unsafe { application.sendAction_to_from(action, None, None) };
         return Ok(());
+    }
+    if target_label == MAIN_WINDOW_LABEL && zoom_menu_command_respects_text_focus(command_id) {
+        let main = app
+            .get_webview_window(MAIN_WINDOW_LABEL)
+            .ok_or_else(|| "Main document window is not available.".to_string())?;
+        return dispatch_dom_toolset_event(
+            &main,
+            &ToolsetCommandPayload {
+                command_id: command_id.to_string(),
+            },
+            DOM_ZOOM_MENU_COMMAND_EVENT,
+        );
     }
     if target_label == MAIN_WINDOW_LABEL {
         return emit_command_to_main(app, command_id);
@@ -14381,7 +14415,25 @@ mod tests {
             ACTUAL_SIZE_COMMAND_ID,
         ] {
             assert!(is_routed_menu_command(id), "{id}");
+            // The document window runs them, whichever window has focus ...
+            assert_eq!(
+                menu_command_target_label(id, Some("palette-core.main")),
+                MAIN_WINDOW_LABEL
+            );
+            // ... and off macOS only while none of its text fields has focus.
+            assert_eq!(
+                zoom_menu_command_respects_text_focus(id),
+                cfg!(not(target_os = "macos")),
+                "{id}"
+            );
         }
+        for id in ["view.zoomPercent.50", "view.toggleRulers", "edit.undo"] {
+            assert!(!zoom_menu_command_respects_text_focus(id), "{id}");
+        }
+        assert_eq!(
+            DOM_ZOOM_MENU_COMMAND_EVENT,
+            "chemdraft:native-zoom-menu-command"
+        );
         #[cfg(target_os = "macos")]
         assert_eq!(KeybindingScheme::ChemDraw.export(), "Ctrl+Command+E");
         #[cfg(not(target_os = "macos"))]
