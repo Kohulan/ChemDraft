@@ -202,10 +202,6 @@ const LINUX_CLOSE_WINDOW_FILE_MENU_ID: &str = "window.close.fileMenu";
 #[cfg(any(target_os = "linux", test))]
 const WINDOW_ACTION_EVENT: &str = "chemdraft://window-action";
 const DOM_COMMAND_EVENT: &str = "chemdraft:native-command";
-/// View > Zoom In, Zoom Out and Actual Size off macOS (`zoom_menu_command_respects_text_focus`):
-/// the document window runs them only while none of its text fields has focus. Mirrors
-/// `ZOOM_MENU_TEXT_GUARDED_EVENT` in apps/desktop/src/keyboardShortcuts.ts.
-const DOM_ZOOM_MENU_COMMAND_EVENT: &str = "chemdraft:native-zoom-menu-command";
 /// Which toolbar control a drawing tool was chosen through, dispatched by Rust into the toolbar
 /// windows (`toolbarToolChoice.ts`). Only Rust can put a DOM event into another webview.
 const TOOLBAR_TOOL_CHOICE_DOM_EVENT: &str = "chemdraft:toolbar-tool-choice";
@@ -1154,62 +1150,6 @@ fn native_menu_shortcut<R: Runtime>(
     default: &str,
 ) -> Option<String> {
     custom_menu_shortcut(app, id).unwrap_or_else(|| Some(default.to_owned()))
-}
-
-/// View > Zoom In, Zoom Out and Actual Size: the accelerator `native_menu_shortcut` gives, unless
-/// it could type or edit text (`accelerator_types_or_edits_text`), in which case the item gets none
-/// and the webview alone handles the key, behind its text-field test. Windows translates a menu
-/// accelerator before the webview sees the key, so a bare or Alt key the user gave zoom would
-/// otherwise eat the character typed in a text field. The webview already sends no such key
-/// (`nativeMenuShortcutOverrides`); this keeps the menu safe whatever it is sent.
-fn zoom_menu_shortcut<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    id: &str,
-    default: &str,
-) -> Option<String> {
-    native_menu_shortcut(app, id, default)
-        .filter(|accelerator| !accelerator_types_or_edits_text(accelerator))
-}
-
-/// Whether a menu accelerator's key could type or edit text in a focused field. Mirrors
-/// `keyTypesOrEditsText` in keyboardShortcuts.ts: a key without Cmd or Ctrl, Ctrl+Alt off macOS
-/// (AltGr, which types characters on many layouts), or a caret or deletion key with any modifiers.
-fn accelerator_types_or_edits_text(accelerator: &str) -> bool {
-    let (modifiers, key) = match accelerator.strip_suffix("++") {
-        Some(rest) => (rest, "+"),
-        None => accelerator.rsplit_once('+').unwrap_or(("", accelerator)),
-    };
-    let key = key.trim().to_ascii_lowercase();
-    if [
-        "arrowleft",
-        "arrowright",
-        "arrowup",
-        "arrowdown",
-        "left",
-        "right",
-        "up",
-        "down",
-        "home",
-        "end",
-        "pageup",
-        "pagedown",
-        "backspace",
-        "delete",
-    ]
-    .contains(&key.as_str())
-    {
-        return true;
-    }
-    let (mut command, mut alt) = (false, false);
-    for modifier in modifiers.split('+') {
-        match modifier.trim().to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" | "ctrl" | "control" | "cmdorctrl"
-            | "commandorcontrol" | "cmdorcontrol" | "commandorctrl" => command = true,
-            "alt" | "option" => alt = true,
-            _ => {}
-        }
-    }
-    !command || (!cfg!(target_os = "macos") && alt)
 }
 
 fn custom_menu_shortcut<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Option<Option<String>> {
@@ -10200,24 +10140,6 @@ fn menu_command_target_label<'a>(command_id: &str, focused_label: Option<&'a str
     }
 }
 
-/// Whether a View menu zoom item must leave the document alone while a text field has focus.
-///
-/// Off macOS a menu accelerator can fire before the webview sees the key: on Windows Tauri's
-/// message hook runs `TranslateAcceleratorW` on each queued key message ahead of dispatch, and GTK
-/// accelerators on Linux likewise act on the window first. The page then never gets to claim a
-/// zoom chord typed in a text field (`isZoomChordInTextField`), so these items go to a DOM event
-/// the document window drops while one of its text fields has focus. A click on the item while
-/// a field has focus is dropped the same way; the menu cannot tell a click from its accelerator.
-/// macOS needs no such route: AppKit offers a key to the page before the menu, the page claims a
-/// zoom chord typed in a text field, and a View menu zoom that arrives is a click.
-fn zoom_menu_command_respects_text_focus(command_id: &str) -> bool {
-    cfg!(not(target_os = "macos"))
-        && matches!(
-            command_id,
-            ZOOM_IN_COMMAND_ID | ZOOM_OUT_COMMAND_ID | ACTUAL_SIZE_COMMAND_ID
-        )
-}
-
 fn emit_menu_command<R: Runtime>(
     app: &tauri::AppHandle<R>,
     command_id: &str,
@@ -10251,18 +10173,6 @@ fn emit_menu_command<R: Runtime>(
         // Match the normal AppKit edit menus and dispatch to the key window's first responder.
         unsafe { application.sendAction_to_from(action, None, None) };
         return Ok(());
-    }
-    if target_label == MAIN_WINDOW_LABEL && zoom_menu_command_respects_text_focus(command_id) {
-        let main = app
-            .get_webview_window(MAIN_WINDOW_LABEL)
-            .ok_or_else(|| "Main document window is not available.".to_string())?;
-        return dispatch_dom_toolset_event(
-            &main,
-            &ToolsetCommandPayload {
-                command_id: command_id.to_string(),
-            },
-            DOM_ZOOM_MENU_COMMAND_EVENT,
-        );
     }
     if target_label == MAIN_WINDOW_LABEL {
         return emit_command_to_main(app, command_id);
@@ -10873,21 +10783,18 @@ impl KeybindingScheme {
         }
     }
 
+    /// Zoom In's classic key, Shift+Cmd/Ctrl+> (keybindingScheme.ts). muda has no ">" key, so the
+    /// item carries the same physical key on a US layout: Shift+period.
     fn zoom_in(self) -> &'static str {
         match self {
-            Self::ChemDraw => "CmdOrCtrl+=",
+            Self::ChemDraw => "Shift+CmdOrCtrl+.",
         }
     }
 
+    /// Zoom Out's classic key, Shift+Cmd/Ctrl+<, as Shift+comma (see `zoom_in`).
     fn zoom_out(self) -> &'static str {
         match self {
-            Self::ChemDraw => "CmdOrCtrl+-",
-        }
-    }
-
-    fn actual_size(self) -> &'static str {
-        match self {
-            Self::ChemDraw => "CmdOrCtrl+0",
+            Self::ChemDraw => "Shift+CmdOrCtrl+,",
         }
     }
 }
@@ -11896,27 +11803,27 @@ fn create_view_menu<R: Runtime>(
     scheme: KeybindingScheme,
 ) -> tauri::Result<Submenu<R>> {
     // The same items on every platform: app-wide on macOS, the document window's menu elsewhere
-    // (`install_app_menu`). The webview binds the same keys, so they work where WebView2 keeps them.
+    // (`install_app_menu`). Zoom In/Out show their existing keys; Actual Size has no default key.
     let zoom_in = MenuItem::with_id(
         app,
         ZOOM_IN_COMMAND_ID,
         "Zoom In",
         true,
-        zoom_menu_shortcut(app, ZOOM_IN_COMMAND_ID, scheme.zoom_in()),
+        native_menu_shortcut(app, ZOOM_IN_COMMAND_ID, scheme.zoom_in()),
     )?;
     let zoom_out = MenuItem::with_id(
         app,
         ZOOM_OUT_COMMAND_ID,
         "Zoom Out",
         true,
-        zoom_menu_shortcut(app, ZOOM_OUT_COMMAND_ID, scheme.zoom_out()),
+        native_menu_shortcut(app, ZOOM_OUT_COMMAND_ID, scheme.zoom_out()),
     )?;
     let actual_size = MenuItem::with_id(
         app,
         ACTUAL_SIZE_COMMAND_ID,
         "Actual Size",
         true,
-        zoom_menu_shortcut(app, ACTUAL_SIZE_COMMAND_ID, scheme.actual_size()),
+        None::<&str>,
     )?;
     let zoom_separator = PredefinedMenuItem::separator(app)?;
     // Real checked state (from JS), not a hardcoded true — otherwise a full-menu rebuild would
@@ -14458,79 +14365,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zoom_items_take_no_accelerator_that_could_type_text() {
-        let macos = cfg!(target_os = "macos");
-        // The built-in keys and Cmd/Ctrl chords stay accelerators.
-        for accelerator in [
-            KeybindingScheme::ChemDraw.zoom_in(),
-            KeybindingScheme::ChemDraw.zoom_out(),
-            KeybindingScheme::ChemDraw.actual_size(),
-            "Cmd+9",
-            "Ctrl+Shift+0",
-            "Shift+Cmd+>",
-            "CmdOrCtrl++",
-        ] {
-            assert!(
-                !accelerator_types_or_edits_text(accelerator),
-                "{accelerator}"
-            );
-        }
-        // Bare, Shift and Alt keys and caret keys never become one.
-        for accelerator in [
-            "X",
-            "x",
-            "Shift+X",
-            "Alt+ArrowLeft",
-            "Alt+0",
-            "=",
-            "+",
-            "Cmd+ArrowLeft",
-            "Ctrl+Backspace",
-            "Shift+Home",
-        ] {
-            assert!(
-                accelerator_types_or_edits_text(accelerator),
-                "{accelerator}"
-            );
-        }
-        // Ctrl+Alt is AltGr off macOS, an ordinary chord on macOS.
-        assert_eq!(accelerator_types_or_edits_text("Ctrl+Alt+0"), !macos);
-        assert_eq!(accelerator_types_or_edits_text("Alt+Cmd+0"), !macos);
-    }
-
-    #[test]
     fn the_native_menu_has_one_shortcut_set() {
         assert_eq!(KeybindingScheme::default(), KeybindingScheme::ChemDraw);
         assert_eq!(KeybindingScheme::ChemDraw.rulers(), "CmdOrCtrl+;");
         assert_eq!(KeybindingScheme::ChemDraw.crosshairs(), "Alt+CmdOrCtrl+X");
-        assert_eq!(KeybindingScheme::ChemDraw.zoom_in(), "CmdOrCtrl+=");
-        assert_eq!(KeybindingScheme::ChemDraw.zoom_out(), "CmdOrCtrl+-");
-        assert_eq!(KeybindingScheme::ChemDraw.actual_size(), "CmdOrCtrl+0");
+        // The View menu's zoom items keep the classic keys; no Cmd/Ctrl+=, - or 0 default.
+        assert_eq!(KeybindingScheme::ChemDraw.zoom_in(), "Shift+CmdOrCtrl+.");
+        assert_eq!(KeybindingScheme::ChemDraw.zoom_out(), "Shift+CmdOrCtrl+,");
         for id in [
             ZOOM_IN_COMMAND_ID,
             ZOOM_OUT_COMMAND_ID,
             ACTUAL_SIZE_COMMAND_ID,
         ] {
             assert!(is_routed_menu_command(id), "{id}");
-            // The document window runs them, whichever window has focus ...
-            assert_eq!(
-                menu_command_target_label(id, Some("palette-core.main")),
-                MAIN_WINDOW_LABEL
-            );
-            // ... and off macOS only while none of its text fields has focus.
-            assert_eq!(
-                zoom_menu_command_respects_text_focus(id),
-                cfg!(not(target_os = "macos")),
-                "{id}"
-            );
         }
-        for id in ["view.zoomPercent.50", "view.toggleRulers", "edit.undo"] {
-            assert!(!zoom_menu_command_respects_text_focus(id), "{id}");
-        }
-        assert_eq!(
-            DOM_ZOOM_MENU_COMMAND_EVENT,
-            "chemdraft:native-zoom-menu-command"
-        );
         #[cfg(target_os = "macos")]
         assert_eq!(KeybindingScheme::ChemDraw.export(), "Ctrl+Command+E");
         #[cfg(not(target_os = "macos"))]

@@ -563,53 +563,15 @@ describe("keeping every valid custom key when the two stores disagree", () => {
     expect(merged.dropped).toBe(2);
   });
 
-  it("checks a cached entry against saved keys only, never against a default", () => {
-    // Open's cached Mod+F9 collides with the native Save's saved key: dropped. Rulers' cached Mod+O is
-    // Open's default, not a saved key, so it is kept: a default never deletes a saved key.
+  it("drops a kept entry whose key a dropped entry gives back to its command", () => {
+    // Open's cached Mod+F9 collides with the native Save; dropping it gives Open its Mod+O back, so the
+    // cached Rulers entry that took Mod+O can no longer stay either.
     const merged = mergeStoredShortcutOverrides(
       { commands: { "document.save": ["Mod+F9"] } },
       { commands: { "view.toggleRulers": ["Mod+O"], "document.open": ["Mod+F9"] } },
       "macos"
     );
-    expect(merged).toEqual({ overrides: { commands: { "document.save": ["Mod+F9"], "view.toggleRulers": ["Mod+O"] } }, dropped: 1 });
-  });
-
-  describe.each(["macos", "windows"] as const)("the 1.2.3 zoom defaults on %s", platform => {
-    it("keeps a cache-only Cmd/Ctrl+0 saved for Show Rulers", () => {
-      const merged = mergeStoredShortcutOverrides({}, { commands: { "view.toggleRulers": ["Mod+0"] } }, platform);
-      expect(merged).toEqual({ overrides: { commands: { "view.toggleRulers": ["Mod+0"] } }, dropped: 0 });
-      const beside = mergeStoredShortcutOverrides(
-        { commands: { "document.save": ["Mod+F9"] } },
-        { commands: { "view.toggleRulers": ["Mod+0"], "view.zoomIn": ["Mod+="] } },
-        platform
-      );
-      expect(beside).toEqual({
-        overrides: { commands: { "document.save": ["Mod+F9"], "view.toggleRulers": ["Mod+0"], "view.zoomIn": ["Mod+="] } },
-        dropped: 0
-      });
-    });
-
-    it.each(["native", "cache-only"] as const)("keeps a %s Cmd/Ctrl+0 for Show Rulers through startup, pruning nothing", async store => {
-      const rulers = { commands: { "view.toggleRulers": ["Mod+0"] } };
-      const fake = install({
-        platform,
-        preferences: { shortcutScheme: "chemdraw", ...(store === "native" ? { shortcutOverrides: { chemdraw: rulers } } : {}) },
-        local: { [KEYBINDING_STORAGE_KEY]: JSON.stringify({ scheme: "chemdraw", overrides: { chemdraw: rulers } }) }
-      });
-      expect(await migrateShortcutDefault(fake.host)).toEqual({ kind: "current" });
-      expect(fake.preferences().shortcutOverrides?.chemdraw).toEqual(rulers);
-      expect(fake.cache()?.overrides?.chemdraw).toEqual(rulers);
-      expect(loadKeybindingSettingsFrom(fake.storage).overrides?.chemdraw).toEqual(rulers);
-      // A second launch keeps it too.
-      expect(await migrateShortcutDefault(fake.host)).toEqual({ kind: "current" });
-      expect(fake.preferences().shortcutOverrides?.chemdraw).toEqual(rulers);
-      expect(fake.cache()?.overrides?.chemdraw).toEqual(rulers);
-    });
-
-    it("carries a retired preset's key onto a new zoom default's chord", () => {
-      const merged = mergeLegacyShortcutOverrides({ commands: { "view.toggleRulers": ["Mod+0"] } }, undefined, platform);
-      expect(merged).toEqual({ overrides: { commands: { "view.toggleRulers": ["Mod+0"] } }, kept: 1, dropped: 0 });
-    });
+    expect(merged).toEqual({ overrides: { commands: { "document.save": ["Mod+F9"] } }, dropped: 2 });
   });
 });
 

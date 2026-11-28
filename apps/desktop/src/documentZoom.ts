@@ -24,8 +24,7 @@ export const ACTUAL_SIZE_COMMAND_ID = documentZoomCommandId(100);
 /** The View menu's zoom commands, in menu order: Zoom In, Zoom Out, Actual Size. */
 export const ZOOM_MENU_COMMAND_IDS: readonly string[] = ["view.zoomIn", "view.zoomOut", ACTUAL_SIZE_COMMAND_ID];
 export const documentZoomActions: CommandSpec[] = DOCUMENT_ZOOM_PRESETS.map(percent => ({
-  id: documentZoomCommandId(percent), title: `Zoom to ${percent}%`, icon: "zoomIn", source: "core", category: "view",
-  ...(percent === 100 ? { shortcut: "Cmd+0" } : {})
+  id: documentZoomCommandId(percent), title: `Zoom to ${percent}%`, icon: "zoomIn", source: "core", category: "view"
 }));
 
 /** Old sessions stored a 50% floor. All document tabs must support the new presets. */

@@ -1,6 +1,5 @@
 import type { ShortcutPlatform, ShortcutRegistry } from "@chemdraft/shortcut-engine";
 import { ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
-import { detectDesktopShortcutPlatform, isTextFieldKey } from "./keyboardShortcuts";
 import { aboutCommand } from "./about/aboutCommand";
 import { SHOW_TOUR_COMMAND } from "./tour/tourCommands";
 
@@ -60,11 +59,12 @@ export const NATIVE_MENU_COMMAND_IDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Menu commands a palette forwards itself on macOS instead of leaving the key to AppKit. AppKit's
- * key equivalent matches only the menu's own chord (Cmd+=), not the other chords the registry
- * binds to these commands: Cmd+Shift+= (how "Cmd+plus" is usually typed) and the classic
- * Shift+Cmd+> / Shift+Cmd+<. Forwarding calls preventDefault, which keeps AppKit's menu out, so
- * each press still zooms exactly once.
+ * Menu commands a palette forwards itself on macOS instead of leaving the key to AppKit: the View
+ * menu's zoom items. Palettes forwarded zoom keys before these items existed, and AppKit's key
+ * equivalent is no safe stand-in: the native item can only carry Shift+Cmd+. / Shift+Cmd+, (muda has
+ * no ">" or "<" key), which AppKit need not match against the ">" / "<" a Shift+Cmd press of those
+ * keys reports, and a key the user gave zoom may not reach the native menu at all. Forwarding calls
+ * preventDefault, which keeps AppKit's menu out, so each press still zooms exactly once.
  */
 const PALETTE_FORWARDED_MENU_COMMAND_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_IDS);
 
@@ -74,18 +74,9 @@ export function paletteLeavesChordToNativeMenu(commandId: string, platform: Shor
 }
 
 /** Resolve app actions through the palette's actual bindings, bypassing only the registry's
- * text-target filter. Editing, clipboard and drawing commands never use this route. A key that
- * belongs to a focused text control (`isTextFieldKey`, asked of `target`: the palette's own key
- * target, which is the leased control while focus is still being acquired) is never an app action
- * here, so the palette neither cancels it, commits a draft for it, nor forwards it. */
-export function paletteMenuShortcut(
-  event: KeyboardEvent,
-  registry: ShortcutRegistry,
-  target: EventTarget | null = event.target,
-  platform: ShortcutPlatform = detectDesktopShortcutPlatform()
-): string | undefined {
+ * text-target filter. Editing, clipboard and drawing commands never use this route. */
+export function paletteMenuShortcut(event: KeyboardEvent, registry: ShortcutRegistry): string | undefined {
   if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey || event.altKey)) return;
-  if (isTextFieldKey({ key: event.key, altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, target }, platform)) return;
   const command = registry.resolve({
     key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
     altKey: event.altKey, shiftKey: event.shiftKey, repeat: event.repeat

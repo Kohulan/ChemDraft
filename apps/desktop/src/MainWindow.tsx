@@ -970,9 +970,7 @@ import {
   createMainWindowShortcutCommands,
   defaultClipboardShortcut,
   detectDesktopShortcutPlatform,
-  enableLastDocumentCloseAction,
-  installTextGuardedZoomMenuCommands,
-  isZoomChordInTextField
+  enableLastDocumentCloseAction
 } from "./keyboardShortcuts";
 import { installBrowserReloadGuard, wasBrowserReloadPrevented } from "./browserReloadGuard";
 import { assertDocumentSize, decodeNativeDocumentContents, documentContentsKey, readBrowserDocumentFile, readNativeDocumentFile, type DocumentContents } from "./documentText";
@@ -1037,7 +1035,6 @@ import { arrangeSelectedDocumentObjects, arrangementSpacingRange, selectedArrang
 import { arrangementLayoutForCommand, arrangementGridAlignmentForCommand } from "./commands";
 import { KEYBINDING_SCHEME } from "./keybindingSettings";
 import { nativeMenuShortcutOverrides } from "./customKeyboardShortcuts";
-import { effectiveShortcutOverrides } from "./keybindingPrecedence";
 import { useShortcutPreference } from "./useShortcutPreference";
 import { confirmShortcutSetNoticeShown, peekShortcutSetNotice } from "./shortcutDefaultMigration";
 import { aboutCommand, openAbout } from "./about/aboutCommand";
@@ -1962,7 +1959,7 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
 
-const CURRENT_BUILD_STAMP = "11.28.11.00-opus";
+const CURRENT_BUILD_STAMP = "11.28.10.00-opus";
 
 const NUMERIC_ENTRY_DURING_DRAG_STATUS = "Finish the current drag, then enter a value";
 
@@ -3856,11 +3853,7 @@ export function MainWindow({
     }
   }, [activeTool]);
   const shortcutSettings = useShortcutPreference();
-  // The keys in effect: a key the user saved wins over a default on the same chord.
-  const shortcutOverrides = useMemo(
-    () => effectiveShortcutOverrides(shortcutSettings.overrides?.[KEYBINDING_SCHEME], shortcutPlatform),
-    [shortcutSettings.overrides, shortcutPlatform]
-  );
+  const shortcutOverrides = shortcutSettings.overrides?.[KEYBINDING_SCHEME];
   const hoverShortcuts = useMemo(() => createHoverShortcutTables(shortcutOverrides), [shortcutOverrides]);
   const hoverShortcutsRef = useRef(hoverShortcuts);
   hoverShortcutsRef.current = hoverShortcuts;
@@ -16234,13 +16227,8 @@ export function MainWindow({
     // text formatting must reach their registered commands first. Resolve without the editable-target
     // filter, using the same platform-aware registry as the canvas, and keep the #273 flush path.
     const commandFromInlineEditor = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.key === "Process" || event.keyCode === 229) return;
-      // Typing never zooms: claim a zoom chord in any text field so macOS's menu cannot take it.
-      if (isZoomChordInTextField(event, shortcutRegistry, shortcutPlatform)) {
-        event.preventDefault();
-        return;
-      }
-      if (isBlockedByModalDialog(event.target) || !(event.target instanceof Element) ||
+      if (event.defaultPrevented || event.isComposing || event.key === "Process" || event.keyCode === 229 ||
+          isBlockedByModalDialog(event.target) || !(event.target instanceof Element) ||
           !event.target.matches(".text-object-editor, [data-table-cell-editor] textarea, [data-atom-label-editor], [data-bracket-label-editor]")) return;
       const commandId = shortcutRegistry.resolve({
         key: event.key, code: event.code, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
@@ -16840,12 +16828,6 @@ export function MainWindow({
     window.addEventListener("pointerdown", handlePointerDown, true);
     return () => window.removeEventListener("pointerdown", handlePointerDown, true);
   }, [effectiveNativePalette]);
-
-  // The native View menu's zoom items off macOS: never while a text field here has focus, since
-  // their accelerators can fire before this page sees the key (keyboardShortcuts.ts).
-  useEffect(() => installTextGuardedZoomMenuCommands((commandId) => {
-    invokeCommandRef.current(commandId);
-  }), []);
 
   useEffect(() => {
     let active = true;

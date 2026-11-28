@@ -5,7 +5,6 @@
 
 import { createHoverShortcutRegistry, type ShortcutOverrides, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { atomLabelCommandId, fragmentAtomDrawingHotkeys, fragmentBondDrawingHotkeys, numericAtomDrawingHotkeys, numericBondDrawingHotkeys, type CommandSpec } from "./commands";
-import { ACTUAL_SIZE_COMMAND_ID } from "./documentZoom";
 import { formatShortcutLabel } from "./toolsets";
 
 /**
@@ -36,8 +35,8 @@ export const DEFAULT_COMMAND_SHORTCUT_OVERRIDES: Readonly<Record<string, string 
 
   // --- Menu chords that differ from the registry's keys ---
   "export.open": "Ctrl+Cmd+E",
-  // Zoom In/Out keep the registry's Cmd+= / Cmd+- (the View menu's keys); the classic Magnify and
-  // Reduce chords, Shift+Cmd+> / Shift+Cmd+<, are bound beside them as alternates (keyboardShortcuts.ts).
+  "view.zoomIn": "Shift+Cmd+>", // Magnify
+  "view.zoomOut": "Shift+Cmd+<", // Reduce
   "view.toggleRulers": "Cmd+;",
   "view.toggleCrosshairs": "Alt+Cmd+X",
   // The classic Object menu has only front/back on Cmd+[ / Cmd+] (yes, that
@@ -49,19 +48,6 @@ export const DEFAULT_COMMAND_SHORTCUT_OVERRIDES: Readonly<Record<string, string 
   // "Rotate 180° horizontal/vertical" in classic terms.
   "layout.flipHorizontal": "Shift+Cmd+H",
   "layout.flipVertical": "Shift+Cmd+V"
-};
-
-/**
- * Defaults a release added after users could already have saved the same chord for something else:
- * 1.2.3's View menu zoom keys (Cmd/Ctrl+=, Cmd/Ctrl+- and Cmd/Ctrl+0). Owner rule: a user's existing
- * saved key always wins, and such a default simply stays unassigned for that user while one of
- * their saved keys holds its chord (`withYieldedDefaults` in the shortcut engine, computed on read).
- * Nothing the user saved is changed. Every other default is an ordinary default.
- */
-export const YIELDING_DEFAULT_SHORTCUTS: Readonly<Record<string, string>> = {
-  "view.zoomIn": "Cmd+=",
-  "view.zoomOut": "Cmd+-",
-  [ACTUAL_SIZE_COMMAND_ID]: "Cmd+0"
 };
 
 /**

@@ -480,7 +480,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
       ["s", false, "document.save"], ["s", true, "document.saveAs"], ["o", false, "document.open"],
       ["n", false, "document.new"], ["w", false, "document.closeTab"],
       ["e", false, "export.open", true], [",", false, "view.togglePreferences"],
-      [";", false, "view.toggleRulers"]
+      ["<", true, "view.zoomOut"], [";", false, "view.toggleRulers"]
     ] as const) {
       // A new draft for each command; an acknowledged prior value must not mask this edit.
       await snapshot(31);
@@ -496,71 +496,6 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
         .toBeLessThan(vi.mocked(sendPaletteCommand).mock.invocationCallOrder[0]!);
       expect(input.dataset.paletteNumberDraft).toBe("false");
       expect(document.activeElement).toBe(input);
-    }
-  });
-
-  it.each(["typed draft", "clean value"])("does nothing to the document on a zoom chord in a number field with a %s", async (kind) => {
-    const input = await mountSettings();
-    await clickControl(input);
-    if (kind === "typed draft") await type(input, "31");
-    const draft = input.dataset.paletteNumberDraft;
-    const value = input.value;
-    // Stands in for macOS's app-wide View menu, which takes a key equivalent the page leaves unclaimed.
-    const menu = vi.fn();
-    const menuDefault = (event: KeyboardEvent) => { if (!event.defaultPrevented) menu(event.key); };
-    window.addEventListener("keydown", menuDefault);
-    const modifier = { ctrlKey: platform === "windows", metaKey: platform === "macos" };
-    try {
-      for (const [key, code, shiftKey] of [
-        ["=", "Equal", false], ["+", "Equal", true], ["-", "Minus", false], ["0", "Digit0", false],
-        [">", "Period", true], ["<", "Comma", true]
-      ] as const) {
-        const event = await press(input, key, { ...modifier, code, shiftKey });
-        expect(event.defaultPrevented, key).toBe(true);
-      }
-      expect(menu).not.toHaveBeenCalled();
-      expect(sendPaletteCommand).not.toHaveBeenCalled();
-      expect(sendPaletteCommandCommit).not.toHaveBeenCalled();
-      expect(input.dataset.paletteNumberDraft).toBe(draft);
-      expect(input.value).toBe(value);
-      expect(document.activeElement).toBe(input);
-      // Other app chords keep their route: Save still settles the draft first and forwards.
-      const save = await press(input, "s", modifier);
-      expect(save.defaultPrevented).toBe(kind === "typed draft" || platform === "windows");
-    } finally {
-      window.removeEventListener("keydown", menuDefault);
-    }
-  });
-
-  it.each(["typed draft", "clean value"])("leaves X and Alt+Left to a number field with a %s when the user gave them to Zoom In", async (kind) => {
-    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: { commands: { "view.zoomIn": ["X", "Alt+ArrowLeft"], "tool.bond": [] } } } });
-    const input = await mountSettings();
-    await clickControl(input);
-    if (kind === "typed draft") await type(input, "31");
-    const draft = input.dataset.paletteNumberDraft;
-    const value = input.value;
-    for (const [key, init] of [["x", { code: "KeyX" }], ["ArrowLeft", { code: "ArrowLeft", altKey: true }]] as const) {
-      // The field's own key: not cancelled, no draft committed, nothing forwarded.
-      for (const target of [input, document.body]) {
-        const event = await press(target, key, init);
-        expect(event.defaultPrevented, `${key} on ${target.tagName}`).toBe(false);
-      }
-    }
-    expect(sendPaletteCommand).not.toHaveBeenCalled();
-    expect(sendPaletteCommandCommit).not.toHaveBeenCalled();
-    expect(input.dataset.paletteNumberDraft).toBe(draft);
-    expect(input.value).toBe(value);
-    expect(document.activeElement).toBe(input);
-  });
-
-  it("zooms with X and Alt+Left the user gave Zoom In when no text field owns the key", async () => {
-    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: { commands: { "view.zoomIn": ["X", "Alt+ArrowLeft"], "tool.bond": [] } } } });
-    await mountSettings();
-    for (const [key, init] of [["x", { code: "KeyX" }], ["ArrowLeft", { code: "ArrowLeft", altKey: true }]] as const) {
-      vi.mocked(sendPaletteCommand).mockClear();
-      const event = await press(document.body, key, init);
-      expect(event.defaultPrevented, key).toBe(true);
-      expect(sendPaletteCommand, key).toHaveBeenCalledExactlyOnceWith("view.zoomIn");
     }
   });
 
@@ -607,20 +542,6 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     expect(save.defaultPrevented).toBe(platform === "windows");
     if (platform === "macos") expect(sendPaletteCommand).not.toHaveBeenCalled();
     else expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("document.save", { preserveInputFocus: true });
-  });
-
-  it("routes a key the user saved on a new zoom chord to the user's command, not to zoom", async () => {
-    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: { commands: { "view.toggleRulers": ["Cmd+0"] } } } });
-    await mountSettings();
-    const event = await press(document.body, "0", { code: "Digit0", metaKey: platform === "macos", ctrlKey: platform === "windows" });
-    // macOS leaves a menu chord to the app menu, which now carries Cmd+0 on Show Rulers only.
-    expect(event.defaultPrevented).toBe(platform === "windows");
-    if (platform === "windows") expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("view.toggleRulers");
-    else expect(sendPaletteCommand).not.toHaveBeenCalled();
-    // Zoom In and Zoom Out keep the chords no saved key took.
-    vi.mocked(sendPaletteCommand).mockClear();
-    await press(document.body, "-", { code: "Minus", metaKey: platform === "macos", ctrlKey: platform === "windows" });
-    expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("view.zoomOut");
   });
 
   it("forwards without preserveInputFocus when no lease exists", async () => {

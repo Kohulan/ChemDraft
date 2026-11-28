@@ -337,9 +337,10 @@ export function buildAppMenuModel(context: AppMenuContext): AppMenuSection[] {
       label: "View",
       items: [
         // The toolbar zoom widget's own commands (`documentZoom.ts`); lib.rs `create_view_menu`.
-        command("view.zoomIn", "Zoom In", { accelerator: "Cmd+=" }),
-        command("view.zoomOut", "Zoom Out", { accelerator: "Cmd+-" }),
-        command(ACTUAL_SIZE_COMMAND_ID, "Actual Size", { accelerator: "Cmd+0" }),
+        // Zoom In/Out show their classic keys (keybindingScheme.ts); Actual Size has none.
+        command("view.zoomIn", "Zoom In", { accelerator: "Shift+Cmd+>" }),
+        command("view.zoomOut", "Zoom Out", { accelerator: "Shift+Cmd+<" }),
+        command(ACTUAL_SIZE_COMMAND_ID, "Actual Size"),
         separator(),
         command("view.toggleRulers", "Show Rulers", {
           accelerator: "Cmd+;",

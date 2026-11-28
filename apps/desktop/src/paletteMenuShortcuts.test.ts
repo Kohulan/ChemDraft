@@ -21,9 +21,9 @@ it("keeps palette native-menu routes exactly in step with Rust, including named 
   }
 });
 
-it("forwards the View menu's zoom chords from a palette itself, on macOS too", () => {
-  // AppKit's key equivalent matches only Cmd+=, not Cmd+Shift+= or the classic Shift+Cmd+> / <,
-  // so leaving these to the native menu would drop those presses.
+it("forwards the View menu's zoom keys from a palette itself, on macOS too", () => {
+  // The native items carry Shift+Cmd+. / Shift+Cmd+, which AppKit need not match against the
+  // ">" / "<" those presses report, so palettes keep forwarding zoom keys as they did before.
   for (const command of ["view.zoomIn", "view.zoomOut", "view.zoomPercent.100"]) {
     expect(NATIVE_MENU_COMMAND_IDS.has(command), command).toBe(true);
     for (const platform of ["macos", "windows", "linux"] as const) {
