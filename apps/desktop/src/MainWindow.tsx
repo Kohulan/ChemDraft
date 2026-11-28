@@ -16236,7 +16236,7 @@ export function MainWindow({
     const commandFromInlineEditor = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.key === "Process" || event.keyCode === 229) return;
       // Typing never zooms: claim a zoom chord in any text field so macOS's menu cannot take it.
-      if (isZoomChordInTextField(event, shortcutRegistry)) {
+      if (isZoomChordInTextField(event, shortcutRegistry, shortcutPlatform)) {
         event.preventDefault();
         return;
       }

@@ -17,8 +17,8 @@ import { createPhase4Document } from "./documentWorkflow";
 import { withStandaloneDrawingToolCommands } from "./drawingTools";
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
 import {
-  createDesktopShortcutRegistry, createMainWindowShortcutCommands, installTextGuardedZoomMenuCommands, isZoomChordInTextField,
-  ZOOM_MENU_TEXT_GUARDED_EVENT
+  createDesktopShortcutRegistry, createMainWindowShortcutCommands, installTextGuardedZoomMenuCommands, isTextFieldKey, isZoomChordInTextField,
+  keyTypesOrEditsText, ZOOM_MENU_TEXT_GUARDED_EVENT
 } from "./keyboardShortcuts";
 import { saveKeybindingSettings } from "./keybindingSettings";
 import { effectiveShortcutOverrides } from "./keybindingPrecedence";
@@ -41,6 +41,10 @@ function registryFor(platform: ShortcutPlatform, overrides?: ShortcutOverrides) 
   }, overrides, platform);
   return createDesktopShortcutRegistry(commands, { platform, includeDisabled: true, overrides });
 }
+
+/** Bare X and Alt+Left for Zoom In; Preferences took X from Bond with Replace. */
+const TEXT_KEYS_ON_ZOOM: ShortcutOverrides = { commands: { "view.zoomIn": ["X", "Alt+ArrowLeft"], "tool.bond": [] } };
+const TEXT_KEY_PRESSES = [{ key: "x", code: "KeyX" }, { key: "ArrowLeft", code: "ArrowLeft", altKey: true }] as const;
 
 /** Zoom keys a user gave without Cmd/Ctrl, which Preferences > Keyboard accepts. */
 const BARE_ZOOM_KEYS: ShortcutOverrides = {
@@ -148,6 +152,52 @@ describe.each(PLATFORMS)("View menu zoom items (%s)", platform => {
     }
   });
 
+  it("leaves every key that types or edits text to a focused field, whatever the user gave it", () => {
+    const registry = registryFor(platform, effectiveShortcutOverrides(TEXT_KEYS_ON_ZOOM, platform));
+    const canvas = document.createElement("div"); canvas.className = "canvas-region";
+    const field = Object.assign(document.createElement("input"), { type: "number" });
+    const textBox = document.createElement("textarea"); textBox.className = "text-object-editor";
+    document.body.append(canvas, field, textBox);
+    try {
+      for (const press of TEXT_KEY_PRESSES) {
+        expect(registry.resolve({ ...press, target: canvas }), press.key).toBe("view.zoomIn");
+        expect(isTextFieldKey({ ...press, target: canvas }, platform), press.key).toBe(false);
+        for (const target of [field, textBox]) {
+          expect(isTextFieldKey({ ...press, target }, platform), `${target.tagName} ${press.key}`).toBe(true);
+          expect(isZoomChordInTextField({ ...press, target }, registry, platform), `${target.tagName} ${press.key}`).toBe(false);
+          expect(registry.resolve({ ...press, target }), `${target.tagName} ${press.key}`).toBeUndefined();
+        }
+      }
+    } finally {
+      for (const element of [canvas, field, textBox]) element.remove();
+    }
+    // The one predicate: no Cmd/Ctrl, AltGr's Ctrl+Alt off macOS, and caret keys with any modifier.
+    expect(keyTypesOrEditsText({ key: "=", ...mod(platform) }, platform)).toBe(false);
+    expect(keyTypesOrEditsText({ key: "+", ...mod(platform) }, platform)).toBe(false);
+    expect(keyTypesOrEditsText({ key: "Tab", ctrlKey: true }, platform)).toBe(false);
+    expect(keyTypesOrEditsText({ key: "ArrowLeft", ...mod(platform) }, platform)).toBe(true);
+    expect(keyTypesOrEditsText({ key: "Backspace", ...mod(platform) }, platform)).toBe(true);
+    expect(keyTypesOrEditsText({ key: "q", ctrlKey: true, altKey: true }, platform)).toBe(platform !== "macos");
+    for (const press of [{ key: "x" }, { key: "X" }, { key: "x", altKey: true }]) {
+      expect(keyTypesOrEditsText(press, platform), JSON.stringify(press)).toBe(true);
+    }
+  });
+
+  it("gives a zoom item a native accelerator only for a key that cannot type or edit text", () => {
+    const native = nativeMenuShortcutOverrides(effectiveShortcutOverrides(TEXT_KEYS_ON_ZOOM, platform), platform);
+    expect(native["view.zoomIn"]).toBeNull();
+    expect(nativeMenuShortcutOverrides(BARE_ZOOM_KEYS, platform)).toEqual({
+      "view.zoomIn": null, "view.zoomOut": null, [ACTUAL_SIZE_COMMAND_ID]: null
+    });
+    // The first safe key is the accelerator; the webview runs the others.
+    const main = platform === "macos" ? "Cmd" : "Ctrl";
+    expect(nativeMenuShortcutOverrides({ commands: { "view.zoomIn": ["X", "Cmd+ArrowUp", "Cmd+9"] } }, platform))
+      .toEqual({ "view.zoomIn": `${main}+9` });
+    // Other menu items are unchanged.
+    expect(nativeMenuShortcutOverrides({ commands: { "view.toggleRulers": ["Cmd+0"] } }, platform))
+      .toEqual({ "view.toggleRulers": `${main}+0` });
+  });
+
   it("shows the keys in Preferences > Keyboard, where conflict checks see them", () => {
     const actions = keyboardShortcutActions(platform);
     const row = (id: string) => actions.find(action => action.id === id && action.scope === "commands");
@@ -161,9 +211,12 @@ describe.each(PLATFORMS)("View menu zoom items (%s)", platform => {
       expect(result.kind, key).toBe("conflict");
       expect(result.kind === "conflict" && result.actions.map(action => action.id), key).toEqual([owner]);
     }
-    // A custom key relabels the native menu item.
+    // A custom key relabels the native menu item. Off macOS Ctrl+Alt is AltGr, which types text, so
+    // that key gets no accelerator there (the webview runs it outside text fields).
     expect(nativeMenuShortcutOverrides({ commands: { [ACTUAL_SIZE_COMMAND_ID]: ["Alt+Cmd+0"] } }, platform))
-      .toEqual({ [ACTUAL_SIZE_COMMAND_ID]: platform === "macos" ? "Alt+Cmd+0" : "Ctrl+Alt+0" });
+      .toEqual({ [ACTUAL_SIZE_COMMAND_ID]: platform === "macos" ? "Alt+Cmd+0" : null });
+    expect(nativeMenuShortcutOverrides({ commands: { [ACTUAL_SIZE_COMMAND_ID]: ["Shift+Cmd+0"] } }, platform))
+      .toEqual({ [ACTUAL_SIZE_COMMAND_ID]: platform === "macos" ? "Shift+Cmd+0" : "Ctrl+Shift+0" });
   });
 });
 
@@ -217,6 +270,53 @@ describe.each(PLATFORMS)("saved keys on the new zoom chords (%s)", platform => {
     const item = (id: string) => view.items.find(entry => entry.kind === "command" && entry.commandId === id);
     expect(item(ACTUAL_SIZE_COMMAND_ID)).not.toHaveProperty("accelerator", "Cmd+0");
     expect(item("view.toggleRulers")).toMatchObject({ accelerator: "Cmd+0" });
+  });
+});
+
+describe.each(PLATFORMS)("keys saved for commands and the new zoom defaults (%s)", platform => {
+  const actions = keyboardShortcutActions(platform);
+  const row = (id: string) => actions.find(action => action.id === id && action.scope === "commands")!;
+  const primary = mod(platform);
+
+  it("marks exactly the three 1.2.3 zoom chords as yielding defaults", () => {
+    expect(actions.filter(action => action.yieldingDefaults).map(action => [action.id, action.yieldingDefaults])).toEqual(expect.arrayContaining([
+      ["view.zoomIn", ["Cmd+="]], ["view.zoomOut", ["Cmd+-"]], [ACTUAL_SIZE_COMMAND_ID, ["Cmd+0"]]
+    ]));
+    expect(actions.filter(action => action.yieldingDefaults)).toHaveLength(3);
+  });
+
+  it("gives Cmd/Ctrl+= , - and 0 to zoom on a fresh install", () => {
+    expect(effectiveShortcutOverrides(undefined, platform)).toBeUndefined();
+    const registry = registryFor(platform, effectiveShortcutOverrides({}, platform));
+    expect(registry.resolve({ key: "=", code: "Equal", ...primary })).toBe("view.zoomIn");
+    expect(registry.resolve({ key: "-", code: "Minus", ...primary })).toBe("view.zoomOut");
+    expect(registry.resolve({ key: "0", code: "Digit0", ...primary })).toBe(ACTUAL_SIZE_COMMAND_ID);
+    expect(nativeMenuShortcutOverrides(effectiveShortcutOverrides({}, platform), platform)).toEqual({});
+  });
+
+  it("counts no key saved for a command the catalog no longer has", () => {
+    const retired: ShortcutOverrides = { commands: { "style.importStyleSheet": ["Cmd+0"] } };
+    const effective = effectiveShortcutOverrides(retired, platform);
+    expect(effective).toBe(retired);
+    expect(actionShortcutKeys(row(ACTUAL_SIZE_COMMAND_ID), effective)).toEqual(["Cmd+0"]);
+    expect(registryFor(platform, effective).resolve({ key: "0", code: "Digit0", ...primary })).toBe(ACTUAL_SIZE_COMMAND_ID);
+    expect(nativeMenuShortcutOverrides(effective, platform)).not.toHaveProperty(ACTUAL_SIZE_COMMAND_ID);
+  });
+
+  it("saves only the key the user chose with Replace, never a given-way default as removed", () => {
+    // Show Crosshairs holds Cmd/Ctrl+=, so Zoom In has only Shift+Cmd+>; Save takes that with Replace.
+    const result = editShortcut(actions, SAVED_ON_ZOOM_CHORDS, row("document.save"), { kind: "assign", key: "Shift+Cmd+>" }, platform, true);
+    if (result.kind !== "updated") throw new Error(result.kind);
+    expect(result.overrides.commands).toEqual({ ...SAVED_ON_ZOOM_CHORDS.commands, "view.zoomIn": ["Cmd+="], "document.save": ["Shift+Cmd+>"] });
+    expect(actionShortcutKeys(row("view.zoomIn"), effectiveShortcutOverrides(result.overrides, platform))).toEqual([]);
+    // Once Show Crosshairs is reset, Cmd/Ctrl+= zooms in again.
+    const reset = editShortcut(actions, result.overrides, row("view.toggleCrosshairs"), { kind: "reset" }, platform);
+    if (reset.kind !== "updated") throw new Error(reset.kind);
+    expect(registryFor(platform, effectiveShortcutOverrides(reset.overrides, platform)).resolve({ key: "=", code: "Equal", ...primary }))
+      .toBe("view.zoomIn");
+    // Replace taking Actual Size's chord for Show Rulers on a fresh install saves the user's key alone.
+    const taken = editShortcut(actions, {}, row("view.toggleRulers"), { kind: "assign", key: "Cmd+0" }, platform, true);
+    expect(taken).toEqual({ kind: "updated", overrides: { commands: { "view.toggleRulers": ["Cmd+0"] } } });
   });
 });
 
@@ -281,7 +381,7 @@ describe("native View menu", () => {
     expect(items.indexOf("&actual_size,")).toBeLessThan(items.indexOf("&zoom_separator,"));
     expect(items.indexOf("&zoom_separator,")).toBeLessThan(items.indexOf("&show_rulers,"));
     for (const [id, method] of [["ZOOM_IN_COMMAND_ID", "zoom_in"], ["ZOOM_OUT_COMMAND_ID", "zoom_out"], ["ACTUAL_SIZE_COMMAND_ID", "actual_size"]]) {
-      expect(viewMenu).toContain(`native_menu_shortcut(app, ${id}, scheme.${method}())`);
+      expect(viewMenu).toContain(`zoom_menu_shortcut(app, ${id}, scheme.${method}())`);
     }
     // No platform branch: macOS shows it app-wide, Windows on the document window (install_app_menu).
     expect(viewMenu.split("let show_rulers")[0]).not.toContain("#[cfg");
@@ -374,6 +474,33 @@ describe.each(PLATFORMS)("zoom keys in the document window (%s)", platform => {
     field.remove();
     expect((await bare(canvas)).defaultPrevented).toBe(true);
     expect(scale()).toBe(1.25);
+  });
+
+  it("types X and moves the caret with Alt+Left in a text box when the user gave them to Zoom In", async () => {
+    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: TEXT_KEYS_ON_ZOOM } });
+    await act(async () => root.render(createElement(MainWindow, { initialDocument: createPhase4Document("Text keys on zoom"),
+      initialPaletteMode: "hidden", nativePalette: true, initialRulersVisible: false, initialCrosshairsVisible: false,
+      shortcutPlatform: platform })));
+    const canvas = container.querySelector<HTMLElement>('[aria-label="Document workspace"]')!;
+    const send = async (target: EventTarget, init: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+      await act(async () => { target.dispatchEvent(event); });
+      return event;
+    };
+    const textBox = document.createElement("textarea"); textBox.className = "text-object-editor";
+    const field = document.createElement("input"); field.type = "text";
+    for (const target of [textBox, field]) {
+      canvas.append(target); target.focus();
+      for (const press of TEXT_KEY_PRESSES) {
+        expect((await send(target, press)).defaultPrevented, `${target.tagName} ${press.key}`).toBe(false);
+        expect(scale(), `${target.tagName} ${press.key}`).toBe(1);
+      }
+      target.remove();
+    }
+    expect((await send(canvas, TEXT_KEY_PRESSES[0])).defaultPrevented).toBe(true);
+    expect(scale()).toBe(1.25);
+    await send(canvas, TEXT_KEY_PRESSES[1]);
+    expect(scale()).toBe(1.5);
   });
 
   it("runs the user's saved keys on the new zoom chords, and zooms with the classic chords", async () => {

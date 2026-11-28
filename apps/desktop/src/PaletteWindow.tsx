@@ -203,6 +203,17 @@ function fitLinuxPaletteHorizontalOverflow(
 const PALETTE_FIT_ATTEMPTS = 3;
 const PALETTE_FIT_SETTLE_MS = 50;
 
+/**
+ * The element a palette key belongs to. WebKit/WebView2 can temporarily target body during a control
+ * click; the leased destination still owns editing keys, and a disabled control uses the shell as
+ * its sink. One function for the key handler and the input-focus lease, so both ask the text-field
+ * test (`isTextFieldKey`) about the same element.
+ */
+function paletteKeyTarget(event: KeyboardEvent, shell: HTMLElement | null): Element | null {
+  return event.target instanceof Element && event.target !== document.body && event.target !== shell
+    ? event.target : paletteInputFocusControl(shell) ?? null;
+}
+
 function paletteClientSizeMatches(live: ToolsetWindowSize | undefined, target: ToolsetWindowSize): boolean {
   // Native size conversions can round either dimension by one physical pixel.
   return live !== undefined
@@ -545,7 +556,7 @@ export function PaletteWindow({
   useEffect(() => {
     const shell = shellRef.current;
     if (shell) return installPaletteInputFocus(shell, platform,
-      (event) => !!paletteMenuShortcut(event, shortcutRegistryRef.current));
+      (event) => !!paletteMenuShortcut(event, shortcutRegistryRef.current, paletteKeyTarget(event, shell), platform));
   }, [platform]);
 
   useEffect(() => {
@@ -958,21 +969,19 @@ export function PaletteWindow({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      // WebKit/WebView2 can temporarily target body during a control click. The leased
-      // destination still owns editing keys; a disabled control uses the shell as its sink.
-      const target = event.target instanceof Element && event.target !== document.body
-        && event.target !== shellRef.current ? event.target : paletteInputFocusControl(shellRef.current) ?? null;
-      // Text ownership first: inside a text control (a number field, typed draft or not) a zoom
-      // chord does nothing to the document. No draft is committed and nothing is forwarded; the
-      // chord is claimed so that macOS's app-wide View menu cannot zoom from it either.
+      const target = paletteKeyTarget(event, shellRef.current);
+      // Text ownership first (`isTextFieldKey`): inside a text control (a number field, typed draft
+      // or not) a key that types or edits text is the field's, and a zoom chord does nothing to the
+      // document. No draft is committed and nothing is forwarded; a Cmd/Ctrl zoom chord is claimed
+      // so that macOS's app-wide View menu cannot zoom from it either.
       if (isZoomChordInTextField({
         key: event.key, code: event.code, altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
         shiftKey: event.shiftKey, defaultPrevented: event.defaultPrevented, target
-      }, shortcutRegistry)) {
+      }, shortcutRegistry, platform)) {
         event.preventDefault();
         return;
       }
-      const menuCommand = paletteMenuShortcut(event, shortcutRegistry);
+      const menuCommand = paletteMenuShortcut(event, shortcutRegistry, target, platform);
       if (menuCommand) {
         const drafts = shellRef.current?.querySelectorAll<HTMLElement>('[data-palette-number-draft="true"]');
         // Settle into the original document before Save/Export or a tab change. Commits

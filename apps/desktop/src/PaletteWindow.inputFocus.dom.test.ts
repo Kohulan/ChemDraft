@@ -532,6 +532,38 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     }
   });
 
+  it.each(["typed draft", "clean value"])("leaves X and Alt+Left to a number field with a %s when the user gave them to Zoom In", async (kind) => {
+    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: { commands: { "view.zoomIn": ["X", "Alt+ArrowLeft"], "tool.bond": [] } } } });
+    const input = await mountSettings();
+    await clickControl(input);
+    if (kind === "typed draft") await type(input, "31");
+    const draft = input.dataset.paletteNumberDraft;
+    const value = input.value;
+    for (const [key, init] of [["x", { code: "KeyX" }], ["ArrowLeft", { code: "ArrowLeft", altKey: true }]] as const) {
+      // The field's own key: not cancelled, no draft committed, nothing forwarded.
+      for (const target of [input, document.body]) {
+        const event = await press(target, key, init);
+        expect(event.defaultPrevented, `${key} on ${target.tagName}`).toBe(false);
+      }
+    }
+    expect(sendPaletteCommand).not.toHaveBeenCalled();
+    expect(sendPaletteCommandCommit).not.toHaveBeenCalled();
+    expect(input.dataset.paletteNumberDraft).toBe(draft);
+    expect(input.value).toBe(value);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("zooms with X and Alt+Left the user gave Zoom In when no text field owns the key", async () => {
+    saveKeybindingSettings({ scheme: "chemdraw", overrides: { chemdraw: { commands: { "view.zoomIn": ["X", "Alt+ArrowLeft"], "tool.bond": [] } } } });
+    await mountSettings();
+    for (const [key, init] of [["x", { code: "KeyX" }], ["ArrowLeft", { code: "ArrowLeft", altKey: true }]] as const) {
+      vi.mocked(sendPaletteCommand).mockClear();
+      const event = await press(document.body, key, init);
+      expect(event.defaultPrevented, key).toBe(true);
+      expect(sendPaletteCommand, key).toHaveBeenCalledExactlyOnceWith("view.zoomIn");
+    }
+  });
+
   it("commits to the original document before Ctrl+Tab, leaving no draft to apply in the next tab", async () => {
     const input = await mountSettings();
     await clickControl(input);

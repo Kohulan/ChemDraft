@@ -146,6 +146,43 @@ export function createDesktopShortcutRegistry(
 
 const ZOOM_CHORD_COMMAND_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_IDS);
 
+/** Keys that move the caret or edit text in a field, whatever modifiers are held. */
+const TEXT_EDITING_KEYS: ReadonlySet<string> = new Set([
+  "arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end", "pageup", "pagedown", "backspace", "delete"
+]);
+
+/**
+ * Whether a key, pressed in a text field, would type or edit text there: a key without Cmd or Ctrl
+ * (bare, Shift, or Alt/Option with it); Ctrl+Alt off macOS, which is AltGr and types characters on
+ * many layouts; and the caret and deletion keys (arrows, Home/End, Page Up/Down, Backspace, Delete)
+ * with any modifiers. Pure: it looks at the key and modifiers only. `isTextFieldKey` adds the
+ * focused-field test; the native menu asks this alone to decide which zoom keys may become menu
+ * accelerators (`nativeMenuShortcutOverrides`).
+ */
+export function keyTypesOrEditsText(
+  event: Pick<KeyboardEventLike, "key" | "altKey" | "ctrlKey" | "metaKey">,
+  platform: ShortcutPlatform = detectDesktopShortcutPlatform()
+): boolean {
+  if (TEXT_EDITING_KEYS.has(event.key.toLowerCase())) return true;
+  if (!event.ctrlKey && !event.metaKey) return true;
+  return platform !== "macos" && !!event.ctrlKey && !!event.altKey && !event.metaKey;
+}
+
+/**
+ * THE text-ownership test: whether a key event belongs to a focused text control (a text or number
+ * input, a textarea, a text box or label editor, contenteditable) because it would type or edit text
+ * there (`keyTypesOrEditsText`). Such a key is the field's: the document window and the palettes
+ * never cancel it, commit a draft for it, forward it or run a command from it, whatever command the
+ * user gave it. Every path that resolves app or zoom keys while a field may have focus asks this
+ * first (`isZoomChordInTextField`, `paletteMenuShortcut`).
+ */
+export function isTextFieldKey(
+  event: Pick<KeyboardEventLike, "key" | "altKey" | "ctrlKey" | "metaKey" | "target">,
+  platform: ShortcutPlatform = detectDesktopShortcutPlatform()
+): boolean {
+  return isEditableTarget(event.target ?? null) && keyTypesOrEditsText(event, platform);
+}
+
 /**
  * A zoom chord (Zoom In, Zoom Out, Actual Size) pressed while typing in a text field: an atom or
  * bracket label editor, a text box, a table cell or any other text input. Typing must never zoom.
@@ -154,16 +191,16 @@ const ZOOM_CHORD_COMMAND_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_ID
  * claims these chords (preventDefault) without acting on them. Resolved without the target filter,
  * so the user's own keys for these commands count.
  *
- * Only chords with Cmd or Ctrl held are claimed. Preferences > Keyboard accepts a bare key (or
- * Shift or Alt with one) for these commands, and claiming such a key would stop it from being typed:
- * a field must always receive its printable keys, and a key without Cmd/Ctrl is never a menu key
- * equivalent, so there is nothing to keep from the menu.
+ * A key that belongs to the field (`isTextFieldKey`: a bare key, Shift or Alt with one, an arrow) is
+ * never claimed, whatever the user assigned it to: the field must receive it. Such a zoom key never
+ * gets a native accelerator either, so there is nothing to keep from the menu.
  */
 export function isZoomChordInTextField(
   event: Pick<KeyboardEventLike, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "defaultPrevented" | "target">,
-  registry: ShortcutRegistry
+  registry: ShortcutRegistry,
+  platform: ShortcutPlatform = detectDesktopShortcutPlatform()
 ): boolean {
-  if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || !isEditableTarget(event.target ?? null)) return false;
+  if (event.defaultPrevented || !isEditableTarget(event.target ?? null) || isTextFieldKey(event, platform)) return false;
   const commandId = registry.resolve({
     key: event.key, code: event.code, altKey: event.altKey, ctrlKey: event.ctrlKey,
     metaKey: event.metaKey, shiftKey: event.shiftKey

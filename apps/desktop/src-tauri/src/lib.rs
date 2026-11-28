@@ -1156,6 +1156,62 @@ fn native_menu_shortcut<R: Runtime>(
     custom_menu_shortcut(app, id).unwrap_or_else(|| Some(default.to_owned()))
 }
 
+/// View > Zoom In, Zoom Out and Actual Size: the accelerator `native_menu_shortcut` gives, unless
+/// it could type or edit text (`accelerator_types_or_edits_text`), in which case the item gets none
+/// and the webview alone handles the key, behind its text-field test. Windows translates a menu
+/// accelerator before the webview sees the key, so a bare or Alt key the user gave zoom would
+/// otherwise eat the character typed in a text field. The webview already sends no such key
+/// (`nativeMenuShortcutOverrides`); this keeps the menu safe whatever it is sent.
+fn zoom_menu_shortcut<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+    default: &str,
+) -> Option<String> {
+    native_menu_shortcut(app, id, default)
+        .filter(|accelerator| !accelerator_types_or_edits_text(accelerator))
+}
+
+/// Whether a menu accelerator's key could type or edit text in a focused field. Mirrors
+/// `keyTypesOrEditsText` in keyboardShortcuts.ts: a key without Cmd or Ctrl, Ctrl+Alt off macOS
+/// (AltGr, which types characters on many layouts), or a caret or deletion key with any modifiers.
+fn accelerator_types_or_edits_text(accelerator: &str) -> bool {
+    let (modifiers, key) = match accelerator.strip_suffix("++") {
+        Some(rest) => (rest, "+"),
+        None => accelerator.rsplit_once('+').unwrap_or(("", accelerator)),
+    };
+    let key = key.trim().to_ascii_lowercase();
+    if [
+        "arrowleft",
+        "arrowright",
+        "arrowup",
+        "arrowdown",
+        "left",
+        "right",
+        "up",
+        "down",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "backspace",
+        "delete",
+    ]
+    .contains(&key.as_str())
+    {
+        return true;
+    }
+    let (mut command, mut alt) = (false, false);
+    for modifier in modifiers.split('+') {
+        match modifier.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "super" | "meta" | "ctrl" | "control" | "cmdorctrl"
+            | "commandorcontrol" | "cmdorcontrol" | "commandorctrl" => command = true,
+            "alt" | "option" => alt = true,
+            _ => {}
+        }
+    }
+    !command || (!cfg!(target_os = "macos") && alt)
+}
+
 fn custom_menu_shortcut<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Option<Option<String>> {
     app.try_state::<MenuAcceleratorOverrides>()
         .and_then(|state| state.0.lock().unwrap().get(id).cloned())
@@ -11846,21 +11902,21 @@ fn create_view_menu<R: Runtime>(
         ZOOM_IN_COMMAND_ID,
         "Zoom In",
         true,
-        native_menu_shortcut(app, ZOOM_IN_COMMAND_ID, scheme.zoom_in()),
+        zoom_menu_shortcut(app, ZOOM_IN_COMMAND_ID, scheme.zoom_in()),
     )?;
     let zoom_out = MenuItem::with_id(
         app,
         ZOOM_OUT_COMMAND_ID,
         "Zoom Out",
         true,
-        native_menu_shortcut(app, ZOOM_OUT_COMMAND_ID, scheme.zoom_out()),
+        zoom_menu_shortcut(app, ZOOM_OUT_COMMAND_ID, scheme.zoom_out()),
     )?;
     let actual_size = MenuItem::with_id(
         app,
         ACTUAL_SIZE_COMMAND_ID,
         "Actual Size",
         true,
-        native_menu_shortcut(app, ACTUAL_SIZE_COMMAND_ID, scheme.actual_size()),
+        zoom_menu_shortcut(app, ACTUAL_SIZE_COMMAND_ID, scheme.actual_size()),
     )?;
     let zoom_separator = PredefinedMenuItem::separator(app)?;
     // Real checked state (from JS), not a hardcoded true — otherwise a full-menu rebuild would
@@ -14400,6 +14456,47 @@ fn find_menu_item_by_id<R: Runtime>(
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn zoom_items_take_no_accelerator_that_could_type_text() {
+        let macos = cfg!(target_os = "macos");
+        // The built-in keys and Cmd/Ctrl chords stay accelerators.
+        for accelerator in [
+            KeybindingScheme::ChemDraw.zoom_in(),
+            KeybindingScheme::ChemDraw.zoom_out(),
+            KeybindingScheme::ChemDraw.actual_size(),
+            "Cmd+9",
+            "Ctrl+Shift+0",
+            "Shift+Cmd+>",
+            "CmdOrCtrl++",
+        ] {
+            assert!(
+                !accelerator_types_or_edits_text(accelerator),
+                "{accelerator}"
+            );
+        }
+        // Bare, Shift and Alt keys and caret keys never become one.
+        for accelerator in [
+            "X",
+            "x",
+            "Shift+X",
+            "Alt+ArrowLeft",
+            "Alt+0",
+            "=",
+            "+",
+            "Cmd+ArrowLeft",
+            "Ctrl+Backspace",
+            "Shift+Home",
+        ] {
+            assert!(
+                accelerator_types_or_edits_text(accelerator),
+                "{accelerator}"
+            );
+        }
+        // Ctrl+Alt is AltGr off macOS, an ordinary chord on macOS.
+        assert_eq!(accelerator_types_or_edits_text("Ctrl+Alt+0"), !macos);
+        assert_eq!(accelerator_types_or_edits_text("Alt+Cmd+0"), !macos);
+    }
 
     #[test]
     fn the_native_menu_has_one_shortcut_set() {

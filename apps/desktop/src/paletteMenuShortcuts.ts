@@ -1,5 +1,6 @@
 import type { ShortcutPlatform, ShortcutRegistry } from "@chemdraft/shortcut-engine";
 import { ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
+import { detectDesktopShortcutPlatform, isTextFieldKey } from "./keyboardShortcuts";
 import { aboutCommand } from "./about/aboutCommand";
 import { SHOW_TOUR_COMMAND } from "./tour/tourCommands";
 
@@ -73,9 +74,18 @@ export function paletteLeavesChordToNativeMenu(commandId: string, platform: Shor
 }
 
 /** Resolve app actions through the palette's actual bindings, bypassing only the registry's
- * text-target filter. Editing, clipboard and drawing commands never use this route. */
-export function paletteMenuShortcut(event: KeyboardEvent, registry: ShortcutRegistry): string | undefined {
+ * text-target filter. Editing, clipboard and drawing commands never use this route. A key that
+ * belongs to a focused text control (`isTextFieldKey`, asked of `target`: the palette's own key
+ * target, which is the leased control while focus is still being acquired) is never an app action
+ * here, so the palette neither cancels it, commits a draft for it, nor forwards it. */
+export function paletteMenuShortcut(
+  event: KeyboardEvent,
+  registry: ShortcutRegistry,
+  target: EventTarget | null = event.target,
+  platform: ShortcutPlatform = detectDesktopShortcutPlatform()
+): string | undefined {
   if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey || event.altKey)) return;
+  if (isTextFieldKey({ key: event.key, altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey, target }, platform)) return;
   const command = registry.resolve({
     key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
     altKey: event.altKey, shiftKey: event.shiftKey, repeat: event.repeat

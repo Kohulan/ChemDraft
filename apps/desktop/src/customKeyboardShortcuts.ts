@@ -4,10 +4,11 @@ import {
   type ShortcutAction, type ShortcutOverrides, type ShortcutPlatform, type ShortcutScope
 } from "@chemdraft/shortcut-engine";
 import { buildAppMenuModel, flattenAppMenuCommands } from "./appMenu";
+import { ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
 import { allShellCommands, createLayerActions, createQuickActions } from "./commands";
 import { withStandaloneDrawingToolCommands } from "./drawingTools";
 import { DEFAULT_COMMAND_SHORTCUT_OVERRIDES, YIELDING_DEFAULT_SHORTCUTS, defaultHoverShortcuts } from "./keybindingScheme";
-import { commandPlatformAlternates, createMainWindowShortcutCommands, detectDesktopShortcutPlatform } from "./keyboardShortcuts";
+import { commandPlatformAlternates, createMainWindowShortcutCommands, detectDesktopShortcutPlatform, keyTypesOrEditsText } from "./keyboardShortcuts";
 import { getToolsetCommandSpecs } from "./toolsets";
 
 function baseMenu(platform: ShortcutPlatform) {
@@ -239,17 +240,38 @@ export function capturedShortcut(
   return { key: tokens.join("+") };
 }
 
+const ZOOM_MENU_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_IDS);
+
+/**
+ * The native menu accelerators for the user's keys in effect (`effectiveShortcutOverrides`), by
+ * command: a chord, or `null` for an item that takes no accelerator. A command left out keeps the
+ * menu's built-in accelerator.
+ *
+ * Zoom In, Zoom Out and Actual Size get an accelerator only for a key that cannot type or edit text
+ * (`keyTypesOrEditsText`: it needs Cmd/Ctrl, is not AltGr's Ctrl+Alt off macOS, and is not an arrow
+ * or other caret key): their first such key, or none. Any other key the user gave them (a bare key,
+ * Shift or Alt with one, an arrow) is handled by the webview alone, behind the text-field test
+ * (`isTextFieldKey`), because Windows translates a menu accelerator before the webview sees the key
+ * and would eat the character typed in a text field. lib.rs `zoom_menu_shortcut` applies the same
+ * rule to whatever it is sent.
+ */
 export function nativeMenuShortcutOverrides(
   overrides: ShortcutOverrides | undefined,
   platform: ShortcutPlatform = detectDesktopShortcutPlatform()
 ): Record<string, string | null> {
-  return Object.fromEntries(baseMenu(platform).flatMap<[string, string | null]>(({ commandId, accelerator }) => {
+  const accelerator = (commandId: string, key: string) => {
+    const shortcut = normalizeShortcut({ commandId, keys: parseShortcutDisplay(key) }, platform);
+    const has = (modifier: typeof shortcut.modifiers[number]) => shortcut.modifiers.includes(modifier);
+    return {
+      typesText: keyTypesOrEditsText({ key: shortcut.key, metaKey: has("Meta"), ctrlKey: has("Ctrl"), altKey: has("Alt") }, platform),
+      chord: [...shortcut.modifiers.map(modifier => modifier === "Meta" ? "Cmd" : modifier), shortcut.key === " " ? "Space" : shortcut.key].join("+")
+    };
+  };
+  return Object.fromEntries(baseMenu(platform).flatMap<[string, string | null]>(({ commandId, accelerator: builtIn }) => {
     const keys = overrides?.commands?.[commandId];
-    if (!accelerator || !keys) return [];
-    if (!keys.length) return [[commandId, null]];
-    const shortcut = normalizeShortcut({ commandId, keys: parseShortcutDisplay(keys[0]) }, platform);
-    const modifiers = shortcut.modifiers.map(modifier => modifier === "Meta" ? "Cmd" : modifier);
-    const key = shortcut.key === " " ? "Space" : shortcut.key;
-    return [[commandId, [...modifiers, key].join("+")]];
+    if (!builtIn || !keys) return [];
+    if (!ZOOM_MENU_IDS.has(commandId)) return [[commandId, keys.length ? accelerator(commandId, keys[0]).chord : null]];
+    const safe = keys.map(key => accelerator(commandId, key)).find(candidate => !candidate.typesText);
+    return [[commandId, safe?.chord ?? null]];
   }));
 }
