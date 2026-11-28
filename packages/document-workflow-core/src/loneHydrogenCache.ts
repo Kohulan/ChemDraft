@@ -116,6 +116,24 @@ export function withImpliedRadicalChemistryRederived(
   );
 }
 
+/**
+ * The open migration for a reader that reports what it kept (the headless CLI and MCP loader), in
+ * one pass: the document `withImpliedRadicalChemistryRederived` returns, with one open warning per
+ * molecule that pass declined to refresh, worded as `impliedRadicalCacheNotRefreshedWarnings` words
+ * them. Each molecule's cache decision runs once, and the warnings describe the decisions that
+ * produced the returned document.
+ */
+export function withImpliedRadicalChemistryRederivedOnOpen(
+  document: ChemDraftDocument,
+  source = "ChemDraft document"
+): { document: ChemDraftDocument; warnings: { code: string; message: string; sourceObjectId: string }[] } {
+  const warnings: { code: string; message: string; sourceObjectId: string }[] = [];
+  const refreshed = rederiveImpliedRadicalCaches(document, () => () => true, "on open", (_pageId, objectId, text) => {
+    warnings.push({ code: IMPLIED_RADICAL_CACHE_NOT_REFRESHED_CODE, message: `${source}: ${text}`, sourceObjectId: objectId });
+  });
+  return { document: refreshed, warnings };
+}
+
 /** A molecule an operation brought into a document: the page it is on and its object id. */
 export interface ImpliedRadicalRefreshTarget {
   pageId: string;
