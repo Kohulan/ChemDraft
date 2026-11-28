@@ -5,6 +5,7 @@ import {
   type ShortcutOverrides, type ShortcutPlatform
 } from "@chemdraft/shortcut-engine";
 import { capturedShortcut, keyboardShortcutActions } from "./customKeyboardShortcuts";
+import { effectiveShortcutOverrides } from "./keybindingPrecedence";
 import { detectDesktopShortcutPlatform } from "./keyboardShortcuts";
 import { formatShortcutLabel } from "./toolsets";
 import { isDesktopRuntime } from "./window-manager";
@@ -34,6 +35,10 @@ export function KeyboardPreferences({
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const actions = useMemo(() => keyboardShortcutActions(platform), [platform]);
+  // Rows show the keys in effect, the same ones the windows bind: a default that yields to a key the
+  // user saved on its chord is unbound there, so it shows as unassigned here. Edits still read and
+  // write the user's own map.
+  const effective = useMemo(() => effectiveShortcutOverrides(overrides, platform), [overrides, platform]);
   const reportError = (error: unknown) => setMessage(error instanceof Error ? error.message : String(error));
   const commit = (next: ShortcutOverrides) => {
     setConflict(undefined);
@@ -132,7 +137,7 @@ export function KeyboardPreferences({
   }
 
   const visible = actions.flatMap(action => {
-    const keys = actionShortcutKeys(action, overrides);
+    const keys = actionShortcutKeys(action, effective);
     const labels = keys.map(key => action.scope === "commands" ? formatShortcutLabel(key, platform) ?? key : key === " " ? "Space" : key);
     const terms = [action.title, scopeLabels[action.scope], ...keys, ...labels].join(" ").toLowerCase();
     return terms.includes(query.trim().toLowerCase()) ? [{ action, labels }] : [];
