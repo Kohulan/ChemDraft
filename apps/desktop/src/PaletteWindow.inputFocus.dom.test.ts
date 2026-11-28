@@ -480,7 +480,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
       ["s", false, "document.save"], ["s", true, "document.saveAs"], ["o", false, "document.open"],
       ["n", false, "document.new"], ["w", false, "document.closeTab"],
       ["e", false, "export.open", true], [",", false, "view.togglePreferences"],
-      ["<", true, "view.zoomOut"], [";", false, "view.toggleRulers"]
+      [";", false, "view.toggleRulers"]
     ] as const) {
       // A new draft for each command; an acknowledged prior value must not mask this edit.
       await snapshot(31);
@@ -496,6 +496,39 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
         .toBeLessThan(vi.mocked(sendPaletteCommand).mock.invocationCallOrder[0]!);
       expect(input.dataset.paletteNumberDraft).toBe("false");
       expect(document.activeElement).toBe(input);
+    }
+  });
+
+  it.each(["typed draft", "clean value"])("does nothing to the document on a zoom chord in a number field with a %s", async (kind) => {
+    const input = await mountSettings();
+    await clickControl(input);
+    if (kind === "typed draft") await type(input, "31");
+    const draft = input.dataset.paletteNumberDraft;
+    const value = input.value;
+    // Stands in for macOS's app-wide View menu, which takes a key equivalent the page leaves unclaimed.
+    const menu = vi.fn();
+    const menuDefault = (event: KeyboardEvent) => { if (!event.defaultPrevented) menu(event.key); };
+    window.addEventListener("keydown", menuDefault);
+    const modifier = { ctrlKey: platform === "windows", metaKey: platform === "macos" };
+    try {
+      for (const [key, code, shiftKey] of [
+        ["=", "Equal", false], ["+", "Equal", true], ["-", "Minus", false], ["0", "Digit0", false],
+        [">", "Period", true], ["<", "Comma", true]
+      ] as const) {
+        const event = await press(input, key, { ...modifier, code, shiftKey });
+        expect(event.defaultPrevented, key).toBe(true);
+      }
+      expect(menu).not.toHaveBeenCalled();
+      expect(sendPaletteCommand).not.toHaveBeenCalled();
+      expect(sendPaletteCommandCommit).not.toHaveBeenCalled();
+      expect(input.dataset.paletteNumberDraft).toBe(draft);
+      expect(input.value).toBe(value);
+      expect(document.activeElement).toBe(input);
+      // Other app chords keep their route: Save still settles the draft first and forwards.
+      const save = await press(input, "s", modifier);
+      expect(save.defaultPrevented).toBe(kind === "typed draft" || platform === "windows");
+    } finally {
+      window.removeEventListener("keydown", menuDefault);
     }
   });
 

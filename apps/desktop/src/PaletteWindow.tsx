@@ -21,7 +21,7 @@ import { writeClipboardTextItems } from "./clipboard";
 import { allShellCommands, drawnStructureSettingsToolsetId, type CommandSpec } from "./commands";
 import { createTableInspectorModel, type TableInspectorControl, type TableInspectorModel, type TableInspectorSnapshot } from "./tableInspectorModel";
 import { createPhase4Document } from "./documentWorkflow";
-import { createDesktopShortcutRegistry, detectDesktopShortcutPlatform } from "./keyboardShortcuts";
+import { createDesktopShortcutRegistry, detectDesktopShortcutPlatform, isZoomChordInTextField } from "./keyboardShortcuts";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { paletteLeavesChordToNativeMenu, paletteMenuShortcut } from "./paletteMenuShortcuts";
 import { installNativeFlyoutKeyboard } from "./nativeFlyoutKeyboard";
@@ -953,6 +953,20 @@ export function PaletteWindow({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      // WebKit/WebView2 can temporarily target body during a control click. The leased
+      // destination still owns editing keys; a disabled control uses the shell as its sink.
+      const target = event.target instanceof Element && event.target !== document.body
+        && event.target !== shellRef.current ? event.target : paletteInputFocusControl(shellRef.current) ?? null;
+      // Text ownership first: inside a text control (a number field, typed draft or not) a zoom
+      // chord does nothing to the document. No draft is committed and nothing is forwarded; the
+      // chord is claimed so that macOS's app-wide View menu cannot zoom from it either.
+      if (isZoomChordInTextField({
+        key: event.key, code: event.code, altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
+        shiftKey: event.shiftKey, defaultPrevented: event.defaultPrevented, target
+      }, shortcutRegistry)) {
+        event.preventDefault();
+        return;
+      }
       const menuCommand = paletteMenuShortcut(event, shortcutRegistry);
       if (menuCommand) {
         const drafts = shellRef.current?.querySelectorAll<HTMLElement>('[data-palette-number-draft="true"]');
@@ -971,10 +985,6 @@ export function PaletteWindow({
           : sendPaletteCommand(menuCommand)).catch(() => undefined);
         return;
       }
-      // WebKit/WebView2 can temporarily target body during a control click. The leased
-      // destination still owns editing keys; a disabled control uses the shell as its sink.
-      const target = event.target instanceof Element && event.target !== document.body
-        && event.target !== shellRef.current ? event.target : paletteInputFocusControl(shellRef.current) ?? null;
       // Clean inspector numbers and non-text controls delegate history to the document.
       // Select type-ahead and every uncommitted typed draft retain native behavior.
       const controlHistory = (isCleanPaletteNumberInput(target) || !!target?.closest("select")) &&
