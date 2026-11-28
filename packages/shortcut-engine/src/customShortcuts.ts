@@ -17,6 +17,12 @@ export interface ShortcutAction {
   title: string;
   scope: ShortcutScope;
   defaults: readonly string[];
+  /**
+   * Defaults (a subset of `defaults`, commands scope only) added in a later release, which give way
+   * to the user's existing keys: each is unassigned while a key the user saved for another command
+   * holds its chord (`withYieldedDefaults`). Every other default is a plain default.
+   */
+  yieldingDefaults?: readonly string[];
   lockedReason?: string;
 }
 
@@ -140,51 +146,76 @@ export function reservedShortcutReason(
   return undefined;
 }
 
+function chordForKey(id: string, key: string, scope: ShortcutScope, platform: ShortcutPlatform): string | undefined {
+  try {
+    return shortcutChord(normalizeShortcut({ commandId: id, keys: keysForScope(key, scope) }, platform));
+  } catch {
+    return undefined; // A key the engine cannot parse claims nothing.
+  }
+}
+
+/** The chords of an action's `yieldingDefaults`. */
+function yieldingChords(action: ShortcutAction, platform: ShortcutPlatform): ReadonlySet<string> {
+  if (action.scope !== "commands" || action.lockedReason || !action.yieldingDefaults?.length) return new Set();
+  return new Set(action.yieldingDefaults.flatMap(key => chordForKey(action.id, key, action.scope, platform) ?? []));
+}
+
 /**
- * The keys in effect when a user's saved command key and a built-in default share a chord: the
- * saved key wins, and the default yields. A command the user never customized loses each default
- * whose chord another command's saved keys use, and is bound to the defaults it has left, possibly
- * none. Without this both commands claimed the chord, the engine treated it as a conflict, and
- * neither ran: a default added in a later version (Cmd/Ctrl+0 for Actual Size) silently killed a
- * key the user had saved for something else (Show Rulers) before that default existed.
- *
- * Only the commands scope takes part; hover keys shadow commands by design. Locked system actions
- * keep their keys (Preferences never lets a user save one of them). The result is a view, not a
- * migration: callers apply it where keys are bound or shown and keep saving the user's own map, so
- * a default comes back once the user's key moves off its chord. Returns `overrides` itself when
- * nothing yields.
+ * The chords the user's saved command keys hold: every key saved for a command `actions` lists,
+ * except a key on one of that command's own yielding-default chords (which never takes a chord from
+ * anyone). A key saved for a command the catalog no longer has (a retired id) runs nothing, so it
+ * holds nothing either.
  */
-export function withSavedShortcutsWinning(
+function savedCommandChords(
+  actions: readonly ShortcutAction[],
+  saved: Readonly<Record<string, readonly string[]>>,
+  platform: ShortcutPlatform
+): Set<string> {
+  const held = new Set<string>();
+  for (const action of actions) {
+    if (action.scope !== "commands" || !Object.hasOwn(saved, action.id)) continue;
+    const keys = saved[action.id];
+    if (!Array.isArray(keys)) continue;
+    const own = yieldingChords(action, platform);
+    for (const key of keys) {
+      const chord = typeof key === "string" ? chordForKey(action.id, key, "commands", platform) : undefined;
+      if (chord && !own.has(chord)) held.add(chord);
+    }
+  }
+  return held;
+}
+
+/**
+ * The keys in effect once each yielding default has given way. A yielding default (a key a later
+ * release added as a default, `ShortcutAction.yieldingDefaults`) is unassigned for as long as a key
+ * the user saved for another live command holds its chord, and comes back once it does not: the
+ * user's existing key always wins, and nothing the user saved is changed. A key the user saved on a
+ * yielding chord for the yielding command itself counts as that default (Preferences keeps it there
+ * after a Replace that took the command's other key), so it gives way the same way.
+ *
+ * Computed on read, never stored: callers bind, label and show the result and keep saving the
+ * user's own map. Only commands with `yieldingDefaults` change; every other key is left exactly as
+ * it is. Returns `overrides` itself when nothing gives way.
+ */
+export function withYieldedDefaults(
   actions: readonly ShortcutAction[],
   overrides: ShortcutOverrides | undefined,
   platform: ShortcutPlatform = detectShortcutPlatform()
 ): ShortcutOverrides | undefined {
   const saved = overrides?.commands;
-  if (!saved) return overrides;
-  const chordOf = (id: string, key: string) => {
-    try {
-      return shortcutChord(normalizeShortcut({ commandId: id, keys: keysForScope(key, "commands") }, platform));
-    } catch {
-      return undefined; // A key the engine cannot parse claims nothing.
-    }
-  };
-  const claimed = new Map<string, string>();
-  for (const [id, keys] of Object.entries(saved)) {
-    if (!Array.isArray(keys)) continue;
-    for (const key of keys) {
-      const chord = typeof key === "string" ? chordOf(id, key) : undefined;
-      if (chord) claimed.set(chord, id);
-    }
-  }
-  if (!claimed.size) return overrides;
+  if (!saved || !actions.some(action => action.yieldingDefaults?.length)) return overrides;
+  const held = savedCommandChords(actions, saved, platform);
+  if (!held.size) return overrides;
   let commands: Record<string, readonly string[]> | undefined;
   for (const action of actions) {
-    if (action.scope !== "commands" || action.lockedReason || Object.hasOwn(saved, action.id)) continue;
-    const kept = action.defaults.filter(key => {
-      const owner = claimed.get(chordOf(action.id, key) ?? "");
-      return owner === undefined || owner === action.id;
+    const yielding = yieldingChords(action, platform);
+    if (!yielding.size) continue;
+    const keys = actionShortcutKeys(action, overrides);
+    const kept = keys.filter(key => {
+      const chord = chordForKey(action.id, key, "commands", platform);
+      return !(chord && yielding.has(chord) && held.has(chord));
     });
-    if (kept.length !== action.defaults.length) (commands ??= { ...saved })[action.id] = kept;
+    if (kept.length !== keys.length) (commands ??= { ...saved })[action.id] = kept;
   }
   return commands ? { ...overrides, commands } : overrides;
 }
@@ -211,11 +242,11 @@ export function editShortcut(
     const reason = reservedShortcutReason(keysForScope(edit.key, action.scope), platform);
     if (reason) return { kind: "refused", reason };
   }
-  // Other rows hold the keys in effect: a default that yields to another command's saved key claims
-  // nothing. The edited command's own saved keys are being replaced, so they make nothing yield. The
-  // result below is still built from the user's own map, so no yielded default is ever saved.
+  // Other rows hold the keys in effect: a yielding default that has given way to another command's
+  // saved key claims nothing. The edited command's own saved keys are being replaced, so they make
+  // nothing give way.
   const { [action.id]: _replaced, ...otherSaved } = overrides[action.scope] ?? {};
-  const effective = withSavedShortcutsWinning(actions, { ...overrides, [action.scope]: otherSaved }, platform) ?? {};
+  const effective = withYieldedDefaults(actions, { ...overrides, [action.scope]: otherSaved }, platform) ?? {};
   const rows = actions.filter(other => (other.id !== action.id || other.scope !== action.scope) &&
     (other.scope === action.scope || other.scope === "commands" || action.scope === "commands") &&
     // Defaults can overlap by design. Reset only collides with an explicit customization.
@@ -233,16 +264,29 @@ export function editShortcut(
   if (locked?.lockedReason) return { kind: "refused", reason: locked.lockedReason };
   if (conflictingRows.length && !replace) return { kind: "conflict", actions: conflictingRows };
 
+  const sameKeys = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((key, i) => key === b[i]);
+  // The edited command ends up with these keys saved (an edit back to its defaults saves nothing).
+  const savesKeys = edit.kind === "assign" && !sameKeys(keys, action.defaults);
   const next = { ...overrides };
-  for (const row of conflictingRows) {
-    const remaining = actionShortcutKeys(row, effective).filter(key => {
-      const chord = shortcutChord(normalizeShortcut({ commandId: row.id, keys: keysForScope(key, row.scope) }, platform));
-      return !conflicts.some(conflict => conflict.chord === chord);
+  rows.forEach((row, index) => {
+    const taken = new Set(conflicts.filter(conflict => conflict.commandIds.includes(String(index))).map(conflict => conflict.chord));
+    if (!taken.size) return;
+    // Only what the user chose is saved: the row loses the chords the edit takes, counted from its
+    // own keys (saved or default), not from the keys in effect, so a default that has only given way
+    // for now is never saved as removed. A yielding default on a chord the edited command now saves
+    // stays too: it gives way on read, and comes back once that key moves.
+    const own = yieldingChords(row, platform);
+    const remaining = actionShortcutKeys(row, overrides).filter(key => {
+      const chord = chordForKey(row.id, key, row.scope, platform);
+      return !chord || !taken.has(chord) || (savesKeys && own.has(chord));
     });
-    next[row.scope] = { ...next[row.scope], [row.id]: remaining };
-  }
+    const scopeRows = { ...next[row.scope] };
+    if (sameKeys(remaining, row.defaults)) delete scopeRows[row.id];
+    else scopeRows[row.id] = remaining;
+    next[row.scope] = scopeRows;
+  });
   const scope = { ...next[action.scope] };
-  if (edit.kind === "reset" || (keys.length === action.defaults.length && keys.every((key, i) => key === action.defaults[i]))) {
+  if (edit.kind === "reset" || sameKeys(keys, action.defaults)) {
     delete scope[action.id];
   } else {
     scope[action.id] = keys;

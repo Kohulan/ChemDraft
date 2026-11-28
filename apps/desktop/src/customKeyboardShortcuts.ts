@@ -6,7 +6,7 @@ import {
 import { buildAppMenuModel, flattenAppMenuCommands } from "./appMenu";
 import { allShellCommands, createLayerActions, createQuickActions } from "./commands";
 import { withStandaloneDrawingToolCommands } from "./drawingTools";
-import { DEFAULT_COMMAND_SHORTCUT_OVERRIDES, defaultHoverShortcuts } from "./keybindingScheme";
+import { DEFAULT_COMMAND_SHORTCUT_OVERRIDES, YIELDING_DEFAULT_SHORTCUTS, defaultHoverShortcuts } from "./keybindingScheme";
 import { commandPlatformAlternates, createMainWindowShortcutCommands, detectDesktopShortcutPlatform } from "./keyboardShortcuts";
 import { getToolsetCommandSpecs } from "./toolsets";
 
@@ -42,8 +42,10 @@ export function keyboardShortcutActions(
     if (!matching.length) return [];
     const defaults = [...new Set(matching.map(command => command.shortcut ?? command.defaultShortcut).filter((key): key is string => !!key))];
     if (defaults.length) defaults.push(...commandPlatformAlternates(id, platform));
+    const yieldingDefaults = defaults.filter(key => key === YIELDING_DEFAULT_SHORTCUTS[id]);
     return [{
       id, scope: "commands", title: menu.get(id)?.label ?? matching[0].title, defaults,
+      ...(yieldingDefaults.length ? { yieldingDefaults } : {}),
       lockedReason: id === "document.closeTab" ? "Reserved for Close Window." : undefined
     }];
   });
@@ -80,7 +82,9 @@ export function keyboardShortcutActions(
  *   - a key for a command the set does not list (a hover action it has no table entry for), or a
  *     locked system action;
  *   - a cleared entry (no keys): it removed one of the old preset's keys, which the set does not have.
- * A command the user already customized in the set keeps that customization. Never throws.
+ * A command the user already customized in the set keeps that customization. A yielding default
+ * (`YIELDING_DEFAULT_SHORTCUTS`: the 1.2.3 zoom keys) never makes a key drop: the carried key is the
+ * user's, so the default gives way to it on read instead. Never throws.
  */
 export function mergeLegacyShortcutOverrides(
   legacy: ShortcutOverrides | undefined,
@@ -91,16 +95,22 @@ export function mergeLegacyShortcutOverrides(
   let kept = 0;
   let dropped = 0;
   const actions = keyboardShortcutActions(platform);
+  // The conflict check below sees each yielding default as already given way, since a key carried
+  // over becomes a saved key and wins over it.
+  const checked = actions.map(row => row.yieldingDefaults?.length
+    ? { ...row, defaults: row.defaults.filter(key => !row.yieldingDefaults?.includes(key)), yieldingDefaults: undefined }
+    : row);
   for (const scope of ["commands", "atom", "bond"] as const satisfies readonly ShortcutScope[]) {
     for (const [id, keys] of Object.entries(legacy?.[scope] ?? {})) {
       if (!Array.isArray(keys) || !keys.length || Object.hasOwn(current?.[scope] ?? {}, id)) continue;
       const action = actions.find(row => row.id === id && row.scope === scope);
+      const checkedAction = checked.find(row => row.id === id && row.scope === scope);
       const accepted: string[] = [];
       for (const key of keys) {
         let accept = false;
         try {
-          accept = !!action && typeof key === "string" && !accepted.includes(key) &&
-            editShortcut(actions, overrides, action, { kind: "assign", key }, platform).kind === "updated";
+          accept = !!checkedAction && typeof key === "string" && !accepted.includes(key) &&
+            editShortcut(checked, overrides, checkedAction, { kind: "assign", key }, platform).kind === "updated";
         } catch {
           // A key the engine cannot parse is dropped like a conflicting one.
         }
@@ -118,13 +128,15 @@ export function mergeLegacyShortcutOverrides(
 /**
  * Combine two stored copies of the user's custom keys for the set, entry by entry, for
  * shortcutDefaultMigration.ts: `primary` (the native preferences file's) and `secondary` (the webview
- * cache's). Every `primary` entry is kept as it is. An entry only `secondary` has is added unless it
- * would collide, by the rule Preferences > Keyboard applies (`editShortcut`): one of its keys that the
- * command does not have by default is used by another command (counting the set's keys, `primary`'s
- * and every other entry added), is reserved, or the command is a locked system action. A colliding
- * entry is dropped whole, so the command keeps its keys from `primary` or the set. Cleared entries
- * (no keys) never collide, and entries for commands this platform does not list are kept as stored.
- * Never throws.
+ * cache's). Every `primary` entry is kept as it is. An entry only `secondary` has is added unless one
+ * of its keys is reserved, the command is a locked system action, or one of its keys is on a chord
+ * another SAVED key holds (a `primary` entry, or a `secondary` entry added before it). Defaults never
+ * reject a saved key: a yielding default (the 1.2.3 zoom keys) gives way to it on read
+ * (`withYieldedDefaults`), so a cache-only Cmd/Ctrl+0 for Show Rulers survives the new Actual Size
+ * default. A command's own yielding-default chord claims nothing, so it never rejects another entry
+ * either, and a key that is the command's own default never collides. Cleared entries (no keys)
+ * never collide, and entries for commands this platform does not list are kept as stored. Never
+ * throws.
  */
 export function mergeStoredShortcutOverrides(
   primary: ShortcutOverrides | undefined,
@@ -135,45 +147,28 @@ export function mergeStoredShortcutOverrides(
   const overrides: Record<ShortcutScope, Record<string, readonly string[]>> = {
     commands: { ...primary?.commands }, atom: { ...primary?.atom }, bond: { ...primary?.bond }
   };
-  const added: { scope: ShortcutScope; id: string }[] = [];
+  const added: { scope: ShortcutScope; id: string; keys: readonly string[] }[] = [];
   for (const scope of scopes) {
     for (const [id, keys] of Object.entries(secondary?.[scope] ?? {})) {
       if (Object.hasOwn(overrides[scope], id) || !Array.isArray(keys)) continue;
-      overrides[scope][id] = keys;
-      added.push({ scope, id });
+      added.push({ scope, id, keys });
     }
   }
   let dropped = 0;
   if (added.length) {
-    let actions: ShortcutAction[] = [];
+    let actions: ShortcutAction[] | undefined;
     try {
       actions = keyboardShortcutActions(platform);
     } catch {
       // Without the set's table nothing can be checked; the entries stay as stored.
     }
-    // Dropping an entry gives the command its own keys back, which can collide with an entry kept
-    // earlier in the pass, so repeat until a pass drops nothing.
-    for (let changed = true; changed;) {
-      changed = false;
-      for (const { scope, id } of added) {
-        if (!Object.hasOwn(overrides[scope], id)) continue;
-        const action = actions.find(row => row.id === id && row.scope === scope);
-        if (!action) continue;
-        const keys = overrides[scope][id];
-        const collides = !!action.lockedReason || keys.some(key => {
-          if (action.defaults.includes(key)) return false;
-          try {
-            return editShortcut(actions, overrides, action, { kind: "assign", key }, platform).kind !== "updated";
-          } catch {
-            return true;
-          }
-        });
-        if (collides) {
-          delete overrides[scope][id];
-          dropped += 1;
-          changed = true;
-        }
+    for (const { scope, id, keys } of added) {
+      const action = actions?.find(row => row.id === id && row.scope === scope);
+      if (actions && action && savedEntryCollides(actions, overrides, action, keys, platform)) {
+        dropped += 1;
+        continue;
       }
+      overrides[scope][id] = keys;
     }
   }
   const result: ShortcutOverrides = {};
@@ -181,6 +176,41 @@ export function mergeStoredShortcutOverrides(
     if (Object.keys(overrides[scope]).length) result[scope] = overrides[scope];
   }
   return { overrides: result, dropped };
+}
+
+/**
+ * Whether saving `keys` for `action` would collide with the keys already SAVED in `saved` (never
+ * with defaults): by the rule Preferences > Keyboard applies, run against a table in which every
+ * command's keys are its saved ones and nothing else. A reserved key or a locked action collides.
+ */
+function savedEntryCollides(
+  actions: readonly ShortcutAction[],
+  saved: ShortcutOverrides,
+  action: ShortcutAction,
+  keys: readonly string[],
+  platform: ShortcutPlatform
+): boolean {
+  if (action.lockedReason) return true;
+  if (!keys.length) return false;
+  // Defaults are out of the comparison: a row the user never customized holds no keys here. A
+  // command's own yielding default is out of it too: it gives way on read and claims nothing.
+  const savedOnly = actions.map(row => {
+    const own = saved[row.scope]?.[row.id];
+    const yielding = row.yieldingDefaults ?? [];
+    return { ...row, defaults: (own ?? []).filter(key => !yielding.includes(key)), yieldingDefaults: undefined };
+  });
+  const candidate = savedOnly.find(row => row.id === action.id && row.scope === action.scope) ?? action;
+  const withoutSaved: ShortcutOverrides = {};
+  return keys.some(key => {
+    if (typeof key !== "string") return true;
+    // The command's own default is its key anyway (and a yielding one claims nothing).
+    if (action.defaults.includes(key)) return false;
+    try {
+      return editShortcut(savedOnly, withoutSaved, candidate, { kind: "assign", key }, platform).kind !== "updated";
+    } catch {
+      return true;
+    }
+  });
 }
 
 /** Use TanStack's default chord for commands. Capture the exact hover character from the same press. */

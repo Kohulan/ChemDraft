@@ -35,9 +35,9 @@ export function KeyboardPreferences({
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const actions = useMemo(() => keyboardShortcutActions(platform), [platform]);
-  // Rows show the keys in effect, the same ones the windows bind: a default that yields to a key the
-  // user saved on its chord is unbound there, so it shows as unassigned here. Edits still read and
-  // write the user's own map.
+  // Rows show the keys in effect, the same ones the windows bind: a yielding default (the 1.2.3 zoom
+  // keys) that has given way to a key the user saved on its chord is unbound there, so it shows as
+  // unassigned here. Edits still read and write the user's own map.
   const effective = useMemo(() => effectiveShortcutOverrides(overrides, platform), [overrides, platform]);
   const reportError = (error: unknown) => setMessage(error instanceof Error ? error.message : String(error));
   const commit = (next: ShortcutOverrides) => {
