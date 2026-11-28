@@ -63,7 +63,7 @@ import { useExportPreviewEnabled } from "./dialogs/useExportPreviewEnabled";
 import { onPerfStarted, perfCanvasReady, perfHook, perfProbe, startPerfProbe, nativeWindowOpening, nativeWindowShown, perfToggleResolved } from "./perf/runtime";
 import { assistantDocumentContentUnchanged, registerAssistantHistoryPort, type AssistantHistoryPort } from "./assistant/historyPort";
 import { getAssistantTransactions } from "./assistant/assistantTransaction";
-import { documentZoomClientCenter, documentZoomScaleForCommand, documentZoomStepScale, normalizeDocumentZoomRange } from "./documentZoom";
+import { documentZoomCenterScroll, documentZoomClientCenter, documentZoomScaleForCommand, documentZoomStepScale, documentZoomVisibleRect, normalizeDocumentZoomRange } from "./documentZoom";
 import { broadcastToolsetZoom, listenForToolsetZoomRequests } from "./window-manager";
 import { acquireNativeUtilitySuspension } from "./nativeUtilitySuspension";
 import { onFileDialogRefused } from "./fileDialogGuard";
@@ -4941,50 +4941,59 @@ export function MainWindow({
     };
   }, [rulersVisible, updateRulerFrame, viewport.scale]);
 
+  // The scale the page DOM currently shows. viewportRef runs ahead of it between a zoom's
+  // setViewport and its commit, so page coordinates are read against this one.
+  const renderedViewportScaleRef = useRef(viewport.scale);
+  // The page point a zoom keeps in place, applied once the new scale is laid out (below).
+  const pendingZoomAnchorRef = useRef<{
+    focalPagePoint: ClientPoint;
+    clientPoint: ClientPoint;
+    centerRulerInset?: number;
+    documentIdentity: number;
+  } | undefined>(undefined);
+
   const zoomCanvasAtClientPoint = useCallback((nextScale: number, clientPoint: ClientPoint, centerRulerInset?: number) => {
-    const canvas = canvasRegionRef.current;
     const page = pageRef.current;
-    const currentScale = viewportRef.current.scale;
-
-    if (!canvas || !page) {
-      setViewport((current) => {
-        const next = setViewportScale(current, nextScale);
-        viewportRef.current = next;
-        return next;
-      });
-      return;
-    }
-
-    const pageRect = page.getBoundingClientRect();
-    const focalPagePoint = clientToPage(clientPoint, { pageRect, scale: currentScale });
-    const documentIdentity = documentIdentityRef.current;
-
+    pendingZoomAnchorRef.current = canvasRegionRef.current && page ? {
+      focalPagePoint: clientToPage(clientPoint, { pageRect: page.getBoundingClientRect(), scale: renderedViewportScaleRef.current }),
+      clientPoint,
+      centerRulerInset,
+      documentIdentity: documentIdentityRef.current
+    } : undefined;
     setViewport((current) => {
       const next = setViewportScale(current, nextScale);
       viewportRef.current = next;
       return next;
     });
-
-    window.requestAnimationFrame(() => {
-      const nextCanvas = canvasRegionRef.current;
-      const nextPage = pageRef.current;
-      if (!nextCanvas || !nextPage || documentIdentityRef.current !== documentIdentity) {
-        return;
-      }
-
-      const nextPageRect = nextPage.getBoundingClientRect();
-      const nextClientPoint = pageToClient(focalPagePoint, {
-        pageRect: nextPageRect,
-        scale: viewportRef.current.scale
-      });
-      // Toolbar zoom follows the *new* visible center if a scrollbar appeared/disappeared.
-      // Wheel/pinch keeps its original pointer anchor instead.
-      const targetClientPoint = centerRulerInset === undefined ? clientPoint
-        : documentZoomClientCenter(nextCanvas.getBoundingClientRect(), nextCanvas, centerRulerInset);
-      nextCanvas.scrollLeft += nextClientPoint.x - targetClientPoint.x;
-      nextCanvas.scrollTop += nextClientPoint.y - targetClientPoint.y;
-    });
   }, []);
+
+  // Scroll for a zoom in the commit that lays out its scale, before paint. This used to run in a
+  // requestAnimationFrame callback, which nothing orders after React's commit: a zoom arriving from
+  // a palette (its buttons and its zoom menu) is a native event outside React, whose render is
+  // scheduled separately, so the frame could measure the page at the old scale and scroll by the
+  // wrong amount. A second zoom before the commit also measured a stale page against the new scale.
+  useLayoutEffect(() => {
+    renderedViewportScaleRef.current = viewport.scale;
+    const anchor = pendingZoomAnchorRef.current;
+    pendingZoomAnchorRef.current = undefined;
+    const canvas = canvasRegionRef.current;
+    const page = pageRef.current;
+    if (!anchor || !canvas || !page || documentIdentityRef.current !== anchor.documentIdentity) return;
+    const pageRect = page.getBoundingClientRect();
+    const focal = pageToClient(anchor.focalPagePoint, { pageRect, scale: viewport.scale });
+    if (anchor.centerRulerInset === undefined) {
+      // Wheel/pinch keeps the point under the pointer.
+      canvas.scrollLeft += focal.x - anchor.clientPoint.x;
+      canvas.scrollTop += focal.y - anchor.clientPoint.y;
+      return;
+    }
+    // Toolbar, menu and key zoom: back to the *new* visible center (a scrollbar may have appeared
+    // or gone), keeping the page in view.
+    const scroll = documentZoomCenterScroll(pageRect, focal,
+      documentZoomVisibleRect(canvas.getBoundingClientRect(), canvas, anchor.centerRulerInset));
+    canvas.scrollLeft += scroll.x;
+    canvas.scrollTop += scroll.y;
+  }, [viewport]);
 
   const zoomCanvasAtVisibleCenter = useCallback((nextScale: number) => {
     const canvas = canvasRegionRef.current;
