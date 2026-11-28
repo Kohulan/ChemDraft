@@ -193,7 +193,7 @@ import {
 } from "@chemdraft/chem-core";
 import { tryNativeSingleBondGraphSmiles, setTableCell, formatTableCellFormula, insertTableRows,
   setTableCaption, setTableFootnotes } from "@chemdraft/document-workflow-core";
-import { atomLabelDraftChargeChangedOutside, atomLabelDraftChargeChangedStatus, createAtomLabelDraftRollback, documentOwnsAtomLabelDraft, recordAtomLabelDraftRollback, restoreAtomLabelDraft, type AtomLabelDraftState } from "./atomLabelDraft";
+import { atomLabelDraftChargeChangedOutside, atomLabelDraftChargeChangedStatus, atomLabelDraftWriteCharge, createAtomLabelDraftRollback, documentOwnsAtomLabelDraft, recordAtomLabelDraftRollback, restoreAtomLabelDraft, type AtomLabelDraftState } from "./atomLabelDraft";
 import type { EditorSaveResult } from "@chemdraft/editor-adapter";
 import { sha256Utf8Hex } from "@chemdraft/cdx-compat";
 import {
@@ -1674,11 +1674,18 @@ function documentHasAtomLabelDraft(document: ChemDraftDocument, state: AtomLabel
     (refusedDraft && documentOwnsAtomLabelDraft(document, state));
 }
 
+/** The session's starting label, without its charge: see `atomLabelEditWriteStart` for the charge. */
 function atomLabelEditStart(state: AtomLabelEditState) {
-  return {
-    element: state.initialElement, literal: state.initialLiteral, labelBondSide: state.initialLabelBondSide,
-    formalCharge: state.initialFormalCharge
-  };
+  return { element: state.initialElement, literal: state.initialLiteral, labelBondSide: state.initialLabelBondSide };
+}
+
+/**
+ * The session's start as a draft write or the close passes it on (`applyNativeAtomLabelDraft`,
+ * `finishNativeAtomLabelEdit`): its charge is the one an uncharged draft leaves, which keeps a charge
+ * another edit set while the draft was open (`atomLabelDraftWriteCharge`).
+ */
+function atomLabelEditWriteStart(current: ChemDraftDocument, state: AtomLabelEditState) {
+  return { ...atomLabelEditStart(state), ...atomLabelDraftWriteCharge(current, state, state.initialFormalCharge) };
 }
 
 function atomLabelEditKeepsStartingText(state: AtomLabelEditState): boolean {
@@ -1692,13 +1699,15 @@ function finishedAtomLabelDraft(current: ChemDraftDocument, state: AtomLabelEdit
   const baseline = restoreAtomLabelDraft(current, state);
   // The recorded/side-dependent starting label wins before considering an attachment.
   if (atomLabelEditKeepsStartingText(state)) {
-    return { baseline, document: finishNativeAtomLabelEdit(baseline, target, atomLabelEditStart(state)), target };
+    // Its charge is judged against the document the draft last wrote (`current`), not the baseline.
+    return { baseline, document: finishNativeAtomLabelEdit(baseline, target, atomLabelEditWriteStart(current, state)), target };
   }
   // Ordinary labels still go through the typed relabel decision (C/N can become literal).
   const unchanged = !state.draft.trim();
   // A charged draft ("Zn2+") never writes its charge over one another edit set on the atom since the
   // draft last wrote it: the close is refused and the atom left as Cancel leaves it, its label as
-  // before the edit and the other edit's charge kept. Uncharged drafts keep the atom's charge anyway.
+  // before the edit and the other edit's charge kept. Uncharged drafts keep that charge anyway
+  // (`atomLabelDraftWriteCharge`), and the typed relabel below keeps the baseline's charge.
   if (!unchanged && (nativeElementWithChargeLabel(state.draft.trim())?.charge ?? 0) !== 0 &&
     atomLabelDraftChargeChangedOutside(current, state)) {
     return {
@@ -7762,7 +7771,7 @@ export function MainWindow({
         kind: "atom",
         atomId: state.atomId,
         distanceToPointer: 0
-      }, draft, atomLabelEditStart(state));
+      }, draft, atomLabelEditWriteStart(current, state));
       const molecule = findDocumentObject(current, state.objectId);
       const preview = findDocumentObject(next, state.objectId);
       if (molecule?.type === "molecule" && preview?.type === "molecule") {

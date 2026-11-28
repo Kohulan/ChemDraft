@@ -87,6 +87,26 @@ export function atomLabelDraftChargeChangedOutside(document: ChemDraftDocument, 
 }
 
 /**
+ * The charge a draft write with no charge of its own ("O", "SCN") and the draft's close leave on the
+ * atom, as a `formalCharge` option (empty: keep the atom's present charge). A draft undoes only the
+ * charge its own writes set: with no other edit, that is the session's starting charge
+ * (`startCharge`), so "Zn2+" typed and deleted again leaves the charge the atom started with. A charge
+ * another edit set while the draft was open is that edit's and is never overwritten: the present one
+ * when the edit came since the draft last wrote (`atomLabelDraftChargeChangedOutside`), and the one
+ * it recorded (`AtomLabelDraftRollback.chargeBefore`) once a later draft write followed it. A typed
+ * charge ("N+") still sets its own charge; this is only the charge an uncharged draft falls back to.
+ */
+export function atomLabelDraftWriteCharge(
+  document: ChemDraftDocument,
+  state: AtomLabelDraftState,
+  startCharge: number | undefined
+): { formalCharge?: number } {
+  if (atomLabelDraftChargeChangedOutside(document, state)) return {};
+  const formalCharge = state.draftRollback.chargeBefore ?? startCharge;
+  return formalCharge !== undefined ? { formalCharge } : {};
+}
+
+/**
  * Compare immutable snapshots in O(objects + atoms/bonds in the edited molecule). Large payloads
  * on other objects are never visited. Shell key order is irrelevant; absent and undefined differ.
  * Selection is compared to the editor's own snapshot, so an external selection also intervenes.
@@ -158,8 +178,11 @@ export function recordAtomLabelDraftRollback(
     rollback.supersededBefore = { molecule: current, atom };
     rollback.changedAtomIds.clear();
     rollback.clearedAtomIds.clear();
-    // The superseding label's atom, charge included, is the new baseline.
+    // The superseding label's atom, charge included, is the new baseline. A charge that edit changed
+    // too is its own, so later uncharged draft writes keep it (`atomLabelDraftWriteCharge`); Cancel
+    // already undoes to it through `supersededBefore`.
     delete rollback.chargeBefore;
+    if (previousAtom && atom.formalCharge !== previousAtom.formalCharge) rollback.chargeBefore = atom.formalCharge;
   } else if (atom && previousAtom && atom.formalCharge !== previousAtom.formalCharge) {
     // A charge edit alone does not supersede the label, but the charge is now that edit's: this and
     // later draft writes are undone to it (`restoreAtomLabelDraft`).

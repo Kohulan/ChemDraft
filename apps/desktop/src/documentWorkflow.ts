@@ -9904,9 +9904,10 @@ export interface NativeAtomLabelEditStart {
   literal: boolean;
   labelBondSide?: MoleculeAtom["labelBondSide"];
   /**
-   * The atom's formal charge when the session began. A draft with no charge of its own writes it
-   * back, so typing a charge ("Zn2+") and deleting it again leaves the charge the atom started with.
-   * Left out, a draft keeps the atom's present charge.
+   * The charge a draft with no charge of its own writes: the atom's formal charge when the session
+   * began, so typing a charge ("Zn2+") and deleting it again leaves the charge the atom started with.
+   * Left out, a draft keeps the atom's present charge — as the editor leaves it once another edit
+   * changed the charge while the draft was open (`atomLabelDraftWriteCharge`).
    */
   formalCharge?: number;
 }
