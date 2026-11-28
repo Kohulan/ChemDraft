@@ -23,7 +23,7 @@ import { createTableInspectorModel, type TableInspectorControl, type TableInspec
 import { createPhase4Document } from "./documentWorkflow";
 import { createDesktopShortcutRegistry, detectDesktopShortcutPlatform } from "./keyboardShortcuts";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
-import { NATIVE_MENU_COMMAND_IDS, paletteMenuShortcut } from "./paletteMenuShortcuts";
+import { paletteLeavesChordToNativeMenu, paletteMenuShortcut } from "./paletteMenuShortcuts";
 import { installNativeFlyoutKeyboard } from "./nativeFlyoutKeyboard";
 import { installToolsetContextMenu } from "./nativeToolsetContextMenu";
 import { createPaletteTooltipDismissal, dispatchPaletteTooltipDismiss } from "./paletteTooltipDismissal";
@@ -958,7 +958,7 @@ export function PaletteWindow({
         const drafts = shellRef.current?.querySelectorAll<HTMLElement>('[data-palette-number-draft="true"]');
         // Settle into the original document before Save/Export or a tab change. Commits
         // and commands share ordered IPC; suppress AppKit's menu when settling a draft.
-        if (platform === "macos" && NATIVE_MENU_COMMAND_IDS.has(menuCommand) && !drafts?.length) return;
+        if (paletteLeavesChordToNativeMenu(menuCommand, platform) && !drafts?.length) return;
         event.preventDefault();
         settlingBeforeForwardRef.current = true;
         try {

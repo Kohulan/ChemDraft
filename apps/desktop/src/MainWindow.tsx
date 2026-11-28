@@ -970,7 +970,8 @@ import {
   createMainWindowShortcutCommands,
   defaultClipboardShortcut,
   detectDesktopShortcutPlatform,
-  enableLastDocumentCloseAction
+  enableLastDocumentCloseAction,
+  isZoomChordInTextField
 } from "./keyboardShortcuts";
 import { installBrowserReloadGuard, wasBrowserReloadPrevented } from "./browserReloadGuard";
 import { assertDocumentSize, decodeNativeDocumentContents, documentContentsKey, readBrowserDocumentFile, readNativeDocumentFile, type DocumentContents } from "./documentText";
@@ -16218,8 +16219,13 @@ export function MainWindow({
     // text formatting must reach their registered commands first. Resolve without the editable-target
     // filter, using the same platform-aware registry as the canvas, and keep the #273 flush path.
     const commandFromInlineEditor = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.key === "Process" || event.keyCode === 229 ||
-          isBlockedByModalDialog(event.target) || !(event.target instanceof Element) ||
+      if (event.defaultPrevented || event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+      // Typing never zooms: claim a zoom chord in any text field so macOS's menu cannot take it.
+      if (isZoomChordInTextField(event, shortcutRegistry)) {
+        event.preventDefault();
+        return;
+      }
+      if (isBlockedByModalDialog(event.target) || !(event.target instanceof Element) ||
           !event.target.matches(".text-object-editor, [data-table-cell-editor] textarea, [data-atom-label-editor], [data-bracket-label-editor]")) return;
       const commandId = shortcutRegistry.resolve({
         key: event.key, code: event.code, ctrlKey: event.ctrlKey, metaKey: event.metaKey,

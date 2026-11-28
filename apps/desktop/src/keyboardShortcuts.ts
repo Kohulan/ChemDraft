@@ -21,6 +21,7 @@ import {
   type CommandSpec
 } from "./commands";
 import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
+import { ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
 import { isEditableTarget } from "./editableTarget";
 export { isBrowserReloadChord } from "./browserReloadGuard";
 
@@ -46,14 +47,19 @@ export function isArrowNudgeEditorTarget(target: EventTarget | null): boolean {
 }
 
 /**
- * Platform-convention chords bound in addition to a command's own `shortcut`. Windows and Linux
- * redo with Ctrl+Y as well as Ctrl+Shift+Z — and the native Edit ▸ Redo item there is a predefined
- * muda item that works by SENDING Ctrl+Y to the focused window, so without this binding the menu
- * item it labels "Ctrl+Y" silently does nothing.
+ * Chords bound in addition to a command's own `shortcut`; an entry without a `platform` applies on
+ * every platform. Windows and Linux redo with Ctrl+Y as well as Ctrl+Shift+Z — and the native
+ * Edit ▸ Redo item there is a predefined muda item that works by SENDING Ctrl+Y to the focused
+ * window, so without this binding the menu item it labels "Ctrl+Y" silently does nothing.
+ *
+ * Zoom In/Out are Cmd/Ctrl+= and Cmd/Ctrl+- (the View menu's keys); the classic Magnify/Reduce
+ * chords the set used before 1.2.3 stay bound beside them so those keys keep working.
  */
 const PLATFORM_ALTERNATE_SHORTCUTS: readonly CommandShortcut[] = [
   { commandId: "edit.redo", keys: ["Ctrl", "Y"], platform: "windows" },
-  { commandId: "edit.redo", keys: ["Ctrl", "Y"], platform: "linux" }
+  { commandId: "edit.redo", keys: ["Ctrl", "Y"], platform: "linux" },
+  { commandId: "view.zoomIn", keys: ["Shift", "Cmd", ">"] },
+  { commandId: "view.zoomOut", keys: ["Shift", "Cmd", "<"] }
 ];
 
 export interface DesktopShortcutRegistryOptions {
@@ -138,8 +144,30 @@ export function createDesktopShortcutRegistry(
   });
 }
 
+const ZOOM_CHORD_COMMAND_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_IDS);
+
+/**
+ * A zoom chord (Zoom In, Zoom Out, Actual Size) pressed while typing in a text field: an atom or
+ * bracket label editor, a text box, a table cell or any other text input. Typing must never zoom.
+ * The registry already ignores text targets, but on macOS WebKit hands a key the page leaves
+ * unclaimed to the native menu's key equivalent, which would zoom anyway, so the document window
+ * claims these chords (preventDefault) without acting on them. Resolved without the target filter,
+ * so the user's own keys for these commands count.
+ */
+export function isZoomChordInTextField(
+  event: Pick<KeyboardEventLike, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "defaultPrevented" | "target">,
+  registry: ShortcutRegistry
+): boolean {
+  if (event.defaultPrevented || !isEditableTarget(event.target ?? null)) return false;
+  const commandId = registry.resolve({
+    key: event.key, code: event.code, altKey: event.altKey, ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey, shiftKey: event.shiftKey
+  });
+  return commandId !== undefined && ZOOM_CHORD_COMMAND_IDS.has(commandId);
+}
+
 export function commandPlatformAlternates(commandId: string, platform: ShortcutPlatform): string[] {
-  return PLATFORM_ALTERNATE_SHORTCUTS.filter(shortcut => shortcut.commandId === commandId && shortcut.platform === platform)
+  return PLATFORM_ALTERNATE_SHORTCUTS.filter(shortcut => shortcut.commandId === commandId && (shortcut.platform ?? platform) === platform)
     .map(shortcut => shortcut.keys.join("+"));
 }
 

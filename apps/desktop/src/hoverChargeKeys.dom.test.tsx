@@ -308,7 +308,7 @@ describe.each([
   it.each([
     { name: "Cmd+=", init: { key: "=", code: "Equal", metaKey: true }, mod: "macos" },
     { name: "Ctrl+=", init: { key: "=", code: "Equal", ctrlKey: true }, mod: "windows" }
-  ])("$name charges nothing and does not zoom", async ({ init, mod }) => {
+  ])("$name charges nothing and zooms in one step", async ({ init, mod }) => {
     if (mod !== platform) return;
     const moleculeId = await benzene();
     await hoverAtom(moleculeId);
@@ -318,8 +318,8 @@ describe.each([
     expect(charge()).toBe(0);
     expect(agent().activeToolCommandId).toBe("tool.select");
     const zoomAfter = (agent().viewport as { scale: number }).scale;
-    // Zoom in is Shift+Cmd+> (keybindingScheme.ts "view.zoomIn"), so Cmd/Ctrl+= is unbound and
-    // leaves the zoom alone.
-    expect(zoomAfter).toBe(zoomBefore);
+    // Cmd/Ctrl+= is View > Zoom In (1.2.3); the modifier keeps it off the hovered atom's + key.
+    expect(zoomBefore).toBe(1);
+    expect(zoomAfter).toBe(1.25);
   });
 });

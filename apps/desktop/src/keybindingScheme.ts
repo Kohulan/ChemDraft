@@ -35,8 +35,8 @@ export const DEFAULT_COMMAND_SHORTCUT_OVERRIDES: Readonly<Record<string, string 
 
   // --- Menu chords that differ from the registry's keys ---
   "export.open": "Ctrl+Cmd+E",
-  "view.zoomIn": "Shift+Cmd+>", // Magnify
-  "view.zoomOut": "Shift+Cmd+<", // Reduce
+  // Zoom In/Out keep the registry's Cmd+= / Cmd+- (the View menu's keys); the classic Magnify and
+  // Reduce chords, Shift+Cmd+> / Shift+Cmd+<, are bound beside them as alternates (keyboardShortcuts.ts).
   "view.toggleRulers": "Cmd+;",
   "view.toggleCrosshairs": "Alt+Cmd+X",
   // The classic Object menu has only front/back on Cmd+[ / Cmd+] (yes, that

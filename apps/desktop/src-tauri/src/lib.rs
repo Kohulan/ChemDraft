@@ -1004,6 +1004,11 @@ const TOOLSET_CUSTOMIZATION_STATE_FILENAME: &str = "toolbar-layout-state.json";
 const TOOLSET_CUSTOMIZATION_EXTENSIONS_FILENAME: &str = "toolbar-layout-state.v2.json";
 const DOCUMENT_SESSION_FILENAME: &str = "document-session.json";
 const ABOUT_COMMAND_ID: &str = "help.about";
+/// View > Zoom In, Zoom Out and Actual Size run the toolbar zoom widget's own commands
+/// (`documentZoom.ts`); Actual Size is its 100% preset.
+const ZOOM_IN_COMMAND_ID: &str = "view.zoomIn";
+const ZOOM_OUT_COMMAND_ID: &str = "view.zoomOut";
+const ACTUAL_SIZE_COMMAND_ID: &str = "view.zoomPercent.100";
 const MENU_COMMAND_IDS: &[&str] = &[
     "table.insertDialog",
     "template.insertDialog",
@@ -1034,6 +1039,9 @@ const MENU_COMMAND_IDS: &[&str] = &[
     "page.setSizeCustom",
     "page.setOrientation.portrait",
     "page.setOrientation.landscape",
+    ZOOM_IN_COMMAND_ID,
+    ZOOM_OUT_COMMAND_ID,
+    ACTUAL_SIZE_COMMAND_ID,
     "view.toggleRulers",
     "view.toggleCrosshairs",
     "view.customizeToolbars",
@@ -10774,6 +10782,24 @@ impl KeybindingScheme {
             Self::ChemDraw => "Alt+CmdOrCtrl+X",
         }
     }
+
+    fn zoom_in(self) -> &'static str {
+        match self {
+            Self::ChemDraw => "CmdOrCtrl+=",
+        }
+    }
+
+    fn zoom_out(self) -> &'static str {
+        match self {
+            Self::ChemDraw => "CmdOrCtrl+-",
+        }
+    }
+
+    fn actual_size(self) -> &'static str {
+        match self {
+            Self::ChemDraw => "CmdOrCtrl+0",
+        }
+    }
 }
 
 /// A shortcut-set id exactly as preferences.json stores it. The native side has one set
@@ -11779,6 +11805,30 @@ fn create_view_menu<R: Runtime>(
     view_state: ViewMenuState,
     scheme: KeybindingScheme,
 ) -> tauri::Result<Submenu<R>> {
+    // The same items on every platform: app-wide on macOS, the document window's menu elsewhere
+    // (`install_app_menu`). The webview binds the same keys, so they work where WebView2 keeps them.
+    let zoom_in = MenuItem::with_id(
+        app,
+        ZOOM_IN_COMMAND_ID,
+        "Zoom In",
+        true,
+        native_menu_shortcut(app, ZOOM_IN_COMMAND_ID, scheme.zoom_in()),
+    )?;
+    let zoom_out = MenuItem::with_id(
+        app,
+        ZOOM_OUT_COMMAND_ID,
+        "Zoom Out",
+        true,
+        native_menu_shortcut(app, ZOOM_OUT_COMMAND_ID, scheme.zoom_out()),
+    )?;
+    let actual_size = MenuItem::with_id(
+        app,
+        ACTUAL_SIZE_COMMAND_ID,
+        "Actual Size",
+        true,
+        native_menu_shortcut(app, ACTUAL_SIZE_COMMAND_ID, scheme.actual_size()),
+    )?;
+    let zoom_separator = PredefinedMenuItem::separator(app)?;
     // Real checked state (from JS), not a hardcoded true — otherwise a full-menu rebuild would
     // re-check these while the feature is off, desyncing the menu from the document.
     let show_rulers = CheckMenuItem::with_id(
@@ -11827,6 +11877,10 @@ fn create_view_menu<R: Runtime>(
         "View",
         true,
         &[
+            &zoom_in,
+            &zoom_out,
+            &actual_size,
+            &zoom_separator,
             &show_rulers,
             &show_crosshairs,
             &separator,
@@ -14318,6 +14372,16 @@ mod tests {
         assert_eq!(KeybindingScheme::default(), KeybindingScheme::ChemDraw);
         assert_eq!(KeybindingScheme::ChemDraw.rulers(), "CmdOrCtrl+;");
         assert_eq!(KeybindingScheme::ChemDraw.crosshairs(), "Alt+CmdOrCtrl+X");
+        assert_eq!(KeybindingScheme::ChemDraw.zoom_in(), "CmdOrCtrl+=");
+        assert_eq!(KeybindingScheme::ChemDraw.zoom_out(), "CmdOrCtrl+-");
+        assert_eq!(KeybindingScheme::ChemDraw.actual_size(), "CmdOrCtrl+0");
+        for id in [
+            ZOOM_IN_COMMAND_ID,
+            ZOOM_OUT_COMMAND_ID,
+            ACTUAL_SIZE_COMMAND_ID,
+        ] {
+            assert!(is_routed_menu_command(id), "{id}");
+        }
         #[cfg(target_os = "macos")]
         assert_eq!(KeybindingScheme::ChemDraw.export(), "Ctrl+Command+E");
         #[cfg(not(target_os = "macos"))]

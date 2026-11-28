@@ -5,6 +5,7 @@ import { structureSearchCommands } from "./structureSearch";
 import { STRUCTURE_SEARCH_DEFAULT_ENABLED } from "./structureSearchSettings";
 import { convertTextToAtomLabelCommandId, nativeStylePresetActions, structureInteractive3dCommandId } from "./commands";
 import { formatShortcutLabel } from "./toolsets";
+import { ACTUAL_SIZE_COMMAND_ID } from "./documentZoom";
 import { VIBE_CODE_STARTER_COMMAND_ID, vibeCodeStarterCommand } from "./commands/vibeCodeStarter";
 
 /**
@@ -335,6 +336,11 @@ export function buildAppMenuModel(context: AppMenuContext): AppMenuSection[] {
       id: "view",
       label: "View",
       items: [
+        // The toolbar zoom widget's own commands (`documentZoom.ts`); lib.rs `create_view_menu`.
+        command("view.zoomIn", "Zoom In", { accelerator: "Cmd+=" }),
+        command("view.zoomOut", "Zoom Out", { accelerator: "Cmd+-" }),
+        command(ACTUAL_SIZE_COMMAND_ID, "Actual Size", { accelerator: "Cmd+0" }),
+        separator(),
         command("view.toggleRulers", "Show Rulers", {
           accelerator: "Cmd+;",
           checked: context.rulersVisible

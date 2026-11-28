@@ -1,4 +1,5 @@
-import type { ShortcutRegistry } from "@chemdraft/shortcut-engine";
+import type { ShortcutPlatform, ShortcutRegistry } from "@chemdraft/shortcut-engine";
+import { ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
 import { aboutCommand } from "./about/aboutCommand";
 import { SHOW_TOUR_COMMAND } from "./tour/tourCommands";
 
@@ -34,6 +35,9 @@ export const NATIVE_MENU_COMMAND_IDS: ReadonlySet<string> = new Set([
   "page.setSizeCustom",
   "page.setOrientation.portrait",
   "page.setOrientation.landscape",
+  "view.zoomIn",
+  "view.zoomOut",
+  "view.zoomPercent.100",
   "view.toggleRulers",
   "view.toggleCrosshairs",
   "view.customizeToolbars",
@@ -53,6 +57,20 @@ export const NATIVE_MENU_COMMAND_IDS: ReadonlySet<string> = new Set([
   SHOW_TOUR_COMMAND,
   "help.reportBug",
 ]);
+
+/**
+ * Menu commands a palette forwards itself on macOS instead of leaving the key to AppKit. AppKit's
+ * key equivalent matches only the menu's own chord (Cmd+=), not the other chords the registry
+ * binds to these commands: Cmd+Shift+= (how "Cmd+plus" is usually typed) and the classic
+ * Shift+Cmd+> / Shift+Cmd+<. Forwarding calls preventDefault, which keeps AppKit's menu out, so
+ * each press still zooms exactly once.
+ */
+const PALETTE_FORWARDED_MENU_COMMAND_IDS: ReadonlySet<string> = new Set(ZOOM_MENU_COMMAND_IDS);
+
+/** Whether a palette leaves a resolved app chord to the native menu's key equivalent. */
+export function paletteLeavesChordToNativeMenu(commandId: string, platform: ShortcutPlatform): boolean {
+  return platform === "macos" && NATIVE_MENU_COMMAND_IDS.has(commandId) && !PALETTE_FORWARDED_MENU_COMMAND_IDS.has(commandId);
+}
 
 /** Resolve app actions through the palette's actual bindings, bypassing only the registry's
  * text-target filter. Editing, clipboard and drawing commands never use this route. */

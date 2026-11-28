@@ -1,0 +1,200 @@
+// @vitest-environment jsdom
+// 1.2.3: View ▸ Zoom In / Zoom Out / Actual Size, on Cmd/Ctrl+= / - / 0, backed by the toolbar zoom
+// widget's own commands. Before this the View menu had no zoom items (never had, through 1.2.2) and
+// the set bound zoom only to the classic Shift+Cmd+> / Shift+Cmd+<, so Cmd/Ctrl+- and = did nothing.
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editShortcut, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
+import { buildAppMenuModel, flattenAppMenuCommands, nativeRoutedCommandIds } from "./appMenu";
+import { createLayerActions, createQuickActions } from "./commands";
+import { keyboardShortcutActions, nativeMenuShortcutOverrides } from "./customKeyboardShortcuts";
+import { ACTUAL_SIZE_COMMAND_ID, ZOOM_MENU_COMMAND_IDS } from "./documentZoom";
+import { createPhase4Document } from "./documentWorkflow";
+import { withStandaloneDrawingToolCommands } from "./drawingTools";
+import { applyKeybindingSchemeToCommands } from "./keybindingScheme";
+import { createDesktopShortcutRegistry, createMainWindowShortcutCommands, isZoomChordInTextField } from "./keyboardShortcuts";
+import { MainWindow } from "./MainWindow";
+import { MemoryStorage } from "./testSupport/memoryStorage";
+import { desktopToolsetRegistry, getToolsetCommandSpecs } from "./toolsets";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@scena/react-ruler", () => ({ default: () => null }));
+
+const PLATFORMS = ["macos", "windows"] as const;
+const mod = (platform: ShortcutPlatform) => platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+
+function registryFor(platform: ShortcutPlatform) {
+  const document = createPhase4Document("Zoom shortcuts");
+  const commands = createMainWindowShortcutCommands({
+    quickActions: createQuickActions(document, undefined, { canUndo: true, canRedo: true }),
+    layerActions: createLayerActions(document),
+    toolCommandSpecs: applyKeybindingSchemeToCommands(withStandaloneDrawingToolCommands(getToolsetCommandSpecs(desktopToolsetRegistry)))
+  }, undefined, platform);
+  return createDesktopShortcutRegistry(commands, { platform, includeDisabled: true });
+}
+
+function viewMenu(platform: ShortcutPlatform) {
+  const sections = buildAppMenuModel({
+    rulersVisible: true, crosshairsVisible: true, canUndo: true, canRedo: true,
+    hasSelection: true, hasSelectedMolecule: true, toolbars: [], platform
+  });
+  return { sections, view: sections.find(section => section.id === "view")! };
+}
+
+describe.each(PLATFORMS)("View menu zoom items (%s)", platform => {
+  it("lists Zoom In, Zoom Out and Actual Size first, on the toolbar's zoom commands", () => {
+    const { sections, view } = viewMenu(platform);
+    const [zoomIn, zoomOut, actualSize, separator] = view.items;
+    const label = (glyph: string) => platform === "macos" ? `⌘${glyph}` : `Ctrl+${glyph}`;
+    expect(zoomIn).toMatchObject({ kind: "command", commandId: "view.zoomIn", label: "Zoom In", accelerator: "Cmd+=", shortcut: label("="), enabled: true });
+    expect(zoomOut).toMatchObject({ kind: "command", commandId: "view.zoomOut", label: "Zoom Out", accelerator: "Cmd+-", shortcut: label("-"), enabled: true });
+    expect(actualSize).toMatchObject({ kind: "command", commandId: ACTUAL_SIZE_COMMAND_ID, label: "Actual Size", accelerator: "Cmd+0", shortcut: label("0"), enabled: true });
+    expect(separator?.kind).toBe("separator");
+    // Actual Size is the toolbar's own 100% preset, not a new command.
+    expect(ACTUAL_SIZE_COMMAND_ID).toBe("view.zoomPercent.100");
+    expect(nativeRoutedCommandIds(sections)).toEqual(expect.arrayContaining([...ZOOM_MENU_COMMAND_IDS]));
+    // Each appears once in the whole menu.
+    for (const id of ZOOM_MENU_COMMAND_IDS) {
+      expect(flattenAppMenuCommands(sections).filter(item => item.commandId === id)).toHaveLength(1);
+    }
+  });
+
+  it("dispatches the zoom commands from Cmd/Ctrl+=, +, -, 0 and the classic Magnify/Reduce chords", () => {
+    const registry = registryFor(platform);
+    const primary = mod(platform);
+    expect(registry.resolve({ key: "=", code: "Equal", ...primary })).toBe("view.zoomIn");
+    // "Cmd+plus": Shift+= reports "+" (or "=" on some input paths); both zoom in.
+    expect(registry.resolve({ key: "+", code: "Equal", shiftKey: true, ...primary })).toBe("view.zoomIn");
+    expect(registry.resolve({ key: "=", code: "Equal", shiftKey: true, ...primary })).toBe("view.zoomIn");
+    expect(registry.resolve({ key: "-", code: "Minus", ...primary })).toBe("view.zoomOut");
+    expect(registry.resolve({ key: "0", code: "Digit0", ...primary })).toBe(ACTUAL_SIZE_COMMAND_ID);
+    expect(registry.resolve({ key: ">", code: "Period", shiftKey: true, ...primary })).toBe("view.zoomIn");
+    expect(registry.resolve({ key: "<", code: "Comma", shiftKey: true, ...primary })).toBe("view.zoomOut");
+    // The other platform's modifier does nothing, and bare keys stay with the hover table.
+    const other = platform === "macos" ? { ctrlKey: true } : { metaKey: true };
+    expect(registry.resolve({ key: "=", code: "Equal", ...other })).toBeUndefined();
+    expect(registry.resolve({ key: "0", code: "Digit0", ...other })).toBeUndefined();
+    for (const key of ["=", "+", "-", "0"]) expect(registry.resolve({ key }), key).toBeUndefined();
+    expect(registry.conflicts()).toEqual([]);
+  });
+
+  it("never dispatches them inside a text field, and claims them there so the native menu cannot", () => {
+    const registry = registryFor(platform);
+    const fields = [
+      Object.assign(document.createElement("input"), { type: "text" }),
+      document.createElement("textarea"),
+      Object.assign(document.createElement("input"), { type: "number" })
+    ];
+    const atomLabel = document.createElement("input"); atomLabel.dataset.atomLabelEditor = "true";
+    const textBox = document.createElement("textarea"); textBox.className = "text-object-editor";
+    const editable = document.createElement("div"); editable.setAttribute("contenteditable", "true");
+    const canvas = document.createElement("div"); canvas.className = "canvas-region";
+    document.body.append(...fields, atomLabel, textBox, editable, canvas);
+    try {
+      for (const target of [...fields, atomLabel, textBox, editable]) {
+        for (const chord of [{ key: "=" }, { key: "+", shiftKey: true }, { key: "-" }, { key: "0" }, { key: ">", shiftKey: true }]) {
+          const event = { ...chord, ...mod(platform), target };
+          expect(registry.resolve(event), `${target.outerHTML} ${chord.key}`).toBeUndefined();
+          expect(isZoomChordInTextField(event, registry), `${target.outerHTML} ${chord.key}`).toBe(true);
+        }
+        // Only zoom: Save and a plain "-" typed into the field are left alone.
+        expect(isZoomChordInTextField({ key: "s", ...mod(platform), target }, registry)).toBe(false);
+        expect(isZoomChordInTextField({ key: "-", target }, registry)).toBe(false);
+      }
+      expect(isZoomChordInTextField({ key: "=", ...mod(platform), target: canvas }, registry)).toBe(false);
+      expect(isZoomChordInTextField({ key: "=", ...mod(platform), target: fields[0], defaultPrevented: true }, registry)).toBe(false);
+    } finally {
+      for (const element of [...fields, atomLabel, textBox, editable, canvas]) element.remove();
+    }
+  });
+
+  it("shows the keys in Preferences > Keyboard, where conflict checks see them", () => {
+    const actions = keyboardShortcutActions(platform);
+    const row = (id: string) => actions.find(action => action.id === id && action.scope === "commands");
+    expect(row("view.zoomIn")).toMatchObject({ title: "Zoom In", defaults: ["Cmd+=", "Shift+Cmd+>"] });
+    expect(row("view.zoomOut")).toMatchObject({ title: "Zoom Out", defaults: ["Cmd+-", "Shift+Cmd+<"] });
+    expect(row(ACTUAL_SIZE_COMMAND_ID)).toMatchObject({ title: "Actual Size", defaults: ["Cmd+0"] });
+    const rulers = row("view.toggleRulers")!;
+    for (const [key, owner] of [["Cmd+0", ACTUAL_SIZE_COMMAND_ID], ["Cmd+=", "view.zoomIn"], ["Cmd++", "view.zoomIn"],
+      ["Cmd+-", "view.zoomOut"], ["Shift+Cmd+>", "view.zoomIn"]] as const) {
+      const result = editShortcut(actions, {}, rulers, { kind: "assign", key }, platform);
+      expect(result.kind, key).toBe("conflict");
+      expect(result.kind === "conflict" && result.actions.map(action => action.id), key).toEqual([owner]);
+    }
+    // A custom key relabels the native menu item.
+    expect(nativeMenuShortcutOverrides({ commands: { [ACTUAL_SIZE_COMMAND_ID]: ["Alt+Cmd+0"] } }, platform))
+      .toEqual({ [ACTUAL_SIZE_COMMAND_ID]: platform === "macos" ? "Alt+Cmd+0" : "Ctrl+Alt+0" });
+  });
+});
+
+describe("native View menu", () => {
+  const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src-tauri/src/lib.rs"), "utf8");
+
+  it("builds the three zoom items first in View, the same on every platform", () => {
+    const viewMenu = source.split("fn create_view_menu<R: Runtime>")[1]!.split("fn create_toolbars_menu")[0]!;
+    const items = viewMenu.split('"View",')[1]!;
+    expect(items.indexOf("&zoom_in,")).toBeLessThan(items.indexOf("&zoom_out,"));
+    expect(items.indexOf("&zoom_out,")).toBeLessThan(items.indexOf("&actual_size,"));
+    expect(items.indexOf("&actual_size,")).toBeLessThan(items.indexOf("&zoom_separator,"));
+    expect(items.indexOf("&zoom_separator,")).toBeLessThan(items.indexOf("&show_rulers,"));
+    for (const [id, method] of [["ZOOM_IN_COMMAND_ID", "zoom_in"], ["ZOOM_OUT_COMMAND_ID", "zoom_out"], ["ACTUAL_SIZE_COMMAND_ID", "actual_size"]]) {
+      expect(viewMenu).toContain(`native_menu_shortcut(app, ${id}, scheme.${method}())`);
+    }
+    // No platform branch: macOS shows it app-wide, Windows on the document window (install_app_menu).
+    expect(viewMenu.split("let show_rulers")[0]).not.toContain("#[cfg");
+    for (const [method, accelerator] of [["zoom_in", "CmdOrCtrl+="], ["zoom_out", "CmdOrCtrl+-"], ["actual_size", "CmdOrCtrl+0"]]) {
+      expect(source).toMatch(new RegExp(`fn ${method}\\(self\\) -> &'static str \\{\\s*match self \\{\\s*Self::ChemDraw => "${accelerator.replace("+", "\\+")}",`));
+    }
+    expect(source).toContain('const ZOOM_IN_COMMAND_ID: &str = "view.zoomIn";');
+    expect(source).toContain('const ZOOM_OUT_COMMAND_ID: &str = "view.zoomOut";');
+    expect(source).toContain('const ACTUAL_SIZE_COMMAND_ID: &str = "view.zoomPercent.100";');
+  });
+});
+
+describe.each(PLATFORMS)("zoom keys in the document window (%s)", platform => {
+  let container: HTMLDivElement, root: Root;
+  beforeEach(() => {
+    vi.stubGlobal("localStorage", new MemoryStorage()); window.history.replaceState(null, "", "/?agentBridge=1");
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    container = document.createElement("div"); document.body.append(container); root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount()); container.remove(); delete window.__CHEMDRAFT_AGENT__;
+    window.history.replaceState(null, "", "/"); vi.restoreAllMocks(); vi.unstubAllGlobals();
+  });
+  const scale = () => (window.__CHEMDRAFT_AGENT__!.snapshot().viewport as { scale: number }).scale;
+  async function press(target: EventTarget, init: KeyboardEventInit) {
+    const event = new KeyboardEvent("keydown", { ...init, ...mod(platform), bubbles: true, cancelable: true });
+    await act(async () => { target.dispatchEvent(event); });
+    return event;
+  }
+
+  it("zooms from the canvas and leaves a focused text field alone", async () => {
+    await act(async () => root.render(createElement(MainWindow, { initialDocument: createPhase4Document("Zoom keys"),
+      initialPaletteMode: "hidden", nativePalette: true, initialRulersVisible: false, initialCrosshairsVisible: false,
+      shortcutPlatform: platform })));
+    const canvas = container.querySelector<HTMLElement>('[aria-label="Document workspace"]')!;
+    expect(scale()).toBe(1);
+    expect((await press(canvas, { key: "=", code: "Equal" })).defaultPrevented).toBe(true);
+    expect(scale()).toBe(1.25);
+    await press(canvas, { key: "+", code: "Equal", shiftKey: true });
+    expect(scale()).toBe(1.5);
+    await press(canvas, { key: "-", code: "Minus" });
+    expect(scale()).toBe(1.25);
+    await press(canvas, { key: "0", code: "Digit0" });
+    expect(scale()).toBe(1);
+
+    const field = document.createElement("input"); field.type = "text";
+    canvas.append(field); field.focus();
+    for (const init of [{ key: "=", code: "Equal" }, { key: "-", code: "Minus" }, { key: "0", code: "Digit0" }]) {
+      // Claimed (so the macOS menu's key equivalent cannot zoom either) but not acted on.
+      expect((await press(field, init)).defaultPrevented, init.key).toBe(true);
+      expect(scale(), init.key).toBe(1);
+    }
+    field.remove();
+  });
+});
