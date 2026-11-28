@@ -443,6 +443,47 @@ describe("issue #424: malformed input fails safely", () => {
     expect(codes(opened.warnings)).not.toContain("cdxml.bond_alias_id_ambiguous");
   });
 
+  // B3 follow-up (CodeRabbit on PR 529): the alias check tested only the abbreviation's own id. When
+  // its attachment atom's id (21) was carried by another node too, the alias resolved to the last of
+  // them and the bond joined the wrong atom with no warning.
+  it("skips, with a warning, a bond naming an abbreviation whose attachment id another node shares", () => {
+    const { molecule, bonds, opened } = moleculeOf(`<n id="2" p="100 100"/>${abbreviation("9", 140, 20, 8, "OH")}` +
+      '<n id="21" p="180 100" Element="7"/><b id="4" B="2" E="9"/>');
+    expect(molecule.atoms.map(atom => atom.element).sort()).toEqual(["C", "N", "O"]);
+    expect(bonds).toEqual([]);
+    expect(opened.warnings.filter(w => w.code === "cdxml.bond_alias_id_ambiguous").map(w => w.message)).toEqual([
+      "CDXML bond 4 names node 9, an expanded abbreviation whose attachment atom id 21 is carried by 2 nodes of its fragment; " +
+        "it was not joined to any of them and was skipped."
+    ]);
+    expect(codes(opened.warnings)).toContain("cdxml.bond_endpoints_invalid");
+  });
+
+  it("still joins a bond to an abbreviation whose attachment id is unique, beside a duplicated id", () => {
+    const { bonds, opened } = moleculeOf(`<n id="2" p="100 100"/>${abbreviation("9", 140, 20, 8, "OH")}` +
+      '<n id="7" p="180 100" Element="7"/><n id="7" p="200 100" Element="16"/><b id="4" B="2" E="9"/>');
+    expect(bonds).toEqual(["C-O"]);
+    expect(codes(opened.warnings)).not.toContain("cdxml.bond_alias_id_ambiguous");
+    expect(codes(opened.warnings)).not.toContain("cdxml.bond_endpoints_invalid");
+  });
+
+  // B3 follow-up (CodeRabbit on PR 529): circular-ordering inference read the raw bond list, so bonds
+  // dropped for a duplicated endpoint (11, 12 name node 7, carried twice) made 1=2 look like a ring
+  // bond and gave it a side toward the last node 7, a ring the imported graph does not contain.
+  it("gives a kept double bond no side from bonds the import dropped", () => {
+    const { molecule, opened } = moleculeOf('<n id="1" p="100 100"/><n id="2" p="120 100"/>' +
+      '<n id="7" p="110 80" Element="8"/><n id="7" p="110 80" Element="7"/>' +
+      '<b id="10" B="1" E="2" Order="2" BondCircularOrdering="11 0 0 12"/><b id="11" B="1" E="7"/><b id="12" B="2" E="7"/>');
+    expect(molecule.bonds.map(bond => bond.order)).toEqual(["double"]);
+    expect(molecule.bonds[0]!.display?.doubleBondSide).toBeUndefined();
+    expect(codes(opened.warnings)).toContain("cdxml.bond_node_id_duplicated");
+  });
+
+  it("still gives a kept ring double bond its side from kept bonds named in its circular ordering", () => {
+    const { molecule } = moleculeOf('<n id="1" p="100 100"/><n id="2" p="120 100"/><n id="3" p="110 80"/>' +
+      '<b id="10" B="1" E="2" Order="2" BondCircularOrdering="11 0 0 12"/><b id="11" B="1" E="3"/><b id="12" B="2" E="3"/>');
+    expect(molecule.bonds[0]!.display?.doubleBondSide).toBeDefined();
+  });
+
   it("still joins bonds between uniquely named nodes beside a duplicated id", () => {
     const { bonds, opened } = moleculeOf('<n id="7" p="100 100"/><n id="7" p="120 100" Element="8"/>' +
       '<n id="9" p="140 100" Element="7"/><n id="10" p="160 100" Element="16"/><b id="4" B="9" E="10"/>');
