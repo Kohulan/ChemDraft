@@ -180,8 +180,9 @@ export function recordAtomLabelDraftRollback(
     rollback.clearedAtomIds.clear();
     // The superseding label's atom, charge included, is the new baseline. A charge that edit changed
     // too is its own, so later uncharged draft writes keep it (`atomLabelDraftWriteCharge`); Cancel
-    // already undoes to it through `supersededBefore`.
-    delete rollback.chargeBefore;
+    // already undoes to it through `supersededBefore`. A label-only edit leaves the charge alone, so
+    // an outside charge recorded earlier (`chargeBefore`) is still that edit's and is kept, or the
+    // next uncharged write would fall back to the starting charge and overwrite it.
     if (previousAtom && atom.formalCharge !== previousAtom.formalCharge) rollback.chargeBefore = atom.formalCharge;
   } else if (atom && previousAtom && atom.formalCharge !== previousAtom.formalCharge) {
     // A charge edit alone does not supersede the label, but the charge is now that edit's: this and

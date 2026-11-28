@@ -549,6 +549,27 @@ describe("a charge another edit sets while a label draft is open", () => {
     expect(chargeOf(close(again, typed), atomId)).toEqual(["SCN", 1]);
   });
 
+  // OpenAI review (RC9 round 6): a later edit that changed only a label field superseded the draft and
+  // dropped the recorded outside charge, so typing away and back wrote the starting 0 again and the
+  // close of SCN kept that 0, while Cancel put back +1.
+  it("keeps it when a later edit changes only a label field, through more keys and the close", () => {
+    const session = ethaneSession("SCN");
+    const { atomId } = session.state;
+    let present = charged(key(session, session.document, "SC"), atomId, 1);
+    present = key(session, present, "SCN");
+    expect(chargeOf(present, atomId)).toEqual(["SCN", 1]);
+    const current = molecule(present);
+    present = replaceMolecule(present, { ...current, atoms: current.atoms.map(atom =>
+      atom.id === atomId ? { ...atom, labelLiteral: !atom.labelLiteral } : atom) });
+    // Only the charge is under test: the flipped literal flag changes how the typed text reads.
+    present = key(session, present, "SC");
+    expect(chargeOf(present, atomId)[1]).toBe(1);
+    present = key(session, present, "SCN");
+    expect(chargeOf(present, atomId)[1]).toBe(1);
+    expect(chargeOf(close(session, present), atomId)[1]).toBe(1);
+    expect(chargeOf(restoreAtomLabelDraft(present, session.state), atomId)[1]).toBe(1);
+  });
+
   it("with no other edit, an uncharged draft and the close still return to the starting charge", () => {
     const session = ethaneSession();
     const { atomId } = session.state;
