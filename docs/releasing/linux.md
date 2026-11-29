@@ -1,15 +1,26 @@
 # Linux release
 
-Linux is an optional, community-tested beta indefinitely. macOS and Windows releases never wait
-on Linux. When Linux packages are available and included, both packages
+Linux is an optional, community-tested beta indefinitely. A Linux build is named after its parent
+version plus β: the Linux build of 1.2.3 is ChemDraft 1.2.3β (in general, `<version>β`). It ships
+under the same release tag, `v<version>`, as the macOS and Windows builds. It is released only when the owner
+decides to, on its own schedule, and is not tied to the macOS and Windows releases (owner rule,
+2026-11-25): those never wait on Linux and never include it by default. Linux has no assigned
+maintainer; a contributor who wants to take it on is welcome. Run the workflow below with
+`upload_to_release` only when the owner has asked for Linux on that release: the release tools
+validate any Linux files attached to the draft, and add the `## Linux` section whenever a
+verified `.deb` is there, so attaching them is what includes Linux. When Linux packages are included, both packages
 and their `.build.json` records must be attached. The release checker validates their names,
 version, hashes, sizes and commit against the same release tag as the macOS DMGs and Windows
 installer. The GitHub-hosted Ubuntu 22.04 runner builds both packages in `linux-release.yml`.
 
 | Package | For | Install |
 | --- | --- | --- |
-| `ChemDraft_<version>_amd64.deb` | Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Pop!_OS, elementary OS, Zorin | `sudo apt install ./ChemDraft_<version>_amd64.deb` |
-| `ChemDraft_<version>_amd64.AppImage` | x86-64 distributions with glibc 2.35 or later and compatible host graphics libraries | `chmod +x ChemDraft_<version>_amd64.AppImage && ./ChemDraft_<version>_amd64.AppImage` |
+| `ChemDraft_<version>-beta_amd64.deb` | Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Pop!_OS, elementary OS, Zorin | `sudo apt install ./ChemDraft_<version>-beta_amd64.deb` |
+| `ChemDraft_<version>-beta_amd64.AppImage` | x86-64 distributions with glibc 2.35 or later and compatible host graphics libraries | `chmod +x ChemDraft_<version>-beta_amd64.AppImage && ./ChemDraft_<version>-beta_amd64.AppImage` |
+
+For 1.2.3 these are `ChemDraft_1.2.3-beta_amd64.deb` and `ChemDraft_1.2.3-beta_amd64.AppImage`.
+The `.deb`'s package version is `<version>~beta` (`1.2.3~beta`). Debian sorts `~` before the plain
+release, so a later `<version>` final installs over the beta as an upgrade.
 
 `SHA256SUMS-linux.txt` lists both package checksums. The combined `SHA256SUMS.txt` covers all
 other attached release assets, including the Linux packages and records when supplied.
@@ -33,12 +44,35 @@ The workflow:
 
 1. Checks that `ref` is a tag (or full SHA) and that `upload_to_release` is `v<app version>`.
    For uploads, the build ref must also match the workflow commit.
-2. Builds the OPSIN Java runtime on the runner and smoke-tests it (benzene).
-3. Builds a stable `.deb` and AppImage (`CHEMDRAFT_STABLE_BUILD=1`, no worktree label).
-4. Checks the bundle identity and that the `.deb` carries `chemdraft`, the 3D sidecar and the
-   OPSIN runtime.
-5. Repacks the AppImage after Tauri bundles it. It uses the host's Wayland and compiler runtime
-   libraries and the host's `libgpg-error.so.0`. It also removes the bundled copies of libraries
+2. Verifies the committed x86_64 3D sidecar before anything else: runs the sidecar audit, then
+   `scripts/verify-committed-linux-sidecar.mjs`, which fails unless
+   `scripts/engine3d-sidecar-linux.json` is filled in, the committed file is not a placeholder, its
+   SHA-256 equals the pinned one, and `scripts/check-engine3d-sidecar.mjs` passes it (a native
+   x86-64 ELF that needs only glibc libraries, at most glibc 2.35, and completes the protocol
+   handshake). Packaging never builds the sidecar or writes over it; see
+   [The x86_64 3D sidecar](#the-x86_64-3d-sidecar). Until a maintainer commits it, the pin reads
+   `PENDING-MAINTAINER-COMMIT` and every Linux package build fails here, on purpose.
+3. Builds the OPSIN Java runtime on the runner and smoke-tests it (benzene). Then, right before
+   bundling, it fails unless `Cargo.lock` is current (`cargo metadata --locked`) and
+   `git status --porcelain --untracked-files=normal` is empty, printing any dirty paths: the
+   footer's build stamp says `+dirty` otherwise. It builds a stable `.deb` and AppImage
+   (`CHEMDRAFT_STABLE_BUILD=1`, no worktree label) and fails if the bundle build left the tree
+   dirty. Any failure fails the job.
+4. Names the packages for the beta. Tauri writes `ChemDraft_<version>_amd64.*`; the workflow renames
+   the AppImage to `ChemDraft_<version>-beta_amd64.AppImage` and rebuilds the `.deb` with
+   `dpkg-deb` as `ChemDraft_<version>-beta_amd64.deb`, changing only its control `Version` to
+   `<version>~beta` (Tauri has no setting for it short of changing the shared app version).
+   Then it checks the bundle identity and that the `.deb` carries `chemdraft`, the 3D sidecar and the
+   OPSIN runtime. The `.deb`'s sidecar must have the SHA-256 pinned in
+   `scripts/engine3d-sidecar-linux.json`, pass the same checks as the committed file
+   (`scripts/verify-committed-linux-sidecar.mjs --packaged`), and be a regular file with mode
+   exactly 0755, both in the archive listing and once extracted, so every user can run it after a
+   root-owned install.
+5. Repacks the AppImage after Tauri bundles it. It replaces linuxdeploy's copy of the sidecar
+   (whose RUNPATH linuxdeploy may rewrite) with the committed file verified in step 2, and after
+   repacking re-extracts the AppImage and checks that copy against the pin and for mode 0755 the
+   same way. It uses
+   the host's Wayland and compiler runtime libraries and the host's `libgpg-error.so.0`. It also removes the bundled copies of libraries
    that host Mesa (`libEGL_mesa`, `libgallium`, `libgbm`, the DRI drivers) depends on, so the
    Ubuntu 22.04 copies never shadow the host's newer ones: `libzstd.so*`, `libelf.so*` and
    `libelf-*.so`, `libffi.so*`, `libXau.so*`, `libXdmcp.so*`, `libxcb-randr.so*`,
@@ -67,6 +101,34 @@ The workflow:
 The [release body generator](three-builds.md#draft-the-body-on-macos) adds `## Linux` when both
 packages and their records are present and verified. Passing `--include-linux` requires that complete
 verified set in the assets directory.
+
+## The x86_64 3D sidecar
+
+`apps/desktop/src-tauri/binaries/avogadro3d-sidecar-x86_64-unknown-linux-gnu` is a committed
+binary, pinned by SHA-256 in `scripts/engine3d-sidecar-linux.json`, the one place packaging reads
+its hash. Once the file is no longer the placeholder, `scripts/verify-committed-linux-sidecar.test.ts`
+checks the bytes on disk against the pin, and the dependency inventory against both pinned values.
+`.github/workflows/linux-sidecar-build.yml` builds it from the pinned avogadrolibs and Eigen
+commits on Ubuntu 22.04, as `native/avogadro3d-sidecar/README.md` describes, runs the audit, the
+handshake check and the three `smoke:engine3d-*` smokes, and uploads the artifact
+`engine3d-sidecar-linux-x86_64` (the binary and its `.sha256`). To land or replace it:
+
+1. `gh workflow run linux-sidecar-build.yml --ref <branch or tag>` once the file is on `main`
+   (GitHub dispatches only workflows on the default branch), or push the commit to build to the
+   branch `ci/linux-sidecar-build` (`git push -f origin <commit>:refs/heads/ci/linux-sidecar-build`),
+   which triggers it. It has no inputs and builds that ref's sources.
+2. From the run's summary, note the run id and the SHA-256. Download the artifact
+   (`gh run download <run id> -n engine3d-sidecar-linux-x86_64 -D <dir>`) and check it with
+   `sha256sum --check avogadro3d-sidecar-x86_64-unknown-linux-gnu.sha256` in that folder.
+3. `install -m 0755 <dir>/avogadro3d-sidecar-x86_64-unknown-linux-gnu
+   apps/desktop/src-tauri/binaries/` (git must record mode 100755).
+4. In `scripts/engine3d-sidecar-linux.json`, replace both `PENDING-MAINTAINER-COMMIT` values:
+   `buildRunId` with the run id, `sha256` with the SHA-256.
+5. In `docs/architecture/dependency-inventory.md`, fill in the same `run id:` and `SHA-256:`
+   in the `avogadrolibs` row.
+6. Commit all three files together. Any change to the avogadrolibs commit pinned in
+   `native/avogadro3d-sidecar/CMakeLists.txt` needs a rebuilt, recommitted sidecar: the handshake
+   check requires the binary to report that commit.
 
 ## Ubuntu smoke diagnostics
 
@@ -271,11 +333,21 @@ repository on GitHub Pages, or a Flathub listing.
 - Menus: on the document window, as on Windows (`install_app_menu`). Edit ▸ Cut / Copy / Paste
   invoke WebKitGTK's native editing commands in the focused window. The webview receives
   Ctrl+X / C / V directly and uses the same clipboard events for menu clicks and shortcuts.
-- 3D: the `avogadro3d-sidecar` for Linux is still the placeholder (`binaries/README.md`), so 3D
-  reports itself unavailable until a real Linux sidecar is built.
+- 3D: the x86_64 `avogadro3d-sidecar` is committed like the macOS and Windows ones, built by
+  `linux-sidecar-build.yml` (see [The x86_64 3D sidecar](#the-x86_64-3d-sidecar)); the aarch64
+  Linux file stays a placeholder (`binaries/README.md`). The container smoke checks that the
+  installed sidecar from the `.deb` and from the AppImage is a real ELF that completes its
+  handshake on each distro. A build that bundles a placeholder omits Interactive 3D from the
+  toolbars, menus, palettes and Customize gallery for the whole session (AGENTS.md §10) rather
+  than showing it disabled; Spin 3D does not use the sidecar and always stays.
 - Clipboard: `linux_clipboard.rs`, GTK's clipboard (X11 and Wayland). Targets are MIME types, so
   the editor's payload types are written unchanged; plain text is also offered as `UTF8_STRING`,
-  `STRING` and `TEXT` for older X11 applications.
+  `STRING` and `TEXT` for older X11 applications. When reading, the plain-text entry is read
+  ahead of the other text flavors just before it in its pass, never past an advertised chemistry
+  type, so it keeps the `text/plain` name when an owner offers the same text twice. LibreOffice offers
+  `text/plain;charset=utf-16` ahead of its UTF-8 copy; read first, that copy left no `text/plain`
+  item and Writer text pasted as RTF source (#304). The repeat is still read when the UTF-8 copy
+  cannot be.
 - Local tools (OCSR engine installer) report themselves unsupported on Linux for now.
 - Building locally: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
   libayatana-appindicator3-dev libsoup-3.0-dev libssl-dev libxdo-dev patchelf`, then

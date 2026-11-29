@@ -2,12 +2,24 @@
 
 Owns page and object layout operations such as align, distribute, group, rotate, flip, z-order, guides, and page sizing.
 
+`textLayout.ts` wraps resized fixed-width text using the shared font/script metrics. Canvas, live
+SVG edit preview, export, text sizing and page-fit bounds share the resulting lines. Automatic text
+and attached reaction conditions keep authored newlines. Source text and span formatting are preserved.
+
 `textVisualBoundsForPageFit` measures both a text object's stored frame and the explicit lines SVG
 paints beyond that frame, using the shared font/script metrics, alignment and original rotation
 pivot. The desktop uses it before a page-enlargement question. The existing arrangement helper
 continues to measure the stored frame; neither helper changes text or document geometry.
 
 It also owns pure molecule-growth geometry helpers used by drawing tools, such as planning the next bonded atom position from an existing native molecule graph. The desktop app may consume these plans, but document mutation remains in `chem-core` patches and app workflow code.
+
+Canvas and export derive an automatic ring double bond's secondary stroke from the ring interior.
+Spin preview, Spin release, native rotations and flips, atom dragging, and full and partial Clean Up
+revalidate stored offsets against their final coordinates. A moved ring replaces an imported
+position that would straddle the bond axis or draw outward. A position explicitly chosen in
+ChemDraft retains its relation to the ring if the ring's winding changes. Older documents have
+no position provenance. Their Center positions are preserved. Full Clean Up repairs outward
+imported or provenance-less Left and Right offsets even when the ring stays in place.
 
 `src/labelGrammar.ts` is the one atom-label grammar: what a label's text means (an element, one heavy
 atom spelled with its hydrogens, a template-library abbreviation or an element carrying them, a

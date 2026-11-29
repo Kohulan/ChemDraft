@@ -167,6 +167,14 @@ width, background and padding do not change PDF or native saves. SVG, PNG and PD
 the first page and warn when more pages exist. `.chemdraft` retains the complete native document
 using the desktop's CDXML envelope codec, including style data the visible compatibility layer
 may approximate.
+PDF and PNG draw SVG pictures (rasterised with resvg, at 300 dpi of their drawn size in PDF and at the
+output's own size in PNG, within one pixel budget per export); one that cannot be rendered is skipped
+with a warning naming its object. A picture first passes the shared SVG safety check from
+`@chemdraft/export-engine` (the one the desktop drop uses) and is refused if it declares entities,
+nests another SVG, or refers to anything but an element of itself or an inline PNG, JPEG, GIF or
+WebP whose bytes and size check out, so a document opened from disk cannot make the renderer read
+files on this machine. resvg does not draw WebP: a picture embedding one gets a
+`export.<format>.svg_picture_bitmap_not_drawn` warning.
 
 The input read is capped at 5 MB before parsing. Limits are 100 pages, 2000 objects per page,
 500 heavy atoms per molecule, and 2000 total atoms / 4000 bonds per molecule. Output filenames
@@ -375,20 +383,32 @@ Loading runs in this order (`src/pluginTrust.ts`), and each step stops the load 
 2. **Manifest and permissions.** Only `src/manifest.ts` is imported, and its `nmrPredictorManifest`
    export is validated by `@chemdraft/plugin-host`. Its id must be `org.chemdraft.nmr.predictor`,
    and it must not declare any permission the CLI refuses (`document.write`, `filesystem.read`,
-   `filesystem.write`, `network.fetch`, `native.execute`, `model.load`, `model.download`,
+   `filesystem.write`, `network.fetch`, `native.execute`, `model.download`,
    `clipboard.read`, `clipboard.write`, `image.read`). This checks what the plugin declares, not what
    its code does; the allow-list is what bounds execution.
 3. **Entry.** Only then is `src/index.ts` imported and its exports checked.
 
+A trust-listed plugin that declares `model.load` can read bundled regular files through the shared
+CLI and MCP loader. The loader resolves the path within the trusted checkout, then opens the file
+once. Before reading through that handle, it resolves the path again and requires the handle's
+bigint device and inode IDs to match path stats taken before and after opening. It refuses missing
+inode IDs and enforces a 256 MiB per-file limit, including growth during the read. Path and identity
+checks use separate filesystem calls. Repeated concurrent path changes or nonunique file IDs,
+which some Windows filesystems may report, can defeat verification. For the NMR runtime, the CLI
+converts module-relative `file:` asset references to paths. Remote URLs and `model.download` are
+refused.
+
 The checkout must export `NMR_PLUGIN_CAPABILITIES` with `constitutional-equivalence-grouping`,
 `diastereotopic-disclosure`, and `truthful-spectrum-caption`. Older checkouts are refused; update
-the checkout (`git pull`) or set `$CHEMDRAFT_NMR_PLUGIN_DIR` to a current one.
+the checkout (`git pull`) or set `$CHEMDRAFT_NMR_PLUGIN_DIR` to a current one. Compatible checkouts
+with only the HOSE provider continue to use it.
 
 What the numbers are:
-  - Shifts come from HOSE-fragment lookup over statistics derived from NMRShiftDB2
-    assignments (the database does not mark which are experimental). They are predictions, not
-    measurements. source "hose-fragment" is a database match; source "rule-estimated" is a disclosed additive-rule estimate, emitted only where the
-    rule applies and always flagged by an NMR_RULE_ESTIMATED warning.
+  - Shifts are predictions. `source: "gnn"` identifies a bundled model prediction, with its
+    `tier` and the result's `model` provenance. `source: "hose-fragment"` identifies a HOSE lookup
+    used as a cross-check and fallback. Both use NMRShiftDB2 assignments, which are not marked as
+    experimental. `source: "rule-estimated"` identifies an applicable additive-rule estimate
+    flagged by an `NMR_RULE_ESTIMATED` warning.
   - 1H multiplicity and J are first-order estimates from bond topology. They are labelled
     estimated ("estimated": true) and are never measured values.
   - nEquivalent (and stick height in the spectrum) is the predicted number of equivalent nuclei.

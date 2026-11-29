@@ -14,6 +14,7 @@ mod document_session;
 mod download_diagnosis;
 mod export;
 mod external_tools;
+mod file_drop;
 mod file_warnings_window;
 mod first_paint;
 mod fonts;
@@ -37,6 +38,7 @@ mod network_test_http;
 mod ocsr_engine;
 mod opsin;
 mod palette_first_paint;
+mod palette_map_pin;
 mod panel_full_size;
 mod panel_window;
 mod panel_window_controls;
@@ -50,6 +52,7 @@ mod problem_reports;
 mod screen_capture;
 mod shortcut_recording_menu;
 mod structure_search;
+mod toolset_fit;
 mod utility_suspension;
 #[cfg(test)]
 mod utility_suspension_tests;
@@ -91,6 +94,8 @@ use tauri::{
     webview::PageLoadEvent,
     Emitter, Listener, Manager, RunEvent, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
+// Linux builds every message prompt through `appimage_dialogs::prompt`.
+#[cfg(not(target_os = "linux"))]
 use tauri_plugin_dialog::DialogExt;
 use webview_context_menus::disable_default_context_menus;
 
@@ -177,20 +182,34 @@ const CLOSE_WINDOW_FILE_MENU_ID: &str = "app.closeWindow.file";
 #[cfg(target_os = "macos")]
 const CLOSE_WINDOW_WINDOW_MENU_ID: &str = "app.closeWindow.window";
 /// Linux: muda's predefined Minimize, Maximize and Close Window are unsupported in GTK menus, so
-/// Linux builds ordinary items with these ids, acting on the document window. Two Close ids, one
-/// per menu, because muda item ids are meant to be unique.
+/// Linux builds ordinary items backed by these registry commands (`windowCommands.ts`). A click
+/// routes to the webview like any other menu command, and the command asks for the native action
+/// on the document window over `WINDOW_ACTION_EVENT`. macOS and Windows keep the predefined items.
+const WINDOW_MINIMIZE_COMMAND_ID: &str = "window.minimize";
+const WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID: &str = "window.toggleMaximize";
+const WINDOW_CLOSE_COMMAND_ID: &str = "window.close";
+/// Routed only on Linux, the one build whose menu carries them (`is_routed_menu_command`).
+const LINUX_WINDOW_COMMAND_IDS: &[&str] = &[
+    WINDOW_MINIMIZE_COMMAND_ID,
+    WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID,
+    WINDOW_CLOSE_COMMAND_ID,
+];
+/// File ▸ Close Window has its own id because muda item ids are meant to be unique; it routes as
+/// `window.close`, like the Window menu's item (`linux_menu_command_id`).
 #[cfg(any(target_os = "linux", test))]
-const LINUX_MINIMIZE_MENU_ID: &str = "app.window.minimize";
+const LINUX_CLOSE_WINDOW_FILE_MENU_ID: &str = "window.close.fileMenu";
+/// Sent by the window commands with `{ commandId }`. Mirrors `WINDOW_ACTION_EVENT` in
+/// apps/desktop/src/windowCommands.ts.
 #[cfg(any(target_os = "linux", test))]
-const LINUX_TOGGLE_MAXIMIZE_MENU_ID: &str = "app.window.toggleMaximize";
-#[cfg(any(target_os = "linux", test))]
-const LINUX_CLOSE_WINDOW_FILE_MENU_ID: &str = "app.window.close.file";
-#[cfg(any(target_os = "linux", test))]
-const LINUX_CLOSE_WINDOW_WINDOW_MENU_ID: &str = "app.window.close.window";
+const WINDOW_ACTION_EVENT: &str = "chemdraft://window-action";
 const DOM_COMMAND_EVENT: &str = "chemdraft:native-command";
+/// Which toolbar control a drawing tool was chosen through, dispatched by Rust into the toolbar
+/// windows (`toolbarToolChoice.ts`). Only Rust can put a DOM event into another webview.
+const TOOLBAR_TOOL_CHOICE_DOM_EVENT: &str = "chemdraft:toolbar-tool-choice";
 #[cfg(target_os = "macos")]
 const PALETTE_POINTER_EVENT: &str = "chemdraft://palette-pointer";
-#[cfg(target_os = "macos")]
+/// macOS: the pointer poll's leave. Linux: a GTK leave-notify on the palette
+/// (install_toolset_pointer_leave). Windows never emits it.
 const PALETTE_POINTER_LEAVE_EVENT: &str = "chemdraft://palette-pointer-leave";
 const OPEN_DOCUMENT_EVENT: &str = "chemdraft://open-document";
 const TOOLSET_WINDOW_STATE_EVENT: &str = "chemdraft://toolset-window-state";
@@ -202,7 +221,11 @@ const AGENT_BRIDGE_ENV_VAR: &str = "CHEMDRAFT_AGENT_BRIDGE";
 const AGENT_BRIDGE_CLI_ARG: &str = "--chemdraft-agent-bridge";
 const ENGINE3D_PROTOCOL_VERSION: u32 = 2;
 const ENGINE3D_SIDECAR_BASENAME: &str = "avogadro3d-sidecar";
+const STRUCTURE_INTERACTIVE3D_COMMAND_ID: &str = "structure.openInteractive3d";
 const ENGINE3D_SIDECAR_ENV_VAR: &str = "CHEMDRAFT_ENGINE3D_SIDECAR";
+/// `CHEMDRAFT_ENGINE3D_LOG=1` turns on the Interactive 3D diagnostic on stderr (`engine3d_log`).
+/// Off by default, and the same on every platform.
+const ENGINE3D_LOG_ENV_VAR: &str = "CHEMDRAFT_ENGINE3D_LOG";
 const ENGINE3D_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const ENGINE3D_MAX_BATCH_LINES: usize = 128;
 const ENGINE3D_SESSION_OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -1011,6 +1034,11 @@ const TOOLSET_CUSTOMIZATION_STATE_FILENAME: &str = "toolbar-layout-state.json";
 const TOOLSET_CUSTOMIZATION_EXTENSIONS_FILENAME: &str = "toolbar-layout-state.v2.json";
 const DOCUMENT_SESSION_FILENAME: &str = "document-session.json";
 const ABOUT_COMMAND_ID: &str = "help.about";
+/// View > Zoom In, Zoom Out and Actual Size run the toolbar zoom widget's own commands
+/// (`documentZoom.ts`); Actual Size is its 100% preset.
+const ZOOM_IN_COMMAND_ID: &str = "view.zoomIn";
+const ZOOM_OUT_COMMAND_ID: &str = "view.zoomOut";
+const ACTUAL_SIZE_COMMAND_ID: &str = "view.zoomPercent.100";
 const MENU_COMMAND_IDS: &[&str] = &[
     "table.insertDialog",
     "template.insertDialog",
@@ -1041,6 +1069,9 @@ const MENU_COMMAND_IDS: &[&str] = &[
     "page.setSizeCustom",
     "page.setOrientation.portrait",
     "page.setOrientation.landscape",
+    ZOOM_IN_COMMAND_ID,
+    ZOOM_OUT_COMMAND_ID,
+    ACTUAL_SIZE_COMMAND_ID,
     "view.toggleRulers",
     "view.toggleCrosshairs",
     "view.customizeToolbars",
@@ -1053,7 +1084,7 @@ const MENU_COMMAND_IDS: &[&str] = &[
     "text.convertToAtomLabel",
     "analyze.molecularProperties",
     "chemistry.validateSelection",
-    "structure.openInteractive3d",
+    STRUCTURE_INTERACTIVE3D_COMMAND_ID,
     "plugins.manage",
     "plugins.vibeCodeStarter",
     ABOUT_COMMAND_ID,
@@ -1117,9 +1148,9 @@ struct ToolbarsMenuModel(std::sync::Mutex<(Vec<ToolbarMenuEntry>, ViewMenuState)
 #[derive(Default)]
 struct NativeMenuNeedsRebuild(AtomicBool);
 
-/// Which keyboard-shortcut scheme the app runs under (mirrors the webview's persisted setting; JS
-/// pushes it on startup and on change via `set_keybinding_scheme`). Read at menu-build time so the
-/// few native accelerators that differ between the schemes stay in step with the webview registry.
+/// ChemDraft's one built-in keyboard-shortcut set (owner decision, 2026-11-26). Its id, "chemdraw",
+/// is a storage and protocol id only and is never shown. The native menu's default accelerators come
+/// from it; the user's custom keys arrive from the webview as `MenuAcceleratorOverrides`.
 #[derive(
     Clone,
     Copy,
@@ -1135,12 +1166,8 @@ struct NativeMenuNeedsRebuild(AtomicBool);
 #[serde(rename_all = "lowercase")]
 enum KeybindingScheme {
     #[default]
-    ChemDraft,
     ChemDraw,
 }
-
-#[derive(Default)]
-struct KeybindingSchemeState(std::sync::Mutex<KeybindingScheme>);
 
 type MenuAccelerators = std::collections::BTreeMap<String, Option<String>>;
 
@@ -1158,12 +1185,6 @@ fn native_menu_shortcut<R: Runtime>(
 fn custom_menu_shortcut<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Option<Option<String>> {
     app.try_state::<MenuAcceleratorOverrides>()
         .and_then(|state| state.0.lock().unwrap().get(id).cloned())
-}
-
-fn current_keybinding_scheme<R: Runtime>(app: &tauri::AppHandle<R>) -> KeybindingScheme {
-    app.try_state::<KeybindingSchemeState>()
-        .and_then(|state| state.0.lock().ok().map(|guard| *guard))
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -1261,6 +1282,8 @@ struct Engine3dManagedSession {
     stdin: Option<ChildStdin>,
     stdout_rx: Receiver<String>,
     stderr_rx: Receiver<String>,
+    /// The diagnostic reports the process's exit once, not on every later poll.
+    exit_logged: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1308,6 +1331,7 @@ struct Engine3dSidecarStatus {
     resolved_path: Option<String>,
     bundled_binary_name: String,
     target_triple: String,
+    log_enabled: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1480,7 +1504,6 @@ pub fn run() {
         .manage(PluginNativeMenuItems::default())
         .manage(ToolbarsMenuModel::default())
         .manage(NativeMenuNeedsRebuild::default())
-        .manage(KeybindingSchemeState::default())
         .manage(MenuAcceleratorOverrides::default())
         // Take over the app's OWN `tauri://` origin so one handler serves both the document and any
         // staged plugin package (ADR-0029 §6 as amended; M36). This *replaces* Tauri's built-in
@@ -1489,12 +1512,13 @@ pub fn run() {
         // state (localStorage, IndexedDB) is disturbed. See `installed_plugins` for the full rationale.
         .register_uri_scheme_protocol("tauri", installed_plugins::handle_tauri_request);
     let dialogs = tauri_plugin_dialog::init();
+    // Every Linux build wraps the dialog plugin: message prompts need a parent (rfd drops it), and
+    // AppImage builds also take over the file pickers.
     #[cfg(target_os = "linux")]
-    let builder = if is_appimage {
-        builder.plugin(appimage_dialogs::AppImageDialogs(dialogs))
-    } else {
-        builder.plugin(dialogs)
-    };
+    let builder = builder.plugin(appimage_dialogs::AppImageDialogs {
+        inner: dialogs,
+        appimage: is_appimage,
+    });
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(dialogs);
     let builder = builder
@@ -1602,10 +1626,7 @@ pub fn run() {
                 return;
             }
             #[cfg(target_os = "linux")]
-            if let Some(action) = linux_window_menu_action(command_id) {
-                run_linux_window_menu_action(app, action);
-                return;
-            }
+            let command_id = linux_menu_command_id(command_id);
             if (is_routed_menu_command(command_id)
                 || (is_clipboard_edit_menu_command(command_id)
                     && custom_menu_shortcut(app, command_id).is_some()))
@@ -1677,6 +1698,12 @@ pub fn run() {
                         window
                             .state::<naming_engine::NamingEngineState>()
                             .shutdown();
+                    }
+                    // Files dropped from the file manager: sent to the page with the drop point
+                    // corrected for the title bar (file_drop.rs). tauri-plugin-fs has already
+                    // added the paths to its scope, on the RunEvent that precedes this listener.
+                    WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) => {
+                        file_drop::emit_document_drop(window, paths, *position);
                     }
                     WindowEvent::Focused(true) => {
                         #[cfg(target_os = "macos")]
@@ -1789,6 +1816,16 @@ pub fn run() {
                 return;
             };
 
+            // Linux X11: a window manager placing a palette it just mapped again is undone, and
+            // never saved, even while a restore keeps the suspension active.
+            if matches!(event, WindowEvent::Moved(_)) && palette_moved_by_map(window) {
+                return;
+            }
+            // A destroyed palette's pin must not outlive it, suspended or not.
+            if matches!(event, WindowEvent::Destroyed) {
+                palette_map_pin::with_pins(|pins| pins.forget(window.label()));
+            }
+
             if utility_windows_suspended() {
                 return;
             }
@@ -1806,6 +1843,13 @@ pub fn run() {
                     {
                         return;
                     }
+                    // A work-area fit is ChemDraft's adjustment, not the user's position (B9).
+                    let decision = toolset_fit::with_memory(|memory| {
+                        memory.moved(window.label(), (position.x, position.y))
+                    });
+                    if decision == toolset_fit::FitEventDecision::Skip {
+                        return;
+                    }
                     if let Err(error) = persist_toolset_position(
                         app,
                         &toolset_id,
@@ -1816,13 +1860,55 @@ pub fn run() {
                             "Could not persist ChemDraft toolset position {toolset_id}: {error}"
                         );
                     }
+                    // Moving a fitted inspector makes its fitted size the user's too.
+                    if decision == toolset_fit::FitEventDecision::PersistFrame
+                        && toolset_is_resizable(&toolset_id)
+                    {
+                        if let Err(error) = persist_toolset_size(window, &toolset_id) {
+                            eprintln!(
+                                "Could not persist ChemDraft toolset size {toolset_id}: {error}"
+                            );
+                        }
+                    }
                 }
                 WindowEvent::Resized(_) if toolset_is_resizable(&toolset_id) => {
+                    // A minimize or hide can arrive as a resize (Windows reports 0 x 0). It is no
+                    // user frame, so it must not end a fit either; the `Moved` arm skips it too.
+                    if visible_toolset_physical_position(window).is_none() {
+                        return;
+                    }
+                    let Ok(size) = window.inner_size() else {
+                        return;
+                    };
+                    let decision = toolset_fit::with_memory(|memory| {
+                        memory.resized(window.label(), (size.width, size.height))
+                    });
+                    if decision == toolset_fit::FitEventDecision::Skip {
+                        return;
+                    }
                     if let Err(error) = persist_toolset_size(window, &toolset_id) {
                         eprintln!("Could not persist ChemDraft toolset size {toolset_id}: {error}");
                     }
+                    // Resizing a fitted inspector makes its fitted position the user's too.
+                    if decision == toolset_fit::FitEventDecision::PersistFrame {
+                        if let Some(position) = visible_toolset_physical_position(window) {
+                            if let Err(error) = persist_toolset_position(
+                                app,
+                                &toolset_id,
+                                position,
+                                window.scale_factor().unwrap_or(1.0),
+                            ) {
+                                eprintln!(
+                                    "Could not persist ChemDraft toolset position {toolset_id}: {error}"
+                                );
+                            }
+                        }
+                    }
                 }
                 WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                    if matches!(event, WindowEvent::Destroyed) {
+                        toolset_fit::with_memory(|memory| memory.forget(window.label()));
+                    }
                     // Only a user close reaches the saved layout state; quit teardown must not.
                     if APP_QUITTING.load(Ordering::SeqCst) {
                         return;
@@ -1854,6 +1940,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             first_paint::window_first_paint,
             canvas_context_menu::popup_canvas_context_menu,
+            canvas_context_menu::popup_toolbar_context_menu,
             file_warnings_window::file_warnings_open,
             file_warnings_window::file_warnings_request,
             file_warnings_window::file_warnings_publish,
@@ -2092,6 +2179,8 @@ fn setup_primary_app(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::E
     if let Err(error) = linux_session_end::install(app) {
         eprintln!("Could not install ChemDraft Linux termination handlers: {error}");
     }
+    #[cfg(target_os = "linux")]
+    listen_for_linux_window_actions(app);
     panel_window::observe_document_pointer_release(app);
     file_warnings_window::observe_document(app)?;
     // Programmatic panel removal hides a reusable window, so it produces neither
@@ -2228,13 +2317,26 @@ fn check_for_updates<R: Runtime>(app: &tauri::AppHandle<R>) {
     if update_check_route(&app.config().identifier, feed_url.as_deref())
         == UpdateCheckRoute::DevelopmentNotice
     {
-        let mut message = app
-            .dialog()
-            .message(DEVELOPMENT_UPDATES_MESSAGE)
-            .title("ChemDraft Update");
-        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-            message = message.parent(&window);
-        }
+        // Linux shows every prompt through the GTK-safe path, which also keeps it above the
+        // document window.
+        #[cfg(target_os = "linux")]
+        let message = appimage_dialogs::prompt(
+            app,
+            None,
+            Some("ChemDraft Update"),
+            DEVELOPMENT_UPDATES_MESSAGE,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let message = {
+            let mut message = app
+                .dialog()
+                .message(DEVELOPMENT_UPDATES_MESSAGE)
+                .title("ChemDraft Update");
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                message = message.parent(&window);
+            }
+            message
+        };
         message.show(|_| {});
         return;
     }
@@ -2675,13 +2777,37 @@ fn focus_native_document_window<R: Runtime>(
     Ok(())
 }
 
+/// Owner rule: a Linux beta is named after its parent version plus β ("1.2.3β"). macOS and
+/// Windows show the version unchanged. Mirrors `versionLabel` in src/appVersionLabel.ts.
+#[cfg(target_os = "linux")]
+const LINUX_BETA_BUILD: bool = true;
+#[cfg(not(target_os = "linux"))]
+const LINUX_BETA_BUILD: bool = false;
+
+/// The running build's version as the About box and the window title show it.
+pub(crate) fn display_version(version: &str) -> String {
+    version_label_for(version, LINUX_BETA_BUILD)
+}
+
+fn version_label_for(version: &str, linux: bool) -> String {
+    if linux {
+        format!("{version}β")
+    } else {
+        version.to_string()
+    }
+}
+
 /// The main window title, suffixed with the worktree label baked in at build time by `run-app` or
 /// `scripts/desktop-tauri.mjs` (e.g. "ChemDraft — chemdraw-toolbars [refactor/toolbars]"). With
 /// several ChemDraft worktrees building an identically-named app, this is what tells the running
 /// windows apart in the title bar, Mission Control, and cmd-tab. A stable package build bakes in an
 /// empty label and gets plain "ChemDraft"; there is no git fallback here. See AGENTS.md §21.1.
+/// The Linux build also names its version ("ChemDraft 1.2.3β"), as the document title does.
 fn main_window_title() -> String {
-    window_title_for(option_env!("CHEMDRAFT_WORKTREE_LABEL"))
+    window_title_for(
+        option_env!("CHEMDRAFT_WORKTREE_LABEL"),
+        LINUX_BETA_BUILD.then(|| display_version(env!("CARGO_PKG_VERSION"))),
+    )
 }
 
 fn set_startup_title<R: Runtime>(window: &tauri::Window<R>) -> tauri::Result<()> {
@@ -2695,31 +2821,67 @@ fn needs_initial_main_window_title(current_title: &str) -> bool {
     matches!(current_title, "" | "ChemDraft")
 }
 
-fn window_title_for(label: Option<&str>) -> String {
+/// `version` is the label to show after the product name, or `None` for the plain "ChemDraft".
+fn window_title_for(label: Option<&str>, version: Option<String>) -> String {
+    let product = match version {
+        Some(version) => format!("ChemDraft {version}"),
+        None => "ChemDraft".to_string(),
+    };
     match label {
-        Some(label) if !label.trim().is_empty() => format!("ChemDraft — {}", label.trim()),
-        _ => "ChemDraft".to_string(),
+        Some(label) if !label.trim().is_empty() => format!("{product} — {}", label.trim()),
+        _ => product,
     }
 }
 
 #[cfg(test)]
 mod window_title_tests {
-    use super::{needs_initial_main_window_title, window_title_for};
+    use super::{
+        display_version, main_window_title, needs_initial_main_window_title, version_label_for,
+        window_title_for,
+    };
 
     #[test]
     fn unlabeled_builds_get_the_plain_title() {
-        assert_eq!(window_title_for(None), "ChemDraft");
-        assert_eq!(window_title_for(Some("")), "ChemDraft");
-        assert_eq!(window_title_for(Some("  ")), "ChemDraft");
+        assert_eq!(window_title_for(None, None), "ChemDraft");
+        assert_eq!(window_title_for(Some(""), None), "ChemDraft");
+        assert_eq!(window_title_for(Some("  "), None), "ChemDraft");
     }
 
     #[test]
     fn labeled_builds_append_the_trimmed_label() {
         assert_eq!(
-            window_title_for(Some("chemdraw [x]")),
+            window_title_for(Some("chemdraw [x]"), None),
             "ChemDraft — chemdraw [x]"
         );
-        assert_eq!(window_title_for(Some(" a [b] ")), "ChemDraft — a [b]");
+        assert_eq!(window_title_for(Some(" a [b] "), None), "ChemDraft — a [b]");
+    }
+
+    #[test]
+    fn linux_names_its_beta_after_the_parent_version_plus_beta() {
+        assert_eq!(version_label_for("1.2.3", true), "1.2.3β");
+        assert_eq!(version_label_for("1.2.3", false), "1.2.3");
+        assert_eq!(
+            window_title_for(None, Some(version_label_for("1.2.3", true))),
+            "ChemDraft 1.2.3β"
+        );
+        assert_eq!(
+            window_title_for(Some(" a [b] "), Some(version_label_for("1.2.3", true))),
+            "ChemDraft 1.2.3β — a [b]"
+        );
+    }
+
+    #[test]
+    fn only_the_linux_build_shows_the_beta_mark() {
+        let version = env!("CARGO_PKG_VERSION");
+        let plain = window_title_for(option_env!("CHEMDRAFT_WORKTREE_LABEL"), None);
+        if cfg!(target_os = "linux") {
+            assert_eq!(display_version(version), format!("{version}β"));
+            assert_ne!(main_window_title(), plain);
+            assert!(main_window_title().starts_with(&format!("ChemDraft {version}β")));
+        } else {
+            assert_eq!(display_version(version), version);
+            assert_eq!(main_window_title(), plain);
+        }
     }
 
     #[test]
@@ -3046,6 +3208,21 @@ async fn suspend_toolset_windows(
                 }
                 panel_window::end_for_hide(window.app_handle(), window.label());
                 panel_full_size::before_hide(&window);
+                // The restore decides from this frame, never from the hidden window's. A palette
+                // still pinned through an earlier map (palette_map_pin) records its pin: its live
+                // frame may be the window manager's clamp, with the move back still on its way.
+                let live = window
+                    .outer_position()
+                    .ok()
+                    .map(|position| (position.x, position.y));
+                let webview: &tauri::Webview<_> = window.as_ref();
+                let hidden_at = palette_position_to_keep(&webview.window(), live);
+                if let Some(position) = hidden_at {
+                    UTILITY_SUSPENSION
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .hiding_at(window.label(), position);
+                }
                 if let Err(error) = window.hide() {
                     // A failed acquisition must undo its own temporary hides; JS will not release
                     // an acquisition that rejected and will use the in-app fallback instead.
@@ -3184,7 +3361,52 @@ fn restore_utility_labels<R: Runtime>(
         }
         if let Some(toolset_id) = toolset_id_for_window_label(app, &label) {
             buffer_utility_recovery_position(&window);
-            recover_offscreen_toolset_window(app, &window, toolset_is_resizable(&toolset_id));
+            let resizable = toolset_is_resizable(&toolset_id);
+            // A dialog must not move palettes (B6). A palette the user left partly off-screen keeps
+            // its place; only one whose grip rail can no longer be grabbed is pulled back. Clamping
+            // every palette here made Main jump after any prompt when it overhung the screen edge
+            // (GitHub #304). A frame ChemDraft fitted to a smaller work area still recovers, which
+            // returns it to the user's frame once there is room (B9). Resizable inspectors
+            // (Molecular Inspector, Drawn Structure Settings) keep the full-frame fit they always
+            // had: their whole content must stay usable, not just their grip rail.
+            //
+            // The rail test uses the frame recorded just before the hide, not the hidden window's.
+            let hidden_at = UTILITY_SUSPENSION
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .hidden_position(&label);
+            let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(&label));
+            let mut title_reachable = None;
+            let refit = restore_refits_toolset(resizable, fitted, || {
+                let reachable = toolset_grip_rail_reachable(app, &window, hidden_at);
+                title_reachable = Some(reachable);
+                reachable
+            });
+            if palette_frame_log_enabled() {
+                palette_frame_log(format_args!(
+                    "restore label={label} path=dialog-end hidden_at={hidden_at:?} live={:?} \
+                     resizable={resizable} fitted={fitted} title_reachable={title_reachable:?} \
+                     refit={refit}",
+                    window
+                        .outer_position()
+                        .ok()
+                        .map(|position| (position.x, position.y)),
+                ));
+            }
+            let moved_to = if refit {
+                recover_offscreen_toolset_window(app, &window, resizable, "dialog-end restore")
+            } else {
+                None
+            };
+            // X11: the show below maps the palette again, and the window manager may place it anew.
+            pin_palette_for_map(
+                app,
+                &window,
+                resizable,
+                moved_to,
+                hidden_at.map(Into::into),
+                "dialog-end",
+            );
         }
         if dialog_windows::is_dialog_label(&label) {
             dialog_windows::mark_transient(&label);
@@ -3196,6 +3418,8 @@ fn restore_utility_labels<R: Runtime>(
         } else {
             if toolset_id_for_window_label(app, &label).is_some() {
                 buffer_utility_recovery_position(&window);
+                // X11: a palette mapped again at the clamp of its pin may get no Moved event.
+                correct_pinned_palette_after_map(&window, "dialog-end");
             }
             if dialog_windows::is_dialog_label(&label) {
                 buffer_utility_recovery_position(&window);
@@ -3624,9 +3848,32 @@ fn close_toolset_window(
     // waiting for, building or arming its window does not show it afterwards (a later open does).
     palette_first_paint::closed(&toolset_window_label(&toolset_id));
     let window = app.get_webview_window(&toolset_window_label(&toolset_id));
-    if let Some(window) = window.as_ref() {
+    // A fitted palette's live position is ChemDraft's adjustment to a smaller work area, not the
+    // user's (toolset_fit): saving it would stop a later open from restoring the user's own frame.
+    let fitted = window
+        .as_ref()
+        .is_some_and(|window| toolset_fit::with_memory(|memory| memory.is_fitted(window.label())));
+    // One look at the pin (palette_map_pin) for the whole close: whether the palette is pinned
+    // decides both the position saved and whether a reopen starts from it, even if the pin
+    // expires while the close runs.
+    let now = std::time::Instant::now();
+    let pinned = window.as_ref().is_some_and(|window| {
+        palette_map_pin::with_pins(|pins| pins.target(window.label(), now)).is_some()
+    });
+    let mut closed_at = None;
+    if let Some(window) = window.as_ref().filter(|_| !fitted) {
         let webview: &tauri::Webview = window.as_ref();
-        if let Some(position) = visible_toolset_physical_position(&webview.window()) {
+        // A palette still pinned through a map (palette_map_pin) saves its pin: its live frame may
+        // be the window manager's clamp, closed before the move back landed.
+        // A palette closed this way and reopened starts from that pin too, not from the clamp
+        // its hidden window may still sit at (palette_map_pin::MapPins::take_closed_pin).
+        let native = webview.window();
+        let position = visible_toolset_physical_position(&native).and_then(|live| {
+            palette_position_to_keep_at(&native, Some((live.x, live.y)), pinned, now)
+        });
+        closed_at = position;
+        if let Some((x, y)) = position {
+            let position = tauri::PhysicalPosition::new(x, y);
             // Best-effort, exactly like the `Moved` handler. Remembering where the palette was is
             // housekeeping; it must never be able to veto the close the user asked for. Once
             // `update_toolset_layout_state` began propagating read errors instead of swallowing
@@ -3647,7 +3894,26 @@ fn close_toolset_window(
 
     let state = mark_toolset_window_closed(&app, &toolset_id)?;
 
+    // The shared tooltip window outlives any one palette: once the close proceeds, hide it on
+    // every platform when it was shown for THIS palette, so it cannot stay floating at its spot.
+    // A tooltip another palette shows under the pointer stays. Best-effort: hiding must never
+    // veto the close, and the next hover shows a tooltip again.
+    let owns_tooltip = toolset_tooltip_owned_by(
+        TOOLSET_TOOLTIP_OWNER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref(),
+        &toolset_id,
+    );
+    if owns_tooltip {
+        let _ = hide_toolset_tooltip(&app);
+    }
+
     if let Some(window) = window {
+        // The pin held this map only; a reopen pins the palette again, from the position saved
+        // here when a pin was live.
+        let kept = closed_at.filter(|_| pinned);
+        palette_map_pin::with_pins(|pins| pins.close(window.label(), kept));
         panel_window::end_for_hide(window.app_handle(), window.label());
         window.hide().map_err(|error| error.to_string())?;
     }
@@ -4503,7 +4769,7 @@ fn set_toolbars_menu(
                     &entries,
                     view_state,
                     &current_plugin_menu_items(&app),
-                    current_keybinding_scheme(&app),
+                    KeybindingScheme::ChemDraw,
                 )
             },
         )?;
@@ -4876,8 +5142,7 @@ impl PluginPanelShortcut {
             || shortcut.command_id.is_empty()
             || shortcut.command_id.len() > 4096
             || shortcut.command_id.trim() != shortcut.command_id
-            || shortcut.command_id == "document.closeTab"
-            || shortcut.command_id.starts_with("document.closeTab.")
+            || panel_shortcut_reaches_document_window(&shortcut.command_id)
         {
             return Err("Invalid panel shortcut command.".into());
         }
@@ -4893,6 +5158,23 @@ impl PluginPanelShortcut {
             self.command_id.clone()
         }
     }
+}
+
+/// Commands a panel's shortcut bridge must never forward: closing a document tab, and the window
+/// commands, whose native half minimizes, maximizes or closes the whole document window on the
+/// panel's behalf. Compared without any `:` routing suffix (`document_command_id`) or `.` variant.
+fn panel_shortcut_reaches_document_window(command_id: &str) -> bool {
+    let command = command_id
+        .split_once(':')
+        .map_or(command_id, |(command, _)| command);
+    std::iter::once("document.closeTab")
+        .chain(LINUX_WINDOW_COMMAND_IDS.iter().copied())
+        .any(|blocked| {
+            command == blocked
+                || command
+                    .strip_prefix(blocked)
+                    .is_some_and(|variant| variant.starts_with('.'))
+        })
 }
 
 fn validate_plugin_panel_event(
@@ -5394,9 +5676,63 @@ mod plugin_panel_label_tests {
             serde_json::json!({"commandId": " edit.undo"}),
             serde_json::json!({"commandId": "document.closeTab"}),
             serde_json::json!({"commandId": "document.closeTab.other"}),
+            serde_json::json!({"commandId": "document.closeTab:forceDocumentHistory"}),
             serde_json::json!({"commandId": "edit.undo", "sourceLabel": "main"}),
         ] {
             assert!(validate_plugin_panel_event(&label, event, &payload).is_err());
+        }
+        // The window commands act natively on the whole document window, on every platform's
+        // bridge, so a panel can no more minimize, maximize or close it than close its tab.
+        for command in [
+            "window.close",
+            "window.minimize",
+            "window.toggleMaximize",
+            "window.close.fileMenu",
+            "window.close:forceDocumentHistory",
+            "window.minimize:forceDocumentHistory",
+            "window.toggleMaximize.other",
+        ] {
+            let payload = serde_json::json!({"commandId": command});
+            assert!(
+                validate_plugin_panel_event(&label, event, &payload).is_err(),
+                "{command}"
+            );
+            assert!(
+                super::PluginPanelShortcut::parse(&payload).is_err(),
+                "{command}"
+            );
+        }
+        for allowed in [
+            "window.minimizeAll",
+            "document.closeTabs",
+            "view.window.close",
+        ] {
+            let payload = serde_json::json!({"commandId": allowed});
+            assert!(
+                validate_plugin_panel_event(&label, event, &payload).is_ok(),
+                "{allowed}"
+            );
+        }
+        // window-action is a plain event: only the trusted app windows may emit at all. Plugin
+        // panels hold no emit permission, so their only route to it was the shortcut bridge.
+        let panel_capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/plugin-panel.json")).unwrap();
+        for permission in panel_capability["permissions"].as_array().unwrap() {
+            // An entry is an identifier string or an object carrying one.
+            let permission = permission
+                .as_str()
+                .or_else(|| permission["identifier"].as_str())
+                .unwrap_or_default();
+            assert!(
+                !matches!(
+                    permission,
+                    "core:default"
+                        | "core:event:default"
+                        | "core:event:allow-emit"
+                        | "core:event:allow-emit-to"
+                ),
+                "{permission}"
+            );
         }
         let request = "chemdraft://toolset-command-specs-request";
         assert!(validate_plugin_panel_event(&label, request, &serde_json::json!({})).is_ok());
@@ -6285,24 +6621,29 @@ impl ScreenRect {
         }
     }
 
+    /// Whether a window with a title row across its top (an analysis panel) can be grabbed by
+    /// it: enough of the row's width lies on this work area, and its full height is clear of the
+    /// menu bar, taskbar or Dock.
     fn contains_title_strip(&self, x: f64, y: f64, width: f64, title_height: f64) -> bool {
-        self.contains_title_strip_at_scale(x, y, width, title_height, 1.0)
+        let overlap = (x + width).min(self.x + self.width) - x.max(self.x);
+        overlap >= width.min(48.0) && y >= self.y && y + title_height <= self.y + self.height
     }
 
-    fn contains_title_strip_at_scale(
-        &self,
-        x: f64,
-        y: f64,
-        width: f64,
-        title_height: f64,
-        scale: f64,
-    ) -> bool {
-        // Leave enough horizontal room to grab the title, and keep its full height clear of
-        // the menu bar, taskbar or Dock.
-        let overlap = (x + width).min(self.x + self.width) - x.max(self.x);
-        overlap >= width.min(48.0 * scale)
+    /// Whether a palette whose outer frame starts at (`x`, `y`) can be grabbed and closed by its
+    /// grip rail: the rail's full width on its left edge, from the close control at its top down
+    /// through the first grip dots ([`TOOLSET_GRIP_RAIL_REACH_HEIGHT`]), lies on this work area.
+    /// Palettes have no title row, so how much of the frame's right part is on screen does not
+    /// matter. `scale` converts the rail's point sizes into this rectangle's units (1 for
+    /// logical points, the window's scale for physical pixels).
+    fn contains_grip_rail_at_scale(&self, x: f64, y: f64, scale: f64) -> bool {
+        x >= self.x
+            && x + TOOLSET_GRIP_RAIL_WIDTH * scale <= self.x + self.width
             && y >= self.y
-            && y + title_height <= self.y + self.height
+            && y + TOOLSET_GRIP_RAIL_REACH_HEIGHT * scale <= self.y + self.height
+    }
+
+    fn contains_grip_rail(&self, x: f64, y: f64) -> bool {
+        self.contains_grip_rail_at_scale(x, y, 1.0)
     }
 }
 
@@ -6667,6 +7008,9 @@ async fn open_toolset_popover(
     focus_mode: Option<ToolsetPopoverFocusMode>,
 ) -> Result<(), String> {
     let label = toolset_popover_window_label(&toolset_id);
+    // Linux: capture the opening press's user time now, before a cold build can let later input
+    // through; the reveal stamps it on the popover before its first map.
+    utility_window::record_opening_user_time(&app, &label)?;
     let focus_mode = effective_toolset_popover_focus_mode(&label, focus_mode.unwrap_or_default());
     let _creation = lock_window_creation()?;
     if utility_windows_suspended() {
@@ -6685,6 +7029,7 @@ async fn open_toolset_popover(
         // both the warm and cold paths.
         panel_window::set_popover_content(&window, &kind)?;
         configure_toolset_popover_window(&window, focus_mode)?;
+        attach_toolset_popover_to_owner(&window, &toolset_id)?;
         window
             .set_title(toolset_popover_title(&label, &kind))
             .map_err(|error| error.to_string())?;
@@ -6810,6 +7155,7 @@ fn build_toolset_popover_window(
     disable_default_context_menus(&window);
     utility_window::prepare(&window, utility_window::Kind::Popover, native_wayland)?;
     configure_toolset_popover_window(&window, focus_mode)?;
+    attach_toolset_popover_to_owner(&window, toolset_id)?;
     install_toolset_input_focus(&window)?;
     panel_window::set_popover_content(&window, kind)?;
     // Re-assert the anchor as the FINAL step, mirroring the warm path: panel configuration
@@ -6883,6 +7229,46 @@ fn toolset_popover_window_label(toolset_id: &str) -> String {
     format!("toolset-popover-{}", toolset_id.replace('.', "-"))
 }
 
+/// The window a popover stacks above on Linux: the palette that opened it, since every palette
+/// opens and prewarms popovers under its own toolset id. The canvas's E/Z popover has no palette,
+/// and a palette may be gone; both fall back to the document window, the builder's parent.
+#[cfg(any(target_os = "linux", test))]
+fn toolset_popover_owner_label(toolset_id: &str, window_exists: impl Fn(&str) -> bool) -> String {
+    let palette = toolset_window_label(toolset_id);
+    if window_exists(&palette) {
+        palette
+    } else {
+        MAIN_WINDOW_LABEL.to_string()
+    }
+}
+
+/// Linux: make the popover transient for the palette that owns it, so the window manager keeps
+/// it above that palette (B7: on KDE it opened behind the Main toolbar). Rechecked on every open,
+/// in case the palette's native window was rebuilt; an unchanged parent is not rewritten.
+#[cfg(target_os = "linux")]
+fn attach_toolset_popover_to_owner<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    toolset_id: &str,
+) -> Result<(), String> {
+    let app = window.app_handle();
+    let owner_label =
+        toolset_popover_owner_label(toolset_id, |label| app.get_webview_window(label).is_some());
+    match app.get_webview_window(&owner_label) {
+        Some(owner) => utility_window::set_transient_owner(window, &owner),
+        None => Ok(()),
+    }
+}
+
+/// macOS keeps popovers unparented (see `toolset_popover_window_config`) and Windows orders them
+/// through their owner and `raise_among_owned_windows`.
+#[cfg(not(target_os = "linux"))]
+fn attach_toolset_popover_to_owner<R: Runtime>(
+    _window: &tauri::WebviewWindow<R>,
+    _toolset_id: &str,
+) -> Result<(), String> {
+    Ok(())
+}
+
 /// Palette popovers (colour pickers and flyouts) never take key status when they open: their
 /// text fields borrow the keyboard through the guarded input lease (`install_toolset_input_focus`),
 /// like palette settings. macOS E/Z keyboard opens retain native focus; Windows
@@ -6944,6 +7330,25 @@ fn start_window_drag(window: tauri::WebviewWindow, grab_x: f64, grab_y: f64) -> 
 
 const TOOLSET_TOOLTIP_WINDOW_LABEL: &str = "toolset-tooltip";
 
+/// The toolset whose palette the shared tooltip is showing for, set by each reveal and cleared by
+/// every hide (hide_toolset_tooltip). Closing a palette hides only its own tooltip.
+static TOOLSET_TOOLTIP_OWNER: Mutex<Option<String>> = Mutex::new(None);
+
+fn toolset_tooltip_owned_by(owner: Option<&str>, toolset_id: &str) -> bool {
+    owner == Some(toolset_id)
+}
+
+/// A reveal names the palette it was measured for. Its show may land after that palette closed or
+/// hid (a keyboard or programmatic close while the tooltip webview was still measuring), and must
+/// not bring the tooltip back then. `source_visible` is None when the palette's window is gone.
+/// A reveal that names no palette keeps the old behavior.
+fn toolset_tooltip_reveal_allowed(
+    source_toolset_id: Option<&str>,
+    source_visible: impl FnOnce(&str) -> Option<bool>,
+) -> bool {
+    source_toolset_id.is_none_or(|toolset_id| source_visible(toolset_id).unwrap_or(false))
+}
+
 /// Read current native visibility rather than keeping a second open/closed ledger: prewarming,
 /// click-away, app deactivation, and closing a palette can all hide a popover independently.
 fn toolset_tooltip_suppressed<'a>(windows: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
@@ -6956,11 +7361,18 @@ fn toolset_tooltip_suppressed<'a>(windows: impl IntoIterator<Item = (&'a str, bo
 /// front. The tooltip webview invokes this after sizing itself: palettes and popovers become visible
 /// through this same NSWindow::orderFront path, whereas Tauri's JS `show()` did not reliably display
 /// the focusable(false) panel.
+///
+/// Linux passes the measured `width`/`height` too: the size is pinned (min = max hints) and applied
+/// here, on the main thread, before the position and the map, so each tooltip gets its own size.
+/// macOS and Windows size the window from the webview first and pass neither.
 #[tauri::command]
 fn show_toolset_tooltip_window(
     app: tauri::AppHandle,
     x: Option<f64>,
     y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    source_toolset_id: Option<String>,
 ) -> Result<(), String> {
     if utility_windows_suspended() {
         return Ok(());
@@ -6978,9 +7390,27 @@ fn show_toolset_tooltip_window(
     ) {
         return Ok(());
     }
+    if !toolset_tooltip_reveal_allowed(source_toolset_id.as_deref(), |toolset_id| {
+        app.get_webview_window(&toolset_window_label(toolset_id))
+            .map(|palette| palette.is_visible().unwrap_or(false))
+    }) {
+        return Ok(());
+    }
     let Some(window) = app.get_webview_window(TOOLSET_TOOLTIP_WINDOW_LABEL) else {
         return Ok(());
     };
+    // Linux: a GtkWindow resize is clamped to the window's current size hints, and GTK's own
+    // non-resizable sizing could keep the previous tooltip's larger frame (a one-line tooltip in a
+    // 220x64 window). Pin this tooltip's size, then resize, before the position and the map.
+    #[cfg(target_os = "linux")]
+    if let Some((width, height)) = tooltip_content_size(width, height) {
+        let webview: &tauri::Webview = window.as_ref();
+        let size = tauri::LogicalSize::new(width, height);
+        utility_window::pin_content_fit_frame(&webview.window(), size.into())?;
+        window.set_size(size).map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (width, height);
     // Placing and showing in one command halves the tooltip's IPC round trips (it used to be
     // monitor query → set size → set position → show, all strictly sequential).
     if let (Some(x), Some(y)) = (x, y) {
@@ -7000,9 +7430,22 @@ fn show_toolset_tooltip_window(
         // On Linux Tao queues this after the position request, so it maps at the new anchor.
         window.show().map_err(|error| error.to_string())?;
     }
+    *TOOLSET_TOOLTIP_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = source_toolset_id;
     // SW_SHOWNOACTIVATE keeps the hidden window's old z-order, which left the tooltip behind the
     // palette it describes.
     raise_among_owned_windows(&window)
+}
+
+/// A tooltip size the show command may apply: both sides given, finite and positive.
+#[cfg(any(target_os = "linux", test))]
+fn tooltip_content_size(width: Option<f64>, height: Option<f64>) -> Option<(f64, f64)> {
+    let (width, height) = (width?, height?);
+    [width, height]
+        .into_iter()
+        .all(|n| n.is_finite() && n > 0.0)
+        .then_some((width, height))
 }
 
 /// Raise a just-shown floating window above its siblings (the palettes and the other utility
@@ -7047,6 +7490,99 @@ struct ToolsetFlyoutOpening {
 enum ToolsetPopoverCommandSource {
     TextColor,
     Flyout(ToolsetFlyoutOpening),
+}
+
+/// What a palette window or flyout popover says about the control a drawing tool was chosen
+/// through, sent with the command. It names no toolbar, and any toolset id in the payload is
+/// ignored: the toolbar comes from the sender (`verified_toolbar_tool_choice`).
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolbarToolChoiceClaim {
+    item_id: Option<String>,
+    flyout_id: Option<String>,
+}
+
+/// A toolbar tool choice as the toolbar windows receive it, credited to the sender's own toolbar.
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolbarToolChoice {
+    toolset_id: String,
+    command_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flyout_id: Option<String>,
+}
+
+/// The window a toolbar tool choice came from, as Rust knows it rather than as the page says.
+enum ToolbarToolChoiceSender<'a> {
+    /// A flyout popover dispatching under its current opening, which `show_toolset_popover_window`
+    /// matched to the popover's own label and `route_toolset_command` matched to the request.
+    Flyout(&'a ToolsetFlyoutOpening),
+    /// A palette window, with the toolset id recorded when Rust built it.
+    Palette(&'a str),
+}
+
+/// A window can only speak for its own toolbar: a palette for the toolset it was built for, a
+/// flyout popover for the dropdown its verified opening belongs to.
+fn verified_toolbar_tool_choice(
+    sender: ToolbarToolChoiceSender<'_>,
+    command_id: &str,
+    claim: ToolbarToolChoiceClaim,
+) -> ToolbarToolChoice {
+    match sender {
+        ToolbarToolChoiceSender::Flyout(opening) => ToolbarToolChoice {
+            toolset_id: opening.toolset_id.clone(),
+            command_id: command_id.to_string(),
+            item_id: None,
+            flyout_id: Some(opening.flyout_id.clone()),
+        },
+        ToolbarToolChoiceSender::Palette(toolset_id) => ToolbarToolChoice {
+            toolset_id: toolset_id.to_string(),
+            command_id: command_id.to_string(),
+            item_id: claim.item_id,
+            flyout_id: claim.flyout_id,
+        },
+    }
+}
+
+/// Every window that draws toolbars except the sender, which applied its own choice when it was
+/// made: an echo arriving after the tool changed again would restore a stale choice there.
+fn toolbar_tool_choice_targets<'a>(
+    sender_label: &str,
+    palette_labels: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let mut targets = vec![MAIN_WINDOW_LABEL.to_string()];
+    for label in palette_labels {
+        if !targets.contains(label) {
+            targets.push(label.clone());
+        }
+    }
+    targets.retain(|label| label != sender_label);
+    targets
+}
+
+fn deliver_toolbar_tool_choice<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    sender_label: &str,
+    choice: &ToolbarToolChoice,
+) {
+    let palette_labels: Vec<String> = app
+        .state::<ToolsetWindowDirectory>()
+        .labels
+        .lock()
+        .map(|labels| labels.keys().cloned().collect())
+        .unwrap_or_default();
+    for label in toolbar_tool_choice_targets(sender_label, &palette_labels) {
+        if let Some(target) = app.get_webview_window(&label) {
+            // Best effort: a toolbar that misses a choice treats the tool as chosen elsewhere.
+            if let Err(error) =
+                dispatch_dom_toolset_event(&target, choice, TOOLBAR_TOOL_CHOICE_DOM_EVENT)
+            {
+                log::debug!("toolbar tool choice not delivered to {label}: {error}");
+            }
+        }
+    }
 }
 
 fn toolset_popover_command_sources(
@@ -7126,10 +7662,21 @@ fn show_toolset_popover_window(
     } else {
         window.show().map_err(|error| error.to_string())?;
     }
+    // Linux: map it as the answer to the opening press (its user time, recorded by
+    // open_toolset_popover), so KWin neither refuses it nor marks a newly created popover as
+    // demanding attention. Windows shows it with SW_SHOWNOACTIVATE and
+    // macOS orders it front above; neither has a user time to carry.
+    #[cfg(target_os = "linux")]
+    utility_window::stamp_user_time(&window)?;
     #[cfg(not(target_os = "macos"))]
     // `focus: false` at creation makes Tao use SW_SHOWNOACTIVATE on Windows.
     // Keep its visibility state in sync (a raw ShowWindow alone breaks later hide()).
     utility_window::set_visible(&window, true)?;
+    // Linux: a restack request, not gtk_window_present, so the document keeps focus. KWin's
+    // focus-stealing prevention maps the non-activating popover under the active application's
+    // windows; this raise and its palette parent (attach_toolset_popover_to_owner) lift it again.
+    #[cfg(target_os = "linux")]
+    utility_window::raise(&window)?;
     raise_among_owned_windows(&window)?;
     let visibility = window.is_visible();
     #[cfg(windows)]
@@ -7151,6 +7698,21 @@ fn show_toolset_popover_window(
 /// strand the tooltip visible over the palette.
 #[tauri::command]
 fn hide_toolset_tooltip_window(app: tauri::AppHandle) -> Result<(), String> {
+    hide_toolset_tooltip(&app)
+}
+
+fn hide_toolset_tooltip<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
+    // A hidden tooltip belongs to no palette. Whatever hid it (the pointer left, its palette
+    // closed, the palette's own hide), it must not come back when a dialog's suspension ends:
+    // drop its restore entry, as a closed utility's (UtilitySuspension::closed).
+    TOOLSET_TOOLTIP_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    UTILITY_SUSPENSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .closed(TOOLSET_TOOLTIP_WINDOW_LABEL);
     let Some(window) = app.get_webview_window(TOOLSET_TOOLTIP_WINDOW_LABEL) else {
         return Ok(());
     };
@@ -7273,17 +7835,17 @@ fn clamp_current_inspector_frame(window: tauri::WebviewWindow) {
         && window.is_visible().unwrap_or(false)
         && !utility_windows_suspended()
     {
-        recover_offscreen_toolset_window(app, &window, true);
+        recover_offscreen_toolset_window(app, &window, true, "inspector clamp");
     }
 }
 
-/// Resize to measured content, keeping the native top-left that is current when the resize runs.
+/// Request a content resize and return its physical client-size target for settled readback.
 #[tauri::command]
 fn resize_toolset_window(
     window: tauri::WebviewWindow,
     width: f64,
     height: f64,
-) -> Result<bool, String> {
+) -> Result<Option<tauri::PhysicalSize<u32>>, String> {
     let app = window.app_handle();
     let toolset_id = toolset_id_for_window_label(app, window.label());
     if toolset_id.is_none_or(|id| toolset_is_resizable(&id)) {
@@ -7300,7 +7862,7 @@ fn resize_toolset_window(
     let webview: &tauri::Webview = window.as_ref();
     let window = webview.window();
     if toolset_frame_is_transient(app, &window) {
-        return Ok(false);
+        return Ok(None);
     }
     let monitor = monitor_query::current_monitor(&window)
         .map_err(|error| error.to_string())?
@@ -7310,29 +7872,37 @@ fn resize_toolset_window(
     // Only Linux builds use native Wayland (uses_native_wayland is false elsewhere). The compositor
     // places the window, so cap both sides to the work area and leave the position alone.
     if utility_window::uses_native_wayland(app)? {
-        window
-            .set_size(tauri::LogicalSize::new(
-                width.min(area.width),
-                height.min(area.height),
-            ))
-            .map_err(|error| error.to_string())?;
-        return Ok(true);
+        let size = tauri::LogicalSize::new(width.min(area.width), height.min(area.height));
+        let scale = window.scale_factor().map_err(|error| error.to_string())?;
+        window.set_size(size).map_err(|error| error.to_string())?;
+        return Ok(Some(size.to_physical(scale)));
     }
     let scale = monitor.scale_factor();
     #[cfg(not(target_os = "macos"))]
     let window_scale = window.scale_factor().unwrap_or(scale);
     let position = window.outer_position().map_err(|error| error.to_string())?;
     let origin = (position.x, position.y);
-    let mut placement = toolset_content_placement(origin, (width, height), scale, area);
-    // Linux: a palette wider than its work area is capped to it and moved to the area's left edge,
-    // the one place it fits (toolset_content_placement). Keep that move rather than the old origin.
-    #[cfg(target_os = "linux")]
-    let keep_fitted_position = width > area.width;
-    #[cfg(not(target_os = "linux"))]
-    let keep_fitted_position = false;
-    // The monitor under most of the palette can differ from the one under its title.
-    if placement.position != origin
-        && !keep_fitted_position
+    let label = window.label();
+    // A palette ChemDraft moved to fit a smaller work area starts from the user's saved position,
+    // so it returns there once the work area can hold it again (B9).
+    let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(label));
+    let source = fitted
+        .then(|| saved_toolset_state(app, label))
+        .flatten()
+        .and_then(|state| {
+            let saved = state.position()?;
+            let saved_scale = state
+                .position_scale
+                .unwrap_or_else(|| window.scale_factor().unwrap_or(scale));
+            Some((
+                (saved.x * saved_scale).round() as i32,
+                (saved.y * saved_scale).round() as i32,
+            ))
+        })
+        .unwrap_or(origin);
+    let mut placement = toolset_content_placement(source, (width, height), scale, area);
+    // The monitor under most of the palette can differ from the one under its grip rail.
+    if placement.position != source
         && monitor_query::available_monitors(app)
             .unwrap_or_default()
             .iter()
@@ -7340,53 +7910,97 @@ fn resize_toolset_window(
                 // AppKit reports the outer position in the window's backing scale.
                 #[cfg(target_os = "macos")]
                 {
-                    monitor_logical_work_area(monitor).contains_title_strip(
-                        f64::from(position.x) / scale,
-                        f64::from(position.y) / scale,
-                        width,
-                        TOOLSET_TITLE_HEIGHT,
+                    monitor_logical_work_area(monitor).contains_grip_rail(
+                        f64::from(source.0) / scale,
+                        f64::from(source.1) / scale,
                     )
                 }
-                // Windows uses one virtual desktop in physical pixels. Size the title with
+                // Windows uses one virtual desktop in physical pixels. Size the rail with
                 // the window's DPI before comparing it to another monitor's physical work area.
                 #[cfg(not(target_os = "macos"))]
                 {
-                    toolset_title_in_physical_work_area(
-                        origin,
-                        width,
+                    toolset_grip_rail_in_physical_work_area(
+                        source,
                         window_scale,
                         monitor.work_area(),
                     )
                 }
             })
     {
-        placement.position = origin;
+        placement.position = source;
+    }
+    // A move made only to fit the work area is not saved as the user's position (B9).
+    let plan = toolset_fit::plan_fit(
+        placement.position == origin,
+        placement.position != source,
+        fitted,
+    );
+    let live_size = window.inner_size().map_err(|error| error.to_string())?;
+    toolset_fit::with_memory(|memory| match plan.memory {
+        toolset_fit::FitMemoryChange::Keep => {}
+        toolset_fit::FitMemoryChange::Forget => memory.forget(label),
+        toolset_fit::FitMemoryChange::Record => memory.record(
+            label,
+            toolset_fit::FittedFrame {
+                from: origin,
+                to: placement.position,
+                from_size: (live_size.width, live_size.height),
+                to_size: placement.size,
+                tolerance: toolset_fit::tolerance(scale),
+            },
+        ),
+    });
+    let target = tauri::PhysicalSize::new(placement.size.0, placement.size.1);
+    // A palette pinned through a map (palette_map_pin) is held where this fit puts it, with the
+    // outer frame the fit gives it. A fit in place keeps the pin's target but still records the
+    // new frame, so a later retarget archives the target with the size it really had.
+    let fitted_outer = window.outer_size().ok().map(|outer| {
+        palette_map_pin::outer_size_for_inner(
+            (outer.width, outer.height),
+            (live_size.width, live_size.height),
+            placement.size,
+        )
+    });
+    if placement.position != origin {
+        palette_frame_log(format_args!(
+            "content-fit label={label} path=content-fit {origin:?} -> {:?} source={source:?} \
+             fitted={fitted} size->{:?}",
+            placement.position, placement.size
+        ));
+        palette_map_pin::with_pins(|pins| {
+            pins.moved_by_chemdraft(
+                label,
+                placement.position,
+                fitted_outer,
+                std::time::Instant::now(),
+            )
+        });
+    } else if let Some(fitted_outer) = fitted_outer {
+        palette_map_pin::with_pins(|pins| {
+            pins.resized_by_chemdraft(label, fitted_outer, std::time::Instant::now())
+        });
     }
     // X11/XWayland: pin the GtkWindow to the new size before resizing it. GTK clamps a resize to
     // the window's current hints, which still hold the previous content size.
     #[cfg(target_os = "linux")]
-    utility_window::pin_content_fit_frame(
-        &window,
-        tauri::PhysicalSize::new(placement.size.0, placement.size.1).into(),
-    )?;
+    utility_window::pin_content_fit_frame(&window, target.into())?;
     #[cfg(not(target_os = "macos"))]
     if placement.position == origin {
         windows_activation_log::frame_set(window.label(), "toolbar content fit", "pixels", || {
             (placement.position, placement.size)
         });
-        window
-            .set_size(tauri::PhysicalSize::new(placement.size.0, placement.size.1))
-            .map_err(|error| error.to_string())?;
-        return Ok(true);
+        window.set_size(target).map_err(|error| error.to_string())?;
+        return Ok(Some(target));
     }
     panel_full_size::apply(&window, placement, "toolbar content fit")?;
-    Ok(true)
+    Ok(Some(target))
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-fn toolset_title_in_physical_work_area(
+/// Whether a palette's grip rail lies on a physical work area. The rail is sized with the palette
+/// window's own scale, which can differ from the monitor's (Windows mixes monitor scales in one
+/// virtual desktop).
+fn toolset_grip_rail_in_physical_work_area(
     position: (i32, i32),
-    width: f64,
     window_scale: f64,
     area: &tauri::PhysicalRect<i32, u32>,
 ) -> bool {
@@ -7396,13 +8010,7 @@ fn toolset_title_in_physical_work_area(
         f64::from(area.size.width),
         f64::from(area.size.height),
     )
-    .contains_title_strip_at_scale(
-        f64::from(position.0),
-        f64::from(position.1),
-        width * window_scale,
-        TOOLSET_TITLE_HEIGHT * window_scale,
-        window_scale,
-    )
+    .contains_grip_rail_at_scale(f64::from(position.0), f64::from(position.1), window_scale)
 }
 
 fn toolset_content_placement(
@@ -7414,30 +8022,74 @@ fn toolset_content_placement(
     let position =
         logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
     let height = size.1.min(area.height);
-    // Linux: also cap the width (a 1311-px Main toolbar ran off a 1280-px screen), and start a
-    // capped palette at the work area's left edge, the only place a frame that wide fits. A palette
-    // that already fits keeps its width and position. macOS and Windows keep the measured width.
-    #[cfg(target_os = "linux")]
-    let (width, position) = if size.0 > area.width {
-        (
-            area.width,
-            ToolsetWindowPosition {
-                x: area.x,
-                ..position
-            },
-        )
-    } else {
-        (size.0, position)
-    };
-    #[cfg(not(target_os = "linux"))]
+    // A fixed palette keeps its measured width on every platform, even one wider than the work
+    // area (owner decision, 1.2.3): on Linux the Main toolbar is not narrowed to the screen or
+    // given a sideways scrollbar. It may run off the screen's edge, and the user drags it.
     let width = size.0;
     let position = toolset_position_in_work_area(position, width, height, area);
     let position = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
-    let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+    // Linux: round the physical size up, never to nearest. At a fractional scale rounding could
+    // leave the window a fraction of a CSS pixel smaller than the content it was asked to fit, and
+    // WebKitGTK then shows a scrollbar (GitHub #304, 150%). macOS and Windows are unchanged.
+    #[cfg(target_os = "linux")]
+    let size = (
+        physical_extent_covering(width, scale),
+        physical_extent_covering(height, scale),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let size = {
+        let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+        (size.width, size.height)
+    };
     panel_window_frame::Placement {
         position: (position.x, position.y),
-        size: (size.width, size.height),
+        size,
         scale,
+    }
+}
+
+/// Rounding slack for a product that should be a whole number of pixels: binary floating point can
+/// land a hair above it, which must not round up a whole extra pixel.
+const PIXEL_ROUNDING_EPSILON: f64 = 1e-6;
+
+/// The smallest whole number of physical pixels that covers `logical` CSS pixels at `scale`.
+/// Linux content fit uses it so a palette window is never a fraction of a pixel short of its
+/// content (GitHub #304).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn physical_extent_covering(logical: f64, scale: f64) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    if !logical.is_finite() || logical <= 0.0 {
+        return 0;
+    }
+    let physical = (logical * scale - PIXEL_ROUNDING_EPSILON).ceil().max(1.0);
+    if physical >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        physical as u32
+    }
+}
+
+/// The smallest whole number of GTK (logical) units that covers `physical` pixels at GTK's window
+/// `scale`. GTK3 scales are whole numbers, so this only differs from rounding at scale 3 and up
+/// (1966 / 3 = 655.33 rounds to 655, 1965 pixels: one short).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn logical_extent_covering(physical: u32, scale: f64) -> i32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let logical = (f64::from(physical) / scale - PIXEL_ROUNDING_EPSILON)
+        .ceil()
+        .max(1.0);
+    if logical >= f64::from(i32::MAX) {
+        i32::MAX
+    } else {
+        logical as i32
     }
 }
 
@@ -7458,6 +8110,14 @@ fn build_toolset_tooltip_window(app: &tauri::AppHandle) -> Result<(), String> {
     }
 
     let native_wayland = utility_window::uses_native_wayland(app)?;
+    // Linux keeps the tooltip GtkWindow resizable, like the palettes: GTK sizes a non-resizable
+    // X11 window from its remembered frame, which left a smaller tooltip in the previous one's
+    // frame. Every show pins it with min = max hints instead (show_toolset_tooltip_window).
+    #[cfg(target_os = "linux")]
+    let native_resizable = true;
+    // Only Linux builds use native Wayland, so this stays false on macOS and Windows.
+    #[cfg(not(target_os = "linux"))]
+    let native_resizable = native_wayland;
     let builder = utility_window_builder(
         WebviewWindowBuilder::new(
             app,
@@ -7472,7 +8132,7 @@ fn build_toolset_tooltip_window(app: &tauri::AppHandle) -> Result<(), String> {
     .min_inner_size(16.0, 14.0)
     .accept_first_mouse(false)
     .focusable(false)
-    .resizable(native_wayland)
+    .resizable(native_resizable)
     .decorations(false)
     .skip_taskbar(true)
     .visible(false);
@@ -7564,6 +8224,7 @@ fn route_toolset_command(
     preserve_input_focus: Option<bool>,
     commit: Option<bool>,
     flyout_opening: Option<ToolsetFlyoutOpening>,
+    tool_choice: Option<ToolbarToolChoiceClaim>,
 ) -> Result<(), String> {
     if utility_windows_suspended() && !commit.unwrap_or(false) {
         return Ok(());
@@ -7593,7 +8254,10 @@ fn route_toolset_command(
         return Ok(());
     }
 
-    if let Some(session_id) = flyout_opening.and_then(|opening| opening.bond_stereo_session_id) {
+    if let Some(session_id) = flyout_opening
+        .as_ref()
+        .and_then(|opening| opening.bond_stereo_session_id.clone())
+    {
         if matches!(command_id, "geometry" | "flipped" | "keep") {
             app.emit_to(
                 MAIN_WINDOW_LABEL,
@@ -7618,6 +8282,32 @@ fn route_toolset_command(
             },
             "chemdraft://palette-command-commit",
         );
+    }
+    // Which control the tool was chosen through reaches the toolbars before the command lands, so
+    // the new active tool is credited to it. The toolbar is the sender's own, never the payload's:
+    // a popover reaching here dispatches under its verified opening; a palette is looked up by the
+    // label Rust recorded when it built the window; any other sender's claim is dropped.
+    if let Some(claim) = tool_choice {
+        let choice = if window.label().starts_with("toolset-popover-") {
+            flyout_opening.as_ref().map(|opening| {
+                verified_toolbar_tool_choice(
+                    ToolbarToolChoiceSender::Flyout(opening),
+                    command_id,
+                    claim,
+                )
+            })
+        } else {
+            toolset_id_for_window_label(&app, window.label()).map(|toolset_id| {
+                verified_toolbar_tool_choice(
+                    ToolbarToolChoiceSender::Palette(&toolset_id),
+                    command_id,
+                    claim,
+                )
+            })
+        };
+        if let Some(choice) = choice {
+            deliver_toolbar_tool_choice(&app, window.label(), &choice);
+        }
     }
     emit_command_to_main(&app, command_id)?;
     // Select changes and clean-number undo update the document while the control
@@ -8605,7 +9295,11 @@ fn create_or_raise_preferences_window<R: Runtime>(
 #[tauri::command]
 fn agent_bridge_status() -> AgentBridgeStatus {
     let env_value = std::env::var(AGENT_BRIDGE_ENV_VAR).ok();
-    agent_bridge_status_from(env_value.as_deref(), std::env::args())
+    // `args_os`, not `args`: `std::env::args()` panics on an argument that is not valid Unicode,
+    // and this runs first in `run()`, so opening a Linux file whose name is not UTF-8 killed the
+    // launch ("called `Result::unwrap()` on an `Err` value") before the startup code could refuse
+    // that path with its message.
+    agent_bridge_status_from(env_value.as_deref(), std::env::args_os())
 }
 
 #[tauri::command]
@@ -8633,29 +9327,51 @@ fn palette_focus_log(message: std::fmt::Arguments<'_>) {
     }
 }
 
-// Opt-in switch for the one `linux-acquire` line per field click. CI's Linux smoke and tester
-// reports need that line without the agent bridge, which would change what the smoke tests.
-#[cfg(target_os = "linux")]
+// Opt-in switch for the one `linux-acquire` line per field click, and for the palette placement
+// lines (`palette_frame_log`). CI's Linux smoke and tester reports need them without the agent
+// bridge, which would change what the smoke tests. Read at run time, so release builds honor it.
 const PALETTE_FOCUS_LOG_ENV_VAR: &str = "CHEMDRAFT_PALETTE_FOCUS_LOG";
+
+fn palette_focus_env_log_enabled() -> bool {
+    palette_focus_log_value_enabled(std::env::var(PALETTE_FOCUS_LOG_ENV_VAR).ok().as_deref())
+}
+
+fn palette_focus_log_value_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
 
 #[cfg(target_os = "linux")]
 fn palette_focus_acquire_log(message: std::fmt::Arguments<'_>) {
-    let env_enabled = std::env::var(PALETTE_FOCUS_LOG_ENV_VAR).is_ok_and(|value| value == "1");
-    if agent_bridge_status().enabled || env_enabled {
+    if agent_bridge_status().enabled || palette_focus_env_log_enabled() {
         eprintln!("[palette-focus] {message}");
+    }
+}
+
+/// Whether `palette_frame_log` writes: only with CHEMDRAFT_PALETTE_FOCUS_LOG=1. Callers that must
+/// measure something extra for a line check this first, so the measurement costs nothing when off.
+fn palette_frame_log_enabled() -> bool {
+    palette_focus_env_log_enabled()
+}
+
+/// One line per palette move on a restore or re-show (a dialog ending, View ▸ Toolbars, a window
+/// manager placement): which path, the frame it read, the fit memory, whether the title strip was
+/// reachable, and the old and new position. Off by default.
+fn palette_frame_log(message: std::fmt::Arguments<'_>) {
+    if palette_frame_log_enabled() {
+        eprintln!("[palette-frame] {message}");
     }
 }
 
 fn agent_bridge_status_from<I, S>(env_value: Option<&str>, args: I) -> AgentBridgeStatus
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<std::ffi::OsStr>,
 {
     let source = if agent_bridge_flag_enabled(env_value) {
         "environment"
     } else if args
         .into_iter()
-        .any(|arg| arg.as_ref() == AGENT_BRIDGE_CLI_ARG)
+        .any(|arg| arg.as_ref() == std::ffi::OsStr::new(AGENT_BRIDGE_CLI_ARG))
     {
         "argument"
     } else {
@@ -8677,8 +9393,14 @@ fn agent_bridge_flag_enabled(value: Option<&str>) -> bool {
     )
 }
 
+/// `diagnostic` carries the webview's half of the Interactive 3D log (session phases and how each
+/// press on the 3D view was routed). It rides on this command because the app's command set is fixed
+/// by its ACL; the webview sends it only when the status said the log is on.
 #[tauri::command]
-fn engine3d_sidecar_status() -> Engine3dSidecarStatus {
+fn engine3d_sidecar_status(diagnostic: Option<String>) -> Engine3dSidecarStatus {
+    if let Some(line) = diagnostic {
+        engine3d_log(format_args!("webview: {}", engine3d_log_text(&line)));
+    }
     engine3d_sidecar_status_from(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
 }
 
@@ -8688,7 +9410,7 @@ fn engine3d_sidecar_start_session(
     sessions: tauri::State<'_, Engine3dSidecarSessions>,
 ) -> Result<Engine3dSidecarSessionOutput, String> {
     let lines = normalize_engine3d_protocol_lines(lines, true)?;
-    let path = resolve_engine3d_sidecar_path(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
+    let (path, _) = resolve_engine3d_sidecar(std::env::var(ENGINE3D_SIDECAR_ENV_VAR).ok())
         .ok_or_else(|| {
             format!(
                 "Interactive 3D sidecar is not configured. Set {ENGINE3D_SIDECAR_ENV_VAR} to a sidecar executable or bundle {}.",
@@ -8725,15 +9447,31 @@ fn engine3d_sidecar_stop_session(
     stop_engine3d_sidecar_session(&process_session_id, &sessions)
 }
 
+/// Interactive 3D needs the 3D sidecar. A build where neither the override nor the bundled binary
+/// can run (missing, a `binaries/` placeholder, or not executable) cannot gain one while it runs,
+/// so the Structure menu leaves the item out for the session instead of showing it disabled
+/// (AGENTS.md §10). The webview applies the same rule to toolbars and the gallery
+/// (`sessionUnavailableCommandIds`).
+fn interactive3d_menu_item_shown() -> bool {
+    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHOWN.get_or_init(|| engine3d_sidecar_status(None).available)
+}
+
 fn engine3d_sidecar_status_from(env_override: Option<String>) -> Engine3dSidecarStatus {
-    let resolved_path = resolve_engine3d_sidecar_path(env_override.clone());
-    let source = if resolved_path.is_some() && env_override.is_some() {
-        "environment"
-    } else if resolved_path.is_some() {
-        "bundled"
-    } else {
-        "missing"
-    };
+    let executable = std::env::current_exe().ok();
+    engine3d_sidecar_status_in(env_override, executable.as_deref().and_then(Path::parent))
+}
+
+/// The status for a sidecar resolved against `executable_dir`. The source comes from the branch
+/// that chose the path: an override that cannot run falls back to the bundled sidecar, and the
+/// status then says "bundled", not "environment".
+fn engine3d_sidecar_status_in(
+    env_override: Option<String>,
+    executable_dir: Option<&Path>,
+) -> Engine3dSidecarStatus {
+    let resolved = resolve_engine3d_sidecar_in(env_override.clone(), executable_dir);
+    let source = resolved.as_ref().map_or("missing", |(_, source)| *source);
+    let resolved_path = resolved.map(|(path, _)| path);
 
     Engine3dSidecarStatus {
         available: resolved_path.is_some(),
@@ -8744,7 +9482,94 @@ fn engine3d_sidecar_status_from(env_override: Option<String>) -> Engine3dSidecar
         resolved_path: resolved_path.map(|path| path.to_string_lossy().to_string()),
         bundled_binary_name: engine3d_bundled_binary_name(),
         target_triple: engine3d_target_triple().to_string(),
+        log_enabled: engine3d_log_enabled(),
     }
+}
+
+fn engine3d_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        engine3d_log_flag_enabled(std::env::var(ENGINE3D_LOG_ENV_VAR).ok().as_deref())
+    })
+}
+
+fn engine3d_log_flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
+/// One line of the opt-in Interactive 3D diagnostic: every sidecar start, exit and stop, the kind of
+/// every protocol message in each direction (`engine3d_protocol_line_summary`), the sidecar's own
+/// stderr, and the webview's phases and press routing. The tester reads it to tell "no input reached
+/// the 3D view" from "the sidecar never answered" from "the answer never reached the view".
+///
+/// Best effort: `eprintln!` panics when stderr rejects the write, which could interrupt a session
+/// start after the child spawned, or poison the session lock mid-send so stop could not clean up.
+fn engine3d_log(message: std::fmt::Arguments<'_>) {
+    if engine3d_log_enabled() {
+        let _ = writeln!(std::io::stderr(), "[engine3d] {message}");
+    }
+}
+
+fn engine3d_log_lines(process_session_id: &str, direction: &str, lines: &[String]) {
+    if !engine3d_log_enabled() {
+        return;
+    }
+    for line in lines {
+        engine3d_log(format_args!(
+            "{process_session_id} {direction} {}",
+            engine3d_protocol_line_summary(line)
+        ));
+    }
+}
+
+/// A protocol line as its type and the fields that say what happened (event type, ok/error, reason,
+/// error text, request id), never its payload: coordinates and molfiles would bury the sequence.
+/// Every field is untrusted text: a decoded `\n` in any of them must not start a second log line.
+fn engine3d_protocol_line_summary(line: &str) -> String {
+    let Ok(serde_json::Value::Object(message)) = serde_json::from_str::<serde_json::Value>(line)
+    else {
+        return format!("unparsed line ({} bytes)", line.len());
+    };
+    let raw = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
+    let text = |key: &str| raw(key).map(engine3d_log_field);
+    let mut summary = text("type").unwrap_or_else(|| "untyped".to_string());
+    if let Some(event_type) = text("eventType") {
+        summary.push(' ');
+        summary.push_str(&event_type);
+    }
+    match message.get("ok").and_then(serde_json::Value::as_bool) {
+        Some(true) => summary.push_str(" ok"),
+        Some(false) => summary.push_str(" failed"),
+        None => {}
+    }
+    if let Some(reason) = text("reason") {
+        summary.push_str(&format!(" reason={reason}"));
+    }
+    if let Some(error) = raw("error").or_else(|| raw("message")) {
+        summary.push_str(&format!(": {}", engine3d_log_text(error)));
+    }
+    if let Some(request_id) = text("requestId") {
+        summary.push_str(&format!(" ({request_id})"));
+    }
+    summary
+}
+
+/// Untrusted text for one log line: control characters become spaces and it stops at 300 chars.
+fn engine3d_log_text(text: &str) -> String {
+    engine3d_log_bounded(text, 300)
+}
+
+/// A protocol identifier (type, event type, reason, request id) for one log line: control
+/// characters become spaces and it stops at 80 chars, so metadata cannot bury the sequence.
+fn engine3d_log_field(text: &str) -> String {
+    engine3d_log_bounded(text, 80)
+}
+
+fn engine3d_log_bounded(text: &str, limit: usize) -> String {
+    text.chars()
+        .take(limit)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn normalize_engine3d_protocol_lines(
@@ -8779,32 +9604,36 @@ fn normalize_engine3d_protocol_lines(
         .collect()
 }
 
-fn resolve_engine3d_sidecar_path(env_override: Option<String>) -> Option<PathBuf> {
+/// The sidecar to start and where it came from (`"environment"` or `"bundled"`).
+fn resolve_engine3d_sidecar(env_override: Option<String>) -> Option<(PathBuf, &'static str)> {
+    let executable = std::env::current_exe().ok();
+    resolve_engine3d_sidecar_in(env_override, executable.as_deref().and_then(Path::parent))
+}
+
+fn resolve_engine3d_sidecar_in(
+    env_override: Option<String>,
+    executable_dir: Option<&Path>,
+) -> Option<(PathBuf, &'static str)> {
     // Development / explicit override: an absolute path to a locally built sidecar wins.
     if let Some(path) = env_override {
         let candidate = PathBuf::from(path.trim());
         #[cfg(target_os = "linux")]
         let candidate = linux_startup::user_path(&candidate).into_owned();
         if is_runnable_sidecar(&candidate) {
-            return Some(candidate);
+            return Some((candidate, "environment"));
         }
     }
     // Packaged app: Tauri bundles the `externalBin` sidecar (target-triple suffix stripped) next to
     // the main executable. Resolve it there so a normally launched bundle finds its sidecar instead
     // of reporting Interactive 3D unavailable when the env override is unset.
-    let executable_dir = std::env::current_exe().ok()?;
-    let executable_dir = executable_dir.parent()?;
+    let executable_dir = executable_dir?;
     let sidecar_name = if cfg!(windows) {
         "avogadro3d-sidecar.exe"
     } else {
         "avogadro3d-sidecar"
     };
     let bundled = executable_dir.join(sidecar_name);
-    if is_runnable_sidecar(&bundled) {
-        Some(bundled)
-    } else {
-        None
-    }
+    is_runnable_sidecar(&bundled).then_some((bundled, "bundled"))
 }
 
 /// Marker text every `binaries/` placeholder carries (see binaries/README.md).
@@ -8814,7 +9643,10 @@ const SIDECAR_PLACEHOLDER_MARKER: &[u8] = b"avogadro3d-sidecar placeholder";
 /// without a real build (Linux) are small `#!/bin/sh … exit 2` scripts: `is_file`
 /// accepted them, so status said "bundled" and every session failed when the script exited. They
 /// are recognised by their marker on every platform; Windows additionally requires a PE image
-/// (a text placeholder there failed to start with OS error 193).
+/// (a text placeholder there failed to start with OS error 193). On macOS and Linux ChemDraft must
+/// be allowed to execute the file (`access(X_OK)`, which applies the owner, group or other bits
+/// that fit this process, and ACLs): a non-executable override used to pass, win over a working
+/// bundled sidecar, and fail every session with "permission denied".
 fn is_runnable_sidecar(path: &Path) -> bool {
     if !path.is_file() || is_sidecar_placeholder(path) {
         return false;
@@ -8825,7 +9657,13 @@ fn is_runnable_sidecar(path: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        true
+        use std::os::unix::ffi::OsStrExt;
+
+        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: `path` is a NUL-terminated string that outlives the call; access only
+            // reads it.
+            unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+        })
     }
 }
 
@@ -8877,7 +9715,18 @@ fn start_engine3d_sidecar_session_from_path(
         .stderr(Stdio::piped())
         .without_console_window()
         .spawn()
-        .map_err(|error| format!("Could not start interactive 3D sidecar: {error}"))?;
+        .map_err(|error| {
+            engine3d_log(format_args!(
+                "{process_session_id} could not start {}: {error}",
+                path.display()
+            ));
+            format!("Could not start interactive 3D sidecar: {error}")
+        })?;
+    engine3d_log(format_args!(
+        "{process_session_id} started {} (pid {})",
+        path.display(),
+        child.id()
+    ));
 
     let stdout = child
         .stdout
@@ -8892,9 +9741,10 @@ fn start_engine3d_sidecar_session_from_path(
         child,
         stdout_rx: spawn_engine3d_line_reader(stdout),
         stderr_rx: spawn_engine3d_line_reader(stderr),
+        exit_logged: false,
     };
 
-    write_engine3d_protocol_lines(&mut session, lines)?;
+    write_engine3d_protocol_lines(&process_session_id, &mut session, lines)?;
     let mut output = collect_engine3d_session_output(
         &process_session_id,
         &mut session,
@@ -8950,7 +9800,7 @@ fn send_engine3d_sidecar_session_lines(
     let mut session = handle
         .lock()
         .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
-    write_engine3d_protocol_lines(&mut session, lines)?;
+    write_engine3d_protocol_lines(process_session_id, &mut session, lines)?;
     Ok(collect_engine3d_session_output(
         process_session_id,
         &mut session,
@@ -8993,6 +9843,7 @@ fn stop_engine3d_sidecar_session(
     let mut session = handle
         .lock()
         .map_err(|_| "Interactive 3D sidecar session state is poisoned.".to_string())?;
+    engine3d_log(format_args!("{process_session_id} stopping"));
     drop(session.stdin.take());
     let graceful_started = Instant::now();
     loop {
@@ -9015,6 +9866,9 @@ fn stop_engine3d_sidecar_session(
         .map_err(|error| format!("Could not poll interactive 3D sidecar: {error}"))?
         .is_none()
     {
+        engine3d_log(format_args!(
+            "{process_session_id} did not exit after stdin closed; killing it"
+        ));
         let _ = session.child.kill();
     }
     let _ = session.child.wait();
@@ -9027,22 +9881,37 @@ fn stop_engine3d_sidecar_session(
 }
 
 fn write_engine3d_protocol_lines(
+    process_session_id: &str,
     session: &mut Engine3dManagedSession,
     lines: &[String],
 ) -> Result<(), String> {
-    let stdin = session
-        .stdin
-        .as_mut()
-        .ok_or_else(|| "Interactive 3D sidecar stdin is not available.".to_string())?;
+    let Some(stdin) = session.stdin.as_mut() else {
+        engine3d_log(format_args!(
+            "{process_session_id} -> not sent: stdin is not available"
+        ));
+        return Err("Interactive 3D sidecar stdin is not available.".to_string());
+    };
+    // Each line is traced only once its newline is written, so a pipe that closes mid-batch never
+    // shows the unwritten lines as sent.
     for line in lines {
-        stdin
+        if let Err(error) = stdin
             .write_all(line.as_bytes())
             .and_then(|_| stdin.write_all(b"\n"))
-            .map_err(|error| format!("Could not write interactive 3D protocol: {error}"))?;
+        {
+            engine3d_log(format_args!(
+                "{process_session_id} -> write failed: {} ({error})",
+                engine3d_protocol_line_summary(line)
+            ));
+            return Err(format!("Could not write interactive 3D protocol: {error}"));
+        }
+        engine3d_log_lines(process_session_id, "->", std::slice::from_ref(line));
     }
-    stdin
-        .flush()
-        .map_err(|error| format!("Could not flush interactive 3D protocol: {error}"))
+    stdin.flush().map_err(|error| {
+        engine3d_log(format_args!(
+            "{process_session_id} -> flush failed ({error})"
+        ));
+        format!("Could not flush interactive 3D protocol: {error}")
+    })
 }
 
 fn collect_engine3d_session_output(
@@ -9083,6 +9952,17 @@ fn collect_engine3d_session_output(
     let status = session.child.try_wait().ok().flatten();
     let exited = status.is_some();
     let exit_code = status.and_then(|status| status.code());
+    engine3d_log_lines(process_session_id, "<-", &stdout_lines);
+    for line in &stderr_lines {
+        engine3d_log(format_args!(
+            "{process_session_id} stderr: {}",
+            engine3d_log_text(line)
+        ));
+    }
+    if let Some(status) = status.filter(|_| !session.exit_logged) {
+        session.exit_logged = true;
+        engine3d_log(format_args!("{process_session_id} exited ({status})"));
+    }
 
     Engine3dSidecarSessionOutput {
         process_session_id: process_session_id.to_string(),
@@ -9409,9 +10289,9 @@ fn dispatch_dom_command_event<R: Runtime>(
     dispatch_dom_toolset_event(main, payload, DOM_COMMAND_EVENT)
 }
 
-fn dispatch_dom_toolset_event<R: Runtime>(
+fn dispatch_dom_toolset_event<R: Runtime, T: serde::Serialize>(
     main: &tauri::WebviewWindow<R>,
-    payload: &ToolsetCommandPayload,
+    payload: &T,
     event_name: &str,
 ) -> Result<(), String> {
     let payload_json = serde_json::to_string(payload).map_err(|error| error.to_string())?;
@@ -9634,15 +10514,15 @@ fn unsavable_document_path_message(path: &Path) -> String {
 /// Off macOS a failed shell open is otherwise reported only on stderr.
 #[cfg(target_os = "linux")]
 fn show_open_document_error<R: Runtime>(app: &tauri::AppHandle<R>, error: &str) {
-    let mut message = app
-        .dialog()
-        .message(error)
-        .title("ChemDraft Could Not Open a Document")
-        .kind(tauri_plugin_dialog::MessageDialogKind::Error);
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        message = message.parent(&window);
-    }
-    message.show(|_| {});
+    // The message quotes the file name, which may hold a '%': it goes through the GTK-safe path.
+    appimage_dialogs::prompt(
+        app,
+        None,
+        Some("ChemDraft Could Not Open a Document"),
+        error,
+    )
+    .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+    .show(|_| {});
 }
 
 fn open_document_payload_from_path(path: &Path) -> Result<NativeOpenDocumentPayload, String> {
@@ -9753,7 +10633,7 @@ fn sync_plugin_menu_items(
             |previous, next| update_installed_plugin_menu(&app, previous, next),
             |next| {
                 let (entries, view) = current_toolbars_menu_model(&app);
-                reinstall_app_menu(&app, &entries, view, next, current_keybinding_scheme(&app))
+                reinstall_app_menu(&app, &entries, view, next, KeybindingScheme::ChemDraw)
             },
         )
     })?
@@ -9963,7 +10843,6 @@ fn classify_toolbars_menu_update(
 impl KeybindingScheme {
     fn export(self) -> &'static str {
         match self {
-            Self::ChemDraft => "CmdOrCtrl+Shift+E",
             Self::ChemDraw if cfg!(target_os = "macos") => "Ctrl+Command+E",
             Self::ChemDraw => "CmdOrCtrl+E",
         }
@@ -9971,27 +10850,49 @@ impl KeybindingScheme {
 
     fn rulers(self) -> &'static str {
         match self {
-            Self::ChemDraft => "CmdOrCtrl+R",
             Self::ChemDraw => "CmdOrCtrl+;",
         }
     }
 
     fn crosshairs(self) -> &'static str {
         match self {
-            Self::ChemDraft => "CmdOrCtrl+Shift+R",
             Self::ChemDraw => "Alt+CmdOrCtrl+X",
         }
     }
+
+    /// Zoom In's classic key, Shift+Cmd/Ctrl+> (keybindingScheme.ts). muda has no ">" key, so the
+    /// item carries the same physical key on a US layout: Shift+period.
+    fn zoom_in(self) -> &'static str {
+        match self {
+            Self::ChemDraw => "Shift+CmdOrCtrl+.",
+        }
+    }
+
+    /// Zoom Out's classic key, Shift+Cmd/Ctrl+<, as Shift+comma (see `zoom_in`).
+    fn zoom_out(self) -> &'static str {
+        match self {
+            Self::ChemDraw => "Shift+CmdOrCtrl+,",
+        }
+    }
 }
+
+/// A shortcut-set id exactly as preferences.json stores it. The native side has one set
+/// (`KeybindingScheme`) and never reads this: the menu always runs on that set. The id is kept
+/// verbatim, whatever an older version wrote, because the webview's one-time move to the single set
+/// (`shortcutDefaultMigration.ts`) reads it, and the custom keys an older version stored under it, to
+/// map the install onto the single set. So an old value still loads and never fails startup.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+struct StoredShortcutSetId(String);
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DesktopPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
-    shortcut_scheme: Option<KeybindingScheme>,
+    shortcut_scheme: Option<StoredShortcutSetId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shortcut_overrides:
-        Option<std::collections::BTreeMap<KeybindingScheme, ShortcutScopeOverrides>>,
+        Option<std::collections::BTreeMap<StoredShortcutSetId, ShortcutScopeOverrides>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     guided_tour_seen: Option<bool>,
 }
@@ -10009,7 +10910,9 @@ struct ShortcutScopeOverrides {
 
 impl DesktopPreferences {
     fn apply_patch(&mut self, patch: Self) {
-        self.shortcut_scheme = patch.shortcut_scheme.or(self.shortcut_scheme);
+        if patch.shortcut_scheme.is_some() {
+            self.shortcut_scheme = patch.shortcut_scheme;
+        }
         if let Some(overrides) = patch.shortcut_overrides {
             self.shortcut_overrides
                 .get_or_insert_with(Default::default)
@@ -10085,13 +10988,12 @@ fn set_keybinding_scheme(
     if window.label() != MAIN_WINDOW_LABEL {
         return Err("Only the document window can update menu shortcuts.".into());
     }
+    // There is one set; the webview names it, and nothing else is accepted.
     let parsed = match scheme.as_deref() {
-        Some("chemdraft") => KeybindingScheme::ChemDraft,
         Some("chemdraw") => KeybindingScheme::ChemDraw,
         _ => return Err("Unknown keybinding scheme.".into()),
     };
     run_on_main_thread_blocking(&app.clone(), move || {
-        let changed = current_keybinding_scheme(&app) != parsed;
         let overrides = app.state::<MenuAcceleratorOverrides>();
         let old_accelerators = {
             let mut live = overrides.0.lock().unwrap();
@@ -10099,33 +11001,16 @@ fn set_keybinding_scheme(
                 .filter(|next| *live != *next)
                 .map(|next| std::mem::replace(&mut *live, next))
         };
-        let update = if old_accelerators.is_some() || (changed && cfg!(windows)) {
+        // The set never changes, so only new custom keys change the menu.
+        let update = if old_accelerators.is_some() {
             MenuUpdate::Rebuild
-        } else if changed {
-            MenuUpdate::Properties
         } else {
             MenuUpdate::Unchanged
         };
         let result = apply_menu_update(
             &app.state::<NativeMenuNeedsRebuild>().0,
             update,
-            || {
-                let menu = installed_app_menu(&app)?;
-                for (id, default) in [
-                    ("export.open", parsed.export()),
-                    ("view.toggleRulers", parsed.rulers()),
-                    ("view.toggleCrosshairs", parsed.crosshairs()),
-                ] {
-                    let accelerator = native_menu_shortcut(&app, id, default);
-                    match required_menu_item(&menu, id)? {
-                        MenuItemKind::MenuItem(item) => item.set_accelerator(accelerator),
-                        MenuItemKind::Check(item) => item.set_accelerator(accelerator),
-                        _ => return Err(format!("Expected an accelerator menu item for {id}")),
-                    }
-                    .map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            },
+            || Ok(()),
             || {
                 let (entries, view) = current_toolbars_menu_model(&app);
                 reinstall_app_menu(
@@ -10143,7 +11028,6 @@ fn set_keybinding_scheme(
             }
             return Err(error);
         }
-        *app.state::<KeybindingSchemeState>().0.lock().unwrap() = parsed;
         Ok(())
     })?
 }
@@ -10270,7 +11154,7 @@ fn create_app_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<
         &[],
         ViewMenuState::default(),
         &plugin_items,
-        current_keybinding_scheme(app),
+        KeybindingScheme::ChemDraw,
     )
 }
 
@@ -10332,16 +11216,20 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                 true,
                 None::<&str>,
             )?,
+        ],
+    )?;
+    if interactive3d_menu_item_shown() {
+        structure_menu.append_items(&[
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
-                "structure.openInteractive3d",
+                STRUCTURE_INTERACTIVE3D_COMMAND_ID,
                 "Interactive 3D Workspace...",
                 true,
                 None::<&str>,
             )?,
-        ],
-    )?;
+        ])?;
+    }
     let structure_plugin_items = plugin_menu_items_in(plugin_items, "structure");
     if !structure_plugin_items.is_empty() {
         structure_menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -10623,9 +11511,9 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                     #[cfg(not(target_os = "linux"))]
                     &PredefinedMenuItem::maximize(app, None)?,
                     #[cfg(target_os = "linux")]
-                    &linux_window_menu_item(app, LINUX_MINIMIZE_MENU_ID)?,
+                    &linux_window_menu_item(app, WINDOW_MINIMIZE_COMMAND_ID)?,
                     #[cfg(target_os = "linux")]
-                    &linux_window_menu_item(app, LINUX_TOGGLE_MAXIMIZE_MENU_ID)?,
+                    &linux_window_menu_item(app, WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID)?,
                     &PredefinedMenuItem::separator(app)?,
                     #[cfg(target_os = "macos")]
                     &close_window_menu_item(
@@ -10636,7 +11524,7 @@ fn create_app_menu_for_toolsets<R: Runtime>(
                     #[cfg(windows)]
                     &PredefinedMenuItem::close_window(app, None)?,
                     #[cfg(target_os = "linux")]
-                    &linux_window_menu_item(app, LINUX_CLOSE_WINDOW_WINDOW_MENU_ID)?,
+                    &linux_window_menu_item(app, WINDOW_CLOSE_COMMAND_ID)?,
                 ],
             )?,
             // macOS keeps About in the application menu; elsewhere Help is its home.
@@ -10693,21 +11581,42 @@ enum LinuxWindowMenuAction {
     Close,
 }
 
+/// The registry command a Linux menu item routes as. File ▸ Close Window's own menu id becomes
+/// `window.close`; every other menu id already is its command id.
 #[cfg(any(target_os = "linux", test))]
-fn linux_window_menu_action(command_id: &str) -> Option<LinuxWindowMenuAction> {
-    match command_id {
-        LINUX_MINIMIZE_MENU_ID => Some(LinuxWindowMenuAction::Minimize),
-        LINUX_TOGGLE_MAXIMIZE_MENU_ID => Some(LinuxWindowMenuAction::ToggleMaximize),
-        LINUX_CLOSE_WINDOW_FILE_MENU_ID | LINUX_CLOSE_WINDOW_WINDOW_MENU_ID => {
-            Some(LinuxWindowMenuAction::Close)
-        }
-        _ => None,
+fn linux_menu_command_id(menu_id: &str) -> &str {
+    if menu_id == LINUX_CLOSE_WINDOW_FILE_MENU_ID {
+        WINDOW_CLOSE_COMMAND_ID
+    } else {
+        menu_id
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_window_menu_title(command_id: &str) -> &'static str {
-    match linux_window_menu_action(command_id) {
+fn linux_window_command_action(command_id: &str) -> Option<LinuxWindowMenuAction> {
+    match command_id {
+        WINDOW_MINIMIZE_COMMAND_ID => Some(LinuxWindowMenuAction::Minimize),
+        WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID => Some(LinuxWindowMenuAction::ToggleMaximize),
+        WINDOW_CLOSE_COMMAND_ID => Some(LinuxWindowMenuAction::Close),
+        _ => None,
+    }
+}
+
+/// The action a `WINDOW_ACTION_EVENT` payload (`{ "commandId": "window.minimize" }`) asks for.
+#[cfg(any(target_os = "linux", test))]
+fn linux_window_action_request(payload: &str) -> Option<LinuxWindowMenuAction> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        command_id: String,
+    }
+    let request = serde_json::from_str::<Request>(payload).ok()?;
+    linux_window_command_action(&request.command_id)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_window_menu_title(menu_id: &str) -> &'static str {
+    match linux_window_command_action(linux_menu_command_id(menu_id)) {
         Some(LinuxWindowMenuAction::Minimize) => "Minimize",
         Some(LinuxWindowMenuAction::ToggleMaximize) => "Maximize / Restore",
         Some(LinuxWindowMenuAction::Close) | None => "Close Window",
@@ -10722,6 +11631,25 @@ fn linux_window_menu_item<R: Runtime>(
     id: &str,
 ) -> tauri::Result<MenuItem<R>> {
     MenuItem::with_id(app, id, linux_window_menu_title(id), true, None::<&str>)
+}
+
+/// The window commands' native half. It acts only on the document window. Only the trusted app
+/// windows in the default capability may emit events; plugin panels may only listen, and their
+/// shortcut bridge refuses these commands (`panel_shortcut_reaches_document_window`). The webview
+/// half sends only from the document window (`requestWindowAction` in windowCommands.ts).
+#[cfg(target_os = "linux")]
+fn listen_for_linux_window_actions(app: &tauri::AppHandle) {
+    let target = app.clone();
+    app.listen(
+        WINDOW_ACTION_EVENT,
+        move |event| match linux_window_action_request(event.payload()) {
+            Some(action) => run_linux_window_menu_action(&target, action),
+            None => eprintln!(
+                "Ignored an unknown ChemDraft window action: {}",
+                event.payload()
+            ),
+        },
+    );
 }
 
 /// The GTK menu bar belongs to the document window, so these act on it. Close goes through
@@ -10951,6 +11879,30 @@ fn create_view_menu<R: Runtime>(
     view_state: ViewMenuState,
     scheme: KeybindingScheme,
 ) -> tauri::Result<Submenu<R>> {
+    // The same items on every platform: app-wide on macOS, the document window's menu elsewhere
+    // (`install_app_menu`). Zoom In/Out show their existing keys; Actual Size has no default key.
+    let zoom_in = MenuItem::with_id(
+        app,
+        ZOOM_IN_COMMAND_ID,
+        "Zoom In",
+        true,
+        native_menu_shortcut(app, ZOOM_IN_COMMAND_ID, scheme.zoom_in()),
+    )?;
+    let zoom_out = MenuItem::with_id(
+        app,
+        ZOOM_OUT_COMMAND_ID,
+        "Zoom Out",
+        true,
+        native_menu_shortcut(app, ZOOM_OUT_COMMAND_ID, scheme.zoom_out()),
+    )?;
+    let actual_size = MenuItem::with_id(
+        app,
+        ACTUAL_SIZE_COMMAND_ID,
+        "Actual Size",
+        true,
+        None::<&str>,
+    )?;
+    let zoom_separator = PredefinedMenuItem::separator(app)?;
     // Real checked state (from JS), not a hardcoded true — otherwise a full-menu rebuild would
     // re-check these while the feature is off, desyncing the menu from the document.
     let show_rulers = CheckMenuItem::with_id(
@@ -10999,6 +11951,10 @@ fn create_view_menu<R: Runtime>(
         "View",
         true,
         &[
+            &zoom_in,
+            &zoom_out,
+            &actual_size,
+            &zoom_separator,
             &show_rulers,
             &show_crosshairs,
             &separator,
@@ -11110,7 +12066,7 @@ fn create_toolbars_menu<R: Runtime>(
 fn toolset_is_resizable(toolset_id: &str) -> bool {
     matches!(
         toolset_id,
-        "core.molecularInspector" | "core.drawnStructureSettings" | "core.ringInspector"
+        "core.molecularInspector" | "core.drawnStructureSettings"
     )
 }
 
@@ -11125,12 +12081,29 @@ fn ensure_toolset_window<R: Runtime>(
     if let Some(window) = app.get_webview_window(&label) {
         // Already built — but it may have been created (or dragged) offscreen earlier, or the
         // display it lived on may have been unplugged while it was hidden. Re-clamp on the way in,
-        // so re-opening from View ▸ Toolbars is always enough to recover a lost palette.
-        recover_offscreen_toolset_window(app, &window, resizable);
+        // so re-opening from View ▸ Toolbars is always enough to recover a lost palette. The clamp
+        // moves a toolbar only when its grip rail is unreachable.
+        let hidden = !window.is_visible().unwrap_or(false);
+        // A palette closed while pinned (palette_map_pin) may still sit at the window manager's
+        // clamp; it reopens from the position saved at the close, as long as nothing moved it
+        // since. Read before the recovery, which judges that same frame.
+        let closed_pin = if hidden {
+            closed_pin_for_map(&window)
+        } else {
+            None
+        };
+        let moved_to = recover_offscreen_toolset_window(app, &window, resizable, "reopen");
         // Its page has painted, so show it now — unless it is still waiting for its first paint
         // (Windows, palette_first_paint.rs), whose reveal will show it.
         if !palette_first_paint::reopened(&label) {
+            // X11: showing a hidden palette maps it again, and the window manager may place it.
+            if hidden {
+                pin_palette_for_map(app, &window, resizable, moved_to, closed_pin, "reopen");
+            }
             window.show().map_err(|error| error.to_string())?;
+            if hidden {
+                correct_pinned_palette_after_map(&window, "reopen");
+            }
         }
         configure_toolset_utility_window(&window, true)?;
         return Ok(());
@@ -11164,18 +12137,59 @@ fn ensure_toolset_window<R: Runtime>(
     // A persisted position wins (the user moved it before); otherwise the JS-supplied default.
     // Either way it's clamped onto an attached monitor — a position saved on a display that's since
     // been unplugged would otherwise open the palette offscreen with no way to get it back.
-    let position = saved
-        .and_then(PersistedToolsetState::position)
-        .unwrap_or(default_position);
+    let saved_position = saved.and_then(PersistedToolsetState::position);
+    // Linux and Windows carry the menu bar inside the document window: a first-ever placement
+    // stays clear of it, so the Main toolbar never covers the menus. Saved positions are the user's.
+    let position = saved_position.unwrap_or_else(|| {
+        toolset_fit::position_clear_of_document_chrome(
+            default_position,
+            (width, height),
+            document_chrome_frame(app),
+            TOOLSET_DOCUMENT_CHROME_GAP,
+        )
+    });
+    // A saved frame squeezed onto a smaller work area at creation is a fit, not a new user frame:
+    // its creation events must not overwrite the saved one (B9).
+    let record_creation_fit = |to: (i32, i32), to_size: (u32, u32), scale: f64| {
+        toolset_fit::with_memory(|memory| {
+            memory.record(
+                &label,
+                toolset_fit::FittedFrame {
+                    from: to,
+                    to,
+                    from_size: to_size,
+                    to_size,
+                    tolerance: toolset_fit::tolerance(scale),
+                },
+            )
+        });
+    };
     #[cfg(not(windows))]
-    let (position, width, height) = clamp_toolset_frame(app, position, (width, height), resizable);
+    let (position, width, height) = {
+        let (position, width, height, adjusted) =
+            clamp_toolset_frame(app, &label, position, (width, height), resizable);
+        if adjusted && saved_position.is_some() {
+            let scale = scale_at_logical_point(app, position.x, position.y);
+            let to = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
+            let to_size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+            record_creation_fit((to.x, to.y), (to_size.width, to_size.height), scale);
+        }
+        (position, width, height)
+    };
     #[cfg(windows)]
     let placement = clamp_windows_toolset_frame(
         app,
+        &label,
         ToolsetFrameOrigin::Logical(position, saved.and_then(|state| state.position_scale)),
         (width, height),
         resizable,
-    );
+    )
+    .map(|(placement, adjusted)| {
+        if adjusted && saved_position.is_some() {
+            record_creation_fit(placement.position, placement.size, placement.scale);
+        }
+        placement
+    });
 
     // Keep every palette GtkWindow resizable on Linux. On native Wayland, a non-resizable
     // GtkWindow's fixed size hints can conflict with the compositor's configure (Weston's kiosk
@@ -11187,7 +12201,11 @@ fn ensure_toolset_window<R: Runtime>(
     let native_resizable = true;
     #[cfg(not(target_os = "linux"))]
     let native_resizable = resizable;
-    let native_wayland = utility_window::uses_native_wayland(app)?;
+    // A creation that fails from here on leaves no window, so no Destroyed event clears a fit
+    // recorded above; a stale one would swallow the next window's first matching Moved or Resized.
+    let forget_creation_fit = || toolset_fit::with_memory(|memory| memory.forget(&label));
+    let native_wayland =
+        utility_window::uses_native_wayland(app).inspect_err(|_| forget_creation_fit())?;
 
     windows_activation_log::frame_set(&label, "toolbar creation", "logical", || {
         ((position.x, position.y), (width, height))
@@ -11201,7 +12219,8 @@ fn ensure_toolset_window<R: Runtime>(
             ),
         ),
         app,
-    )?
+    )
+    .inspect_err(|_| forget_creation_fit())?
     .title(title)
     .inner_size(width, height)
     .accept_first_mouse(true)
@@ -11232,7 +12251,7 @@ fn ensure_toolset_window<R: Runtime>(
     // Only scrolling inspectors need a floor for manual resize. A toolbar's frame is fixed
     // at the DOM's measured size until the next fit. A floor here would leave narrow grids padded.
     let builder = if resizable {
-        builder.min_inner_size(96.0, 56.0)
+        builder.min_inner_size(TOOLSET_INSPECTOR_MIN_SIZE.0, TOOLSET_INSPECTOR_MIN_SIZE.1)
     } else {
         builder
     };
@@ -11250,6 +12269,7 @@ fn ensure_toolset_window<R: Runtime>(
             if let Ok(mut labels) = app.state::<ToolsetWindowDirectory>().labels.lock() {
                 labels.remove(&label);
             }
+            forget_creation_fit();
             return Err(error.to_string());
         }
     };
@@ -11271,6 +12291,27 @@ fn ensure_toolset_window<R: Runtime>(
     utility_window::prepare(&window, utility_window::Kind::Toolbar, native_wayland)?;
     configure_toolset_utility_window(&window, true)?;
     install_toolset_input_focus(&window)?;
+    install_toolset_pointer_leave(&window, toolset_id)?;
+    // X11: the first map is a placement too. Keep the position chosen above (a saved one whose
+    // title strip is reachable stays as the user left it).
+    #[cfg(target_os = "linux")]
+    if !resizable && !native_wayland {
+        let built = tauri::LogicalPosition::new(position.x, position.y)
+            .to_physical::<i32>(window.scale_factor().unwrap_or(1.0));
+        palette_frame_log(format_args!(
+            "pin label={label} path=creation pin={:?}",
+            (built.x, built.y)
+        ));
+        let size = window.outer_size().ok().map(|size| {
+            (
+                i32::try_from(size.width).unwrap_or(i32::MAX),
+                i32::try_from(size.height).unwrap_or(i32::MAX),
+            )
+        });
+        palette_map_pin::with_pins(|pins| {
+            pins.pin(&label, (built.x, built.y), size, std::time::Instant::now())
+        });
+    }
     #[cfg(target_os = "linux")]
     utility_window::set_visible(&window, true)?;
     #[cfg(windows)]
@@ -11300,6 +12341,33 @@ fn install_toolset_input_focus<R: Runtime>(window: &tauri::WebviewWindow<R>) -> 
     let installed =
         run_on_main_thread_blocking(window, move || panel_window::install_input_focus(&target))
             .and_then(|result| result);
+    panel_window::finish_installation(installed, || {
+        window.destroy().map_err(|error| error.to_string())
+    })
+}
+
+/// Linux (B5): when the pointer leaves a palette, or another window covers it, hide the shared
+/// tooltip at once and tell the palette, which clears its tooltip state (PaletteWindow). WebKitGTK
+/// did not always deliver the DOM pointerleave, and the tooltip stayed up until the next hover.
+/// A no-op on macOS and Windows (utility_window::on_pointer_leave).
+fn install_toolset_pointer_leave<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    toolset_id: &str,
+) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    let toolset_id = toolset_id.to_owned();
+    let installed = utility_window::on_pointer_leave(window, move || {
+        // Best-effort: the palette's own hide below still runs if the native hide fails.
+        let _ = hide_toolset_tooltip(&app);
+        let _ = app.emit_to(
+            label.as_str(),
+            PALETTE_POINTER_LEAVE_EVENT,
+            PalettePointerLeavePayload {
+                toolset_id: toolset_id.clone(),
+            },
+        );
+    });
     panel_window::finish_installation(installed, || {
         window.destroy().map_err(|error| error.to_string())
     })
@@ -11391,7 +12459,7 @@ struct PalettePointerPayload {
     y: f64,
 }
 
-#[cfg(target_os = "macos")]
+/// The PALETTE_POINTER_LEAVE_EVENT payload, on every platform that emits it (see that constant).
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PalettePointerLeavePayload {
@@ -11419,6 +12487,11 @@ fn start_palette_pointer_feed(app: tauri::AppHandle) {
     }
 
     fn emit_leave(app: &tauri::AppHandle, label: &str, toolset_id: String) {
+        // Hide the shared tooltip natively first, as Linux does on its native leave
+        // (install_toolset_pointer_leave). The palette's own hide depends on a synthetic
+        // pointerout reaching a node React still renders; when that node was re-rendered away,
+        // the tooltip stayed on screen. Best-effort: the palette still hears the leave below.
+        let _ = hide_toolset_tooltip(app);
         let _ = app.emit_to(
             label,
             PALETTE_POINTER_LEAVE_EVENT,
@@ -11492,39 +12565,43 @@ fn start_palette_pointer_feed(app: tauri::AppHandle) {
                 break;
             }
 
-            let Ok(mut state) = state.lock() else {
-                return;
-            };
-            match hovered {
-                Some((label, payload)) => {
-                    let changed = state
-                        .last
-                        .as_ref()
-                        .map(|(last_label, _)| last_label != &label)
-                        .unwrap_or(true);
-                    let moved = (payload.x - state.last_x).abs() >= 1.0
-                        || (payload.y - state.last_y).abs() >= 1.0;
-                    if changed {
-                        if let Some((previous_label, previous_toolset)) = state.last.take() {
-                            emit_leave(&app_handle, &previous_label, previous_toolset);
+            // Decide under the feed's lock, then release it before any native tooltip hide or
+            // window event, so no window call ever runs while the feed state is held.
+            let mut leave: Option<(String, String)> = None;
+            let mut enter: Option<(String, PalettePointerPayload)> = None;
+            {
+                let Ok(mut state) = state.lock() else {
+                    return;
+                };
+                match hovered {
+                    Some((label, payload)) => {
+                        let changed = state
+                            .last
+                            .as_ref()
+                            .map(|(last_label, _)| last_label != &label)
+                            .unwrap_or(true);
+                        let moved = (payload.x - state.last_x).abs() >= 1.0
+                            || (payload.y - state.last_y).abs() >= 1.0;
+                        if changed {
+                            leave = state.last.take();
+                        }
+                        if changed || moved {
+                            state.last_x = payload.x;
+                            state.last_y = payload.y;
+                            state.last = Some((label.clone(), payload.toolset_id.clone()));
+                            enter = Some((label, payload));
                         }
                     }
-                    if changed || moved {
-                        let _ = app_handle.emit_to(
-                            label.as_str(),
-                            PALETTE_POINTER_EVENT,
-                            payload.clone(),
-                        );
-                        state.last_x = payload.x;
-                        state.last_y = payload.y;
-                        state.last = Some((label, payload.toolset_id));
+                    None => {
+                        leave = state.last.take();
                     }
                 }
-                None => {
-                    if let Some((previous_label, previous_toolset)) = state.last.take() {
-                        emit_leave(&app_handle, &previous_label, previous_toolset);
-                    }
-                }
+            }
+            if let Some((previous_label, previous_toolset)) = leave {
+                emit_leave(&app_handle, &previous_label, previous_toolset);
+            }
+            if let Some((label, payload)) = enter {
+                let _ = app_handle.emit_to(label.as_str(), PALETTE_POINTER_EVENT, payload);
             }
         });
     });
@@ -11671,12 +12748,62 @@ fn toolset_toggle_command_id(toolset_id: &str) -> String {
 
 fn is_routed_menu_command(command_id: &str) -> bool {
     MENU_COMMAND_IDS.contains(&command_id)
+        || (cfg!(target_os = "linux") && LINUX_WINDOW_COMMAND_IDS.contains(&command_id))
         || native_clipboard_edit_command(command_id).is_some()
         || command_id.starts_with(TOOLSET_TOGGLE_PREFIX)
         || command_id.starts_with(PLUGIN_COMMAND_PREFIX)
 }
 
 const TOOLSET_TITLE_HEIGHT: f64 = 22.0;
+/// Width of a palette's grip rail, the drag surface on its left edge with the close control at its
+/// top (`.palette-window-shell > .palette-title` in App.css). Palettes have no title row.
+const TOOLSET_GRIP_RAIL_WIDTH: f64 = 14.0;
+/// How much of the grip rail, from its top, must lie on a work area for the palette to count as
+/// reachable: the 14 px close control and the first grip dots below it. The same height the old
+/// title row needed, so the top and bottom edges are judged as before.
+const TOOLSET_GRIP_RAIL_REACH_HEIGHT: f64 = 22.0;
+/// The Main toolbar, which stacks above the other palettes (`DEFAULT_TOOLSET_ID` in TypeScript).
+const MAIN_TOOLSET_ID: &str = "core.main";
+/// The smallest a scrolling inspector may be resized to (its builder's `min_inner_size`).
+const TOOLSET_INSPECTOR_MIN_SIZE: (f64, f64) = (96.0, 56.0);
+/// Space between the document window's menu bar and a palette placed below it.
+const TOOLSET_DOCUMENT_CHROME_GAP: f64 = 8.0;
+/// Height of the menu bar GTK draws inside the document window's client area (Breeze and Adwaita
+/// draw about 26-30 px at scale 1; this errs on the side of clearing it).
+#[cfg(target_os = "linux")]
+const DOCUMENT_IN_CLIENT_MENU_BAR_HEIGHT: f64 = 32.0;
+/// Windows draws the menu bar in the non-client area, above the client origin.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const DOCUMENT_IN_CLIENT_MENU_BAR_HEIGHT: f64 = 0.0;
+
+/// The document window's title and menu bars in global logical points, where a palette's first
+/// placement must not go. `None` while it is hidden or minimized.
+#[cfg(not(target_os = "macos"))]
+fn document_chrome_frame<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<ScreenRect> {
+    let document = app.get_webview_window(MAIN_WINDOW_LABEL)?;
+    if !document.is_visible().unwrap_or(false) || document.is_minimized().unwrap_or(true) {
+        return None;
+    }
+    let scale = document
+        .scale_factor()
+        .ok()
+        .filter(|scale| scale.is_finite() && *scale > 0.0)?;
+    let outer = document.outer_position().ok()?;
+    let inner = document.inner_position().ok()?;
+    let width = document.outer_size().ok()?.width;
+    Some(toolset_fit::document_chrome(
+        (f64::from(outer.x) / scale, f64::from(outer.y) / scale),
+        f64::from(inner.y) / scale,
+        f64::from(width) / scale,
+        DOCUMENT_IN_CLIENT_MENU_BAR_HEIGHT,
+    ))
+}
+
+/// macOS uses the global menu bar, so a palette cannot cover the document's menus (unchanged).
+#[cfg(target_os = "macos")]
+fn document_chrome_frame<R: Runtime>(_app: &tauri::AppHandle<R>) -> Option<ScreenRect> {
+    None
+}
 
 /// A monitor's full bounds in global logical points.
 #[cfg(not(windows))]
@@ -11690,6 +12817,24 @@ fn monitor_logical_bounds(monitor: &tauri::Monitor) -> (f64, f64, f64, f64) {
         origin.x + size.width,
         origin.y + size.height,
     )
+}
+
+/// The scale of the monitor holding a global logical point (1.0 when none does).
+#[cfg(not(windows))]
+fn scale_at_logical_point<R: Runtime>(app: &tauri::AppHandle<R>, x: f64, y: f64) -> f64 {
+    monitor_query::available_monitors(app)
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .iter()
+                .find(|monitor| {
+                    let (left, top, right, bottom) = monitor_logical_bounds(monitor);
+                    (left..right).contains(&x) && (top..bottom).contains(&y)
+                })
+                .map(tauri::Monitor::scale_factor)
+        })
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0)
 }
 
 /// A monitor's work area (minus menu bar and Dock) in the same logical points.
@@ -11707,7 +12852,9 @@ fn toolset_position_in_work_area(
     height: f64,
     area: ScreenRect,
 ) -> ToolsetWindowPosition {
-    if area.contains_title_strip(position.x, position.y, width, TOOLSET_TITLE_HEIGHT) {
+    // A palette the user left partly off-screen keeps its place while its grip rail (and the
+    // close control at its top) can still be grabbed.
+    if area.contains_grip_rail(position.x, position.y) {
         return position;
     }
     // Pin oversized palettes to the top-left of the work area.
@@ -11732,26 +12879,31 @@ fn inspector_frame_in_work_area(
 }
 
 /// Pull a palette back onto an attached monitor. Scrolling inspectors need the full viewport
-/// inside the work area, while a toolbar only needs a reachable title before it fits its content.
+/// inside the work area, while a toolbar only needs a reachable grip rail before it fits its
+/// content.
 ///
 /// Positions are persisted in logical points, so a toolbar last parked on an external display comes
 /// back at coordinates that no longer exist once that display is unplugged. The window is then
 /// created successfully and painted into nowhere — which reads to the user as "the toolbar won't
 /// open" even though View ▸ Toolbars shows it checked, with no UI path to recover it. Clamp onto the
 /// primary monitor (the one that's certainly present) whenever the saved spot is unreachable.
+///
+/// Returns the frame and whether it differs from the one given. A frame this moves also keeps its
+/// title strip out from under the Main toolbar (`label` is the palette being placed).
 #[cfg(not(windows))]
 fn clamp_toolset_frame<R: Runtime>(
     app: &tauri::AppHandle<R>,
+    label: &str,
     position: ToolsetWindowPosition,
     size: (f64, f64),
     resizable: bool,
-) -> (ToolsetWindowPosition, f64, f64) {
+) -> (ToolsetWindowPosition, f64, f64, bool) {
     let (width, height) = size;
     let monitors = match monitor_query::available_monitors(app) {
         Ok(monitors) if !monitors.is_empty() => monitors,
         // No monitor info (headless, or the platform refused): trust the saved position rather than
         // moving a window the user may have deliberately placed.
-        _ => return (position, width, height),
+        _ => return (position, width, height, false),
     };
 
     let areas = monitors
@@ -11764,17 +12916,98 @@ fn clamp_toolset_frame<R: Runtime>(
             )
         })
         .collect::<Vec<_>>();
-    let area = toolset_work_area_for_origin(position, width, &areas).unwrap_or_else(|| {
+    let area = toolset_work_area_for_origin(position, &areas).unwrap_or_else(|| {
         let primary = monitor_query::primary_monitor(app).ok().flatten();
         monitor_logical_work_area(primary.as_ref().unwrap_or(&monitors[0]))
     });
-    toolset_frame_in_work_area(position, size, resizable, area)
+    let (clamped, width, height) = toolset_frame_in_work_area(position, size, resizable, area);
+    if !toolset_frame_differs(position, size, clamped, (width, height)) {
+        return (clamped, width, height, false);
+    }
+    let Some((toolbar, scale)) = main_toolbar_frame(app, label) else {
+        return (clamped, width, height, true);
+    };
+    let toolbar = ScreenRect::new(
+        toolbar.x / scale,
+        toolbar.y / scale,
+        toolbar.width / scale,
+        toolbar.height / scale,
+    );
+    let (clamped, width, height, _) = toolset_fit::frame_clear_of_toolbar(
+        clamped,
+        (width, height),
+        resizable,
+        area,
+        toolbar,
+        TOOLSET_TITLE_HEIGHT,
+        TOOLSET_INSPECTOR_MIN_SIZE.1,
+    );
+    (clamped, width, height, true)
+}
+
+/// Whether two logical palette frames differ by half a point or more on any edge.
+fn toolset_frame_differs(
+    position: ToolsetWindowPosition,
+    size: (f64, f64),
+    other_position: ToolsetWindowPosition,
+    other_size: (f64, f64),
+) -> bool {
+    [
+        position.x - other_position.x,
+        position.y - other_position.y,
+        size.0 - other_size.0,
+        size.1 - other_size.1,
+    ]
+    .into_iter()
+    .any(|difference| difference.abs() >= 0.5)
+}
+
+/// The Main toolbar's live outer frame in physical pixels, and its scale, unless it is the palette
+/// being placed or is hidden or minimized.
+fn main_toolbar_frame<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    placing_label: &str,
+) -> Option<(ScreenRect, f64)> {
+    let label = toolset_window_label(MAIN_TOOLSET_ID);
+    if label == placing_label {
+        return None;
+    }
+    let window = app.get_webview_window(&label)?;
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+        return None;
+    }
+    let scale = window.scale_factor().ok()?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let position = window.outer_position().ok()?;
+    let size = window.outer_size().ok()?;
+    Some((
+        ScreenRect::new(
+            f64::from(position.x),
+            f64::from(position.y),
+            f64::from(size.width),
+            f64::from(size.height),
+        ),
+        scale,
+    ))
+}
+
+/// A palette's saved layout entry, read through its window label.
+fn saved_toolset_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+) -> Option<PersistedToolsetState> {
+    let toolset_id = toolset_id_for_window_label(app, label)?;
+    load_toolset_layout_state(app)
+        .toolsets
+        .get(&toolset_id)
+        .cloned()
 }
 
 #[cfg(any(not(windows), test))]
 fn toolset_work_area_for_origin(
     position: ToolsetWindowPosition,
-    width: f64,
     monitors: &[(ScreenRect, ScreenRect)],
 ) -> Option<ScreenRect> {
     monitors
@@ -11785,9 +13018,9 @@ fn toolset_work_area_for_origin(
                 && (bounds.y..bounds.y + bounds.height).contains(&position.y)
         })
         .or_else(|| {
-            monitors.iter().find(|(_, area)| {
-                area.contains_title_strip(position.x, position.y, width, TOOLSET_TITLE_HEIGHT)
-            })
+            monitors
+                .iter()
+                .find(|(_, area)| area.contains_grip_rail(position.x, position.y))
         })
         .map(|(_, area)| *area)
 }
@@ -11836,9 +13069,7 @@ fn monitor_containing_physical_point(
         .find(|monitor| toolset_monitor_contains(monitor, point))
 }
 
-/// Select a Windows monitor in virtual-desktop pixels. Only after selecting it do we use its
-/// scale to clamp the frame in monitor-local points and convert it back to pixels.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn clamp_toolset_frame_in_physical_space(
     origin: ToolsetFrameOrigin,
     size: (f64, f64),
@@ -11846,6 +13077,23 @@ fn clamp_toolset_frame_in_physical_space(
     monitors: &[ToolsetMonitor],
     primary: &ToolsetMonitor,
 ) -> panel_window_frame::Placement {
+    clamp_toolset_frame_in_physical_space_clear_of(origin, size, resizable, monitors, primary, None)
+        .0
+}
+
+/// Select a Windows monitor in virtual-desktop pixels. Only after selecting it do we use its
+/// scale to clamp the frame in monitor-local points and convert it back to pixels. A frame this
+/// moves keeps its title strip out from under `toolbar` (the Main toolbar's frame in virtual-desktop
+/// pixels). Also returns whether the frame differs from the one given.
+#[cfg(any(windows, test))]
+fn clamp_toolset_frame_in_physical_space_clear_of(
+    origin: ToolsetFrameOrigin,
+    size: (f64, f64),
+    resizable: bool,
+    monitors: &[ToolsetMonitor],
+    primary: &ToolsetMonitor,
+    toolbar: Option<ScreenRect>,
+) -> (panel_window_frame::Placement, bool) {
     let (physical, source_scale) = match origin {
         ToolsetFrameOrigin::Physical((x, y), scale) => ((f64::from(x), f64::from(y)), scale),
         ToolsetFrameOrigin::Logical(position, saved_scale) => {
@@ -11878,7 +13126,7 @@ fn clamp_toolset_frame_in_physical_space(
             if resizable {
                 return None;
             }
-            // A partially offscreen toolbar can still have a reachable title.
+            // A partially offscreen toolbar can still have a reachable grip rail.
             monitors.iter().find(|monitor| {
                 let (x, y) = monitor.identity.position;
                 let area = monitor.work_area;
@@ -11889,13 +13137,7 @@ fn clamp_toolset_frame_in_physical_space(
                     area.width * scale,
                     area.height * scale,
                 )
-                .contains_title_strip_at_scale(
-                    physical.0,
-                    physical.1,
-                    size.0 * source_scale,
-                    TOOLSET_TITLE_HEIGHT * source_scale,
-                    source_scale,
-                )
+                .contains_grip_rail_at_scale(physical.0, physical.1, source_scale)
             })
         })
         .unwrap_or(primary);
@@ -11905,26 +13147,54 @@ fn clamp_toolset_frame_in_physical_space(
         x: (physical.0 - f64::from(x)) / scale,
         y: (physical.1 - f64::from(y)) / scale,
     };
-    let (position, width, height) =
+    let (clamped, width, height) =
         toolset_frame_in_work_area(position, size, resizable, monitor.work_area);
+    let adjusted = toolset_frame_differs(position, size, clamped, (width, height));
+    let (position, width, height) = match toolbar.filter(|_| adjusted) {
+        Some(toolbar) => {
+            let toolbar = ScreenRect::new(
+                (toolbar.x - f64::from(x)) / scale,
+                (toolbar.y - f64::from(y)) / scale,
+                toolbar.width / scale,
+                toolbar.height / scale,
+            );
+            let (position, width, height, _) = toolset_fit::frame_clear_of_toolbar(
+                clamped,
+                (width, height),
+                resizable,
+                monitor.work_area,
+                toolbar,
+                TOOLSET_TITLE_HEIGHT,
+                TOOLSET_INSPECTOR_MIN_SIZE.1,
+            );
+            (position, width, height)
+        }
+        None => (clamped, width, height),
+    };
     let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-    panel_window_frame::Placement {
-        position: (
-            (f64::from(x) + position.x * scale).round() as i32,
-            (f64::from(y) + position.y * scale).round() as i32,
-        ),
-        size: (size.width, size.height),
-        scale,
-    }
+    (
+        panel_window_frame::Placement {
+            position: (
+                (f64::from(x) + position.x * scale).round() as i32,
+                (f64::from(y) + position.y * scale).round() as i32,
+            ),
+            size: (size.width, size.height),
+            scale,
+        },
+        adjusted,
+    )
 }
 
+/// Also returns whether the frame differs from the one given (see
+/// [`clamp_toolset_frame_in_physical_space_clear_of`]); `label` is the palette being placed.
 #[cfg(windows)]
 fn clamp_windows_toolset_frame<R: Runtime>(
     app: &tauri::AppHandle<R>,
+    label: &str,
     origin: ToolsetFrameOrigin,
     size: (f64, f64),
     resizable: bool,
-) -> Option<panel_window_frame::Placement> {
+) -> Option<(panel_window_frame::Placement, bool)> {
     let monitors: Vec<_> = monitor_query::available_monitors(app)
         .ok()?
         .iter()
@@ -11936,39 +13206,113 @@ fn clamp_windows_toolset_frame<R: Runtime>(
         .as_ref()
         .map(ToolsetMonitor::from_native);
     let primary = primary.as_ref().or_else(|| monitors.first())?;
-    Some(clamp_toolset_frame_in_physical_space(
-        origin, size, resizable, &monitors, primary,
+    Some(clamp_toolset_frame_in_physical_space_clear_of(
+        origin,
+        size,
+        resizable,
+        &monitors,
+        primary,
+        main_toolbar_frame(app, label).map(|(toolbar, _)| toolbar),
     ))
 }
 
 /// Move an already-built palette back onscreen if its current spot is unreachable. Best-effort: a
 /// window we can't measure or move is left exactly as it is rather than teleported on a guess.
+/// `path` names the caller for the diagnostic (`palette_frame_log`). Returns the physical outer
+/// position it moved the palette to, if it moved it.
 #[cfg(not(windows))]
 fn recover_offscreen_toolset_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     resizable: bool,
-) {
+    path: &'static str,
+) -> Option<(i32, i32)> {
+    let label = window.label();
     if utility_window::uses_native_wayland(app).unwrap_or(true) {
-        return;
+        palette_frame_log(format_args!(
+            "recover label={label} path={path} skipped=native-wayland-or-unknown"
+        ));
+        return None;
     }
     let Some(position) = current_toolset_window_position(window) else {
-        return;
+        palette_frame_log(format_args!(
+            "recover label={label} path={path} skipped=no-position"
+        ));
+        return None;
     };
     let Ok(scale) = window.scale_factor() else {
-        return;
+        return None;
     };
-    let Ok(size) = window.outer_size() else {
-        return;
+    let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) else {
+        return None;
     };
-    let size = size.to_logical::<f64>(scale);
-    let (clamped, width, height) =
-        clamp_toolset_frame(app, position, (size.width, size.height), resizable);
-    if (width - size.width).abs() >= 0.5 || (height - size.height).abs() >= 0.5 {
+    let size = outer.to_logical::<f64>(scale);
+    let live_size = (size.width, size.height);
+    // A palette ChemDraft fitted to a smaller work area is re-placed from the user's saved frame,
+    // so it returns there once the work area can hold it again (B9).
+    let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(label));
+    let (source, source_size) = fitted
+        .then(|| saved_toolset_state(app, label))
+        .flatten()
+        .and_then(|state| {
+            let position = state.position()?;
+            Some((position, state.window_size(resizable).unwrap_or(live_size)))
+        })
+        .unwrap_or((position, live_size));
+    let (clamped, width, height, adjusted) =
+        clamp_toolset_frame(app, label, source, source_size, resizable);
+    let resize = (width - size.width).abs() >= 0.5 || (height - size.height).abs() >= 0.5;
+    let reposition = (clamped.x - position.x).abs() >= 0.5 || (clamped.y - position.y).abs() >= 0.5;
+    let plan = toolset_fit::plan_fit(!resize && !reposition, adjusted, fitted);
+    toolset_fit::with_memory(|memory| match plan.memory {
+        toolset_fit::FitMemoryChange::Keep => {}
+        toolset_fit::FitMemoryChange::Forget => memory.forget(label),
+        toolset_fit::FitMemoryChange::Record => {
+            let from =
+                tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
+            let to = tauri::LogicalPosition::new(clamped.x, clamped.y).to_physical::<i32>(scale);
+            let to_size = if resize {
+                tauri::LogicalSize::new(width, height).to_physical::<u32>(scale)
+            } else {
+                inner
+            };
+            memory.record(
+                label,
+                toolset_fit::FittedFrame {
+                    from: (from.x, from.y),
+                    to: (to.x, to.y),
+                    from_size: (inner.width, inner.height),
+                    to_size: (to_size.width, to_size.height),
+                    tolerance: toolset_fit::tolerance(scale),
+                },
+            );
+        }
+    });
+    if palette_frame_log_enabled() {
+        palette_frame_log(format_args!(
+            "recover label={label} path={path} read=({:.1},{:.1}) size=({:.1},{:.1}) \
+             fitted={fitted} title_reachable={} source=({:.1},{:.1}) -> ({:.1},{:.1}) \
+             size->({width:.1},{height:.1}) apply={} move={reposition} resize={resize}",
+            position.x,
+            position.y,
+            size.width,
+            size.height,
+            toolset_grip_rail_reachable(app, window, None),
+            source.x,
+            source.y,
+            clamped.x,
+            clamped.y,
+            plan.apply,
+        ));
+    }
+    if !plan.apply {
+        return None;
+    }
+    if resize {
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
     }
-    if (clamped.x - position.x).abs() < 0.5 && (clamped.y - position.y).abs() < 0.5 {
-        return;
+    if !reposition {
+        return None;
     }
 
     windows_activation_log::frame_set(
@@ -11978,46 +13322,116 @@ fn recover_offscreen_toolset_window<R: Runtime>(
         || ((clamped.x, clamped.y), (width, height)),
     );
     let _ = window.set_position(tauri::LogicalPosition::new(clamped.x, clamped.y));
+    let to = tauri::LogicalPosition::new(clamped.x, clamped.y).to_physical::<i32>(scale);
+    // The outer frame the palette has at its new position, for its pin (palette_map_pin).
+    let new_inner = if resize {
+        tauri::LogicalSize::new(width, height).to_physical::<u32>(scale)
+    } else {
+        inner
+    };
+    let moved_outer = palette_map_pin::outer_size_for_inner(
+        (outer.width, outer.height),
+        (inner.width, inner.height),
+        (new_inner.width, new_inner.height),
+    );
+    palette_map_pin::with_pins(|pins| {
+        pins.moved_by_chemdraft(
+            label,
+            (to.x, to.y),
+            Some(moved_outer),
+            std::time::Instant::now(),
+        )
+    });
+    Some((to.x, to.y))
 }
 
-/// Recover a Windows palette in virtual-desktop pixels.
+/// Recover a Windows palette in virtual-desktop pixels. `path` and the result are as on the other
+/// platforms: the caller, for the diagnostic, and the physical position it moved the palette to.
 #[cfg(windows)]
 fn recover_offscreen_toolset_window<R: Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     resizable: bool,
-) {
+    path: &'static str,
+) -> Option<(i32, i32)> {
     let target = window.clone();
     let app = app.clone();
-    let _ = run_on_main_thread_blocking(window, move || {
+    run_on_main_thread_blocking(window, move || {
         let webview: &tauri::Webview<R> = target.as_ref();
         let window = webview.window();
         if toolset_frame_is_transient(&app, &window) {
-            return;
+            palette_frame_log(format_args!(
+                "recover label={} path={path} skipped=minimized",
+                window.label()
+            ));
+            return None;
         }
         let (Ok(position), Ok(size), Ok(scale)) = (
             window.outer_position(),
             window.inner_size(),
             window.scale_factor(),
         ) else {
-            return;
+            return None;
         };
         let physical = (position.x, position.y);
         let logical_size = size.to_logical::<f64>(scale);
-        let Some(placement) = clamp_windows_toolset_frame(
-            &app,
-            ToolsetFrameOrigin::Physical(physical, scale),
-            (logical_size.width, logical_size.height),
-            resizable,
-        ) else {
-            return;
-        };
+        let live_size = (logical_size.width, logical_size.height);
+        let label = window.label();
+        // A palette ChemDraft fitted to a smaller work area is re-placed from the user's saved
+        // frame, so it returns there once the work area can hold it again (B9).
+        let fitted = toolset_fit::with_memory(|memory| memory.is_fitted(label));
+        let (origin, source_size) = fitted
+            .then(|| saved_toolset_state(&app, label))
+            .flatten()
+            .and_then(|state| {
+                let position = state.position()?;
+                Some((
+                    ToolsetFrameOrigin::Logical(position, state.position_scale),
+                    state.window_size(resizable).unwrap_or(live_size),
+                ))
+            })
+            .unwrap_or((ToolsetFrameOrigin::Physical(physical, scale), live_size));
+        let (placement, adjusted) =
+            clamp_windows_toolset_frame(&app, label, origin, source_size, resizable)?;
+        let live_size = (size.width, size.height);
+        let plan = toolset_fit::plan_fit(
+            placement.position == physical && placement.size == live_size,
+            adjusted,
+            fitted,
+        );
+        toolset_fit::with_memory(|memory| match plan.memory {
+            toolset_fit::FitMemoryChange::Keep => {}
+            toolset_fit::FitMemoryChange::Forget => memory.forget(label),
+            toolset_fit::FitMemoryChange::Record => memory.record(
+                label,
+                toolset_fit::FittedFrame {
+                    from: physical,
+                    to: placement.position,
+                    from_size: live_size,
+                    to_size: placement.size,
+                    tolerance: toolset_fit::tolerance(scale),
+                },
+            ),
+        });
+        if palette_frame_log_enabled() {
+            palette_frame_log(format_args!(
+                "recover label={label} path={path} read={physical:?} size={live_size:?} \
+                 fitted={fitted} title_reachable={} -> {:?} size->{:?} apply={}",
+                toolset_grip_rail_reachable(&app, &target, Some(physical)),
+                placement.position,
+                placement.size,
+                plan.apply,
+            ));
+        }
+        if !plan.apply {
+            return None;
+        }
         if placement.position == physical {
             if placement.size != (size.width, size.height) {
                 let _ =
                     window.set_size(tauri::PhysicalSize::new(placement.size.0, placement.size.1));
             }
-            return;
+            return None;
         }
         if utility_windows_suspended() {
             // Register before SetWindowPos: Windows may buffer Moved until after finish_restore.
@@ -12026,8 +13440,16 @@ fn recover_offscreen_toolset_window<R: Runtime>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .recovery_move(window.label(), placement.position);
         }
+        let moved_to = placement.position;
         let _ = panel_full_size::apply(&window, placement, "recover offscreen toolbar");
-    });
+        // Windows has no pins (palette_map_pin); this keeps the call the same on every platform.
+        palette_map_pin::with_pins(|pins| {
+            pins.moved_by_chemdraft(label, moved_to, None, std::time::Instant::now())
+        });
+        Some(moved_to)
+    })
+    .ok()
+    .flatten()
 }
 
 fn persisted_toolset_position<R: Runtime>(
@@ -12070,6 +13492,363 @@ fn visible_toolset_physical_position<R: Runtime>(
         return None;
     }
     window.outer_position().ok()
+}
+
+/// Whether restoring utilities after a dialog runs the full-frame fit on a toolset window.
+/// Resizable inspectors always do, as they did before palettes got the grip-rail-only test; a
+/// palette does only when ChemDraft fitted its frame earlier or its grip rail can no longer be
+/// grabbed.
+fn restore_refits_toolset(
+    resizable: bool,
+    fitted: bool,
+    grip_rail_reachable: impl FnOnce() -> bool,
+) -> bool {
+    resizable || fitted || !grip_rail_reachable()
+}
+
+/// What a pinned palette's positions are judged against (palette_map_pin::Layout): its outer frame,
+/// the monitors' work areas as they are now, and what the grip-rail test needs.
+struct PalettePinFrame {
+    size: (i32, i32),
+    scale: f64,
+    monitor_areas: Vec<tauri::PhysicalRect<i32, u32>>,
+    work_areas: Vec<palette_map_pin::WorkArea>,
+}
+
+impl PalettePinFrame {
+    fn read<R: Runtime>(window: &tauri::Window<R>) -> Option<Self> {
+        let (Ok(size), Ok(scale)) = (window.outer_size(), window.scale_factor()) else {
+            return None;
+        };
+        let monitor_areas = monitor_query::available_monitors(window.app_handle())
+            .unwrap_or_default()
+            .iter()
+            .map(|monitor| *monitor.work_area())
+            .collect::<Vec<_>>();
+        let work_areas = monitor_areas
+            .iter()
+            .map(|area| palette_map_pin::WorkArea {
+                x: area.position.x,
+                y: area.position.y,
+                width: i32::try_from(area.size.width).unwrap_or(i32::MAX),
+                height: i32::try_from(area.size.height).unwrap_or(i32::MAX),
+            })
+            .collect::<Vec<_>>();
+        Some(Self {
+            size: (
+                i32::try_from(size.width).unwrap_or(i32::MAX),
+                i32::try_from(size.height).unwrap_or(i32::MAX),
+            ),
+            scale,
+            monitor_areas,
+            work_areas,
+        })
+    }
+
+    /// The restore's grip-rail test (toolset_grip_rail_reachable) on the monitors as they are now.
+    /// Pins exist only on Linux X11, which reports physical pixels.
+    fn grip_rail_reachable(&self, target: (i32, i32)) -> bool {
+        self.monitor_areas
+            .iter()
+            .any(|area| toolset_grip_rail_in_physical_work_area(target, self.scale, area))
+    }
+
+    fn judge<T>(&self, task: impl FnOnce(&palette_map_pin::Layout<'_>) -> T) -> T {
+        let title_reachable = |target: (i32, i32)| self.grip_rail_reachable(target);
+        task(&palette_map_pin::Layout {
+            size: self.size,
+            work_areas: &self.work_areas,
+            title_reachable: &title_reachable,
+        })
+    }
+}
+
+/// Where a hidden palette that was closed while pinned should be pinned as it reopens
+/// (palette_map_pin::MapPins::take_closed_pin), or `None` to use its live frame as before. Only a
+/// palette with such a record reads the monitors, so this is `None` off Linux X11.
+fn closed_pin_for_map<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Option<palette_map_pin::ClosedPin> {
+    let label = window.label();
+    if !palette_map_pin::with_pins(|pins| pins.was_closed_while_pinned(label)) {
+        return None;
+    }
+    let webview: &tauri::Webview<R> = window.as_ref();
+    let live = window
+        .outer_position()
+        .ok()
+        .map(|position| (position.x, position.y));
+    match PalettePinFrame::read(&webview.window()) {
+        Some(frame) => frame.judge(|layout| {
+            palette_map_pin::with_pins(|pins| pins.take_closed_pin(label, live, layout))
+        }),
+        None => {
+            palette_map_pin::with_pins(|pins| pins.forget(label));
+            None
+        }
+    }
+}
+
+/// The position to save or remember for a palette whose live frame is `live` (palette_map_pin):
+/// its pin while one is live, since the live frame may be the window manager's clamp, unless the
+/// live frame is a real move whose Moved event has yet to run. Only a pinned palette reads the
+/// monitors, so every palette off Linux X11 simply keeps `live`.
+fn palette_position_to_keep<R: Runtime>(
+    window: &tauri::Window<R>,
+    live: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    let now = std::time::Instant::now();
+    let pinned = palette_map_pin::with_pins(|pins| pins.target(window.label(), now)).is_some();
+    palette_position_to_keep_at(window, live, pinned, now)
+}
+
+/// [`palette_position_to_keep`] for a caller that has already looked at the pin: `pinned` is
+/// whether it was live at `now`.
+fn palette_position_to_keep_at<R: Runtime>(
+    window: &tauri::Window<R>,
+    live: Option<(i32, i32)>,
+    pinned: bool,
+    now: std::time::Instant,
+) -> Option<(i32, i32)> {
+    let label = window.label();
+    if !pinned {
+        return live;
+    }
+    match PalettePinFrame::read(window) {
+        Some(frame) => frame.judge(|layout| {
+            palette_map_pin::with_pins(|pins| pins.position_to_keep(label, live, Some(layout), now))
+        }),
+        None => palette_map_pin::with_pins(|pins| pins.position_to_keep(label, live, None, now)),
+    }
+}
+
+/// A pinned palette was just shown again. If its frame already sits where the window manager's
+/// clamp puts its pin, the map may report no move (the frame was clamped by an earlier map and the
+/// move back was lost when it was hidden): move it back instead of waiting for a Moved event. The
+/// show is queued on the GTK main loop, so on Linux the frame is judged from that loop once the
+/// palette is mapped (palette_map_pin::after_map_step), not before the map has happened. A no-op
+/// for an unpinned palette, and so on macOS, Windows and native Wayland.
+fn correct_pinned_palette_after_map<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    path: &'static str,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let started = std::time::Instant::now();
+            let _ = gtk::glib::timeout_add_local(palette_map_pin::AFTER_MAP_INTERVAL, move || {
+                use gtk::prelude::WidgetExt;
+
+                let mapped = target
+                    .gtk_window()
+                    .is_ok_and(|native| native.is_mapped() && native.is_visible());
+                if look_at_pinned_palette_after_map(&target, mapped, started.elapsed(), path) {
+                    gtk::glib::ControlFlow::Continue
+                } else {
+                    gtk::glib::ControlFlow::Break
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mapped = window.is_visible().unwrap_or(false);
+        let _ = look_at_pinned_palette_after_map(window, mapped, std::time::Duration::ZERO, path);
+    }
+}
+
+/// One look at a pinned palette just shown again ([`correct_pinned_palette_after_map`]): moves it
+/// back when it is mapped at its pin's clamp. Returns whether to look again later.
+fn look_at_pinned_palette_after_map<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    mapped: bool,
+    elapsed: std::time::Duration,
+    path: &str,
+) -> bool {
+    let label = window.label();
+    let now = std::time::Instant::now();
+    let pinned = palette_map_pin::with_pins(|pins| pins.target(label, now)).is_some();
+    match palette_map_pin::after_map_step(pinned, mapped, elapsed) {
+        palette_map_pin::AfterMapStep::Wait => return true,
+        palette_map_pin::AfterMapStep::Stop => return false,
+        palette_map_pin::AfterMapStep::Check => {}
+    }
+    let webview: &tauri::Webview<R> = window.as_ref();
+    let native = webview.window();
+    let (Ok(live), Some(frame)) = (window.outer_position(), PalettePinFrame::read(&native)) else {
+        return false;
+    };
+    let live = (live.x, live.y);
+    let due = frame.judge(|layout| {
+        palette_map_pin::with_pins(|pins| pins.correction_due(label, live, layout, now))
+    });
+    if let Some(pin) = due {
+        let sent = utility_window::move_mapped(&native, pin);
+        palette_frame_log(format_args!(
+            "map label={label} path={path} live={live:?} -> {pin:?} at-clamp move-back={sent:?} \
+             after={elapsed:?}"
+        ));
+    }
+    false
+}
+
+/// X11/XWayland: hold a palette that is about to be mapped again at the position it must keep
+/// (palette_map_pin), so the window manager's placement on the map is undone and never saved. That
+/// is where a recovery just moved it, or else where it was before it was hidden, as long as its
+/// title strip is reachable there: a palette whose title is unreachable is left to the window
+/// manager, which pulls it onto the screen. Resizable inspectors are always fitted whole, which the
+/// window manager leaves alone. A no-op on macOS, Windows and native Wayland.
+fn pin_palette_for_map<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    resizable: bool,
+    moved_to: Option<(i32, i32)>,
+    hidden: Option<palette_map_pin::ClosedPin>,
+    path: &str,
+) {
+    if resizable || !utility_window::map_replaces_position(app) {
+        return;
+    }
+    let label = window.label();
+    let hidden_at = hidden.as_ref().map(|record| record.position);
+    let target = if let Some(position) = moved_to {
+        Some(
+            hidden
+                .filter(|record| record.position == position)
+                .unwrap_or_else(|| position.into()),
+        )
+    } else {
+        hidden
+            .or_else(|| {
+                window
+                    .outer_position()
+                    .ok()
+                    .map(|position| (position.x, position.y).into())
+            })
+            .filter(|target| toolset_grip_rail_reachable(app, window, Some(target.position)))
+    };
+    palette_frame_log(format_args!(
+        "pin label={label} path={path} moved_to={moved_to:?} hidden_at={hidden_at:?} \
+         pin={:?}",
+        target.as_ref().map(|target| target.position)
+    ));
+    let size = window.outer_size().ok().map(|size| {
+        (
+            i32::try_from(size.width).unwrap_or(i32::MAX),
+            i32::try_from(size.height).unwrap_or(i32::MAX),
+        )
+    });
+    palette_map_pin::with_pins(|pins| match target {
+        Some(target) => pins.pin(label, target, size, std::time::Instant::now()),
+        None => pins.forget(label),
+    });
+}
+
+/// Whether this Moved event of a palette is the window manager placing it as it was mapped again
+/// (palette_map_pin). If so the palette is moved back to its pin, and the caller must not save the
+/// position. Only a position where the window manager's clamp would put the pinned frame counts;
+/// anywhere else is a real move (a drag, or a window-manager move the user asked for), which ends
+/// the pin and is saved as usual. A pin whose title strip can no longer be grabbed on the current
+/// monitors is dropped rather than restored, so the usual handling keeps the palette reachable.
+/// Unpinned palettes, and every palette off Linux X11, report false.
+fn palette_moved_by_map<R: Runtime>(window: &tauri::Window<R>) -> bool {
+    let label = window.label();
+    let now = std::time::Instant::now();
+    if palette_map_pin::with_pins(|pins| pins.target(label, now)).is_none() {
+        return false;
+    }
+    let Some(position) = visible_toolset_physical_position(window) else {
+        return false;
+    };
+    let position = (position.x, position.y);
+    let Some(frame) = PalettePinFrame::read(window) else {
+        return false;
+    };
+    let decision = frame.judge(|layout| {
+        palette_map_pin::with_pins(|pins| pins.moved(label, position, layout, now))
+    });
+    match decision {
+        palette_map_pin::MovedDecision::Unpinned => false,
+        palette_map_pin::MovedDecision::AtPin => {
+            palette_frame_log(format_args!(
+                "map label={label} path=window-manager at={position:?} at-pin"
+            ));
+            false
+        }
+        palette_map_pin::MovedDecision::Reassert(pin) => {
+            let sent = utility_window::move_mapped(window, pin);
+            palette_frame_log(format_args!(
+                "map label={label} path=window-manager moved={position:?} -> {pin:?} \
+                 not-saved move-back={sent:?}"
+            ));
+            true
+        }
+        palette_map_pin::MovedDecision::Hold(pin) => {
+            palette_frame_log(format_args!(
+                "map label={label} path=window-manager moved={position:?} pin={pin:?} \
+                 not-saved move-back-exhausted"
+            ));
+            true
+        }
+        palette_map_pin::MovedDecision::Superseded => {
+            palette_frame_log(format_args!(
+                "map label={label} path=superseded moved={position:?} not-saved"
+            ));
+            true
+        }
+        palette_map_pin::MovedDecision::Moved => {
+            palette_frame_log(format_args!(
+                "map label={label} path=user-move moved={position:?} pin-ended"
+            ));
+            false
+        }
+        palette_map_pin::MovedDecision::Unreachable(pin) => {
+            palette_frame_log(format_args!(
+                "map label={label} path=window-manager moved={position:?} pin={pin:?} \
+                 pin-dropped=title-unreachable"
+            ));
+            false
+        }
+    }
+}
+
+/// Whether enough of a palette's grip rail (the close control at its top and the grip below it)
+/// lies on a monitor's work area for the user to grab it. Uses the same per-platform test as the
+/// content fit: points on macOS, virtual-desktop pixels elsewhere (Windows mixes monitor scales;
+/// Linux X11 reports pixels). `position` is the physical outer position to test, such as the one
+/// recorded before a hide; `None` reads the window's own.
+fn toolset_grip_rail_reachable<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    position: Option<(i32, i32)>,
+) -> bool {
+    let position = match position {
+        Some(position) => position,
+        None => match window.outer_position() {
+            Ok(position) => (position.x, position.y),
+            Err(_) => return false,
+        },
+    };
+    let Ok(scale) = window.scale_factor() else {
+        return false;
+    };
+    monitor_query::available_monitors(app)
+        .unwrap_or_default()
+        .iter()
+        .any(|monitor| {
+            #[cfg(target_os = "macos")]
+            {
+                monitor_logical_work_area(monitor).contains_grip_rail(
+                    f64::from(position.0) / scale,
+                    f64::from(position.1) / scale,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                toolset_grip_rail_in_physical_work_area(position, scale, monitor.work_area())
+            }
+        })
 }
 
 fn current_toolset_window_position<R: Runtime>(
@@ -12661,6 +14440,62 @@ fn find_menu_item_by_id<R: Runtime>(
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn the_native_menu_has_one_shortcut_set() {
+        assert_eq!(KeybindingScheme::default(), KeybindingScheme::ChemDraw);
+        assert_eq!(KeybindingScheme::ChemDraw.rulers(), "CmdOrCtrl+;");
+        assert_eq!(KeybindingScheme::ChemDraw.crosshairs(), "Alt+CmdOrCtrl+X");
+        // The View menu's zoom items keep the classic keys; no Cmd/Ctrl+=, - or 0 default.
+        assert_eq!(KeybindingScheme::ChemDraw.zoom_in(), "Shift+CmdOrCtrl+.");
+        assert_eq!(KeybindingScheme::ChemDraw.zoom_out(), "Shift+CmdOrCtrl+,");
+        for id in [
+            ZOOM_IN_COMMAND_ID,
+            ZOOM_OUT_COMMAND_ID,
+            ACTUAL_SIZE_COMMAND_ID,
+        ] {
+            assert!(is_routed_menu_command(id), "{id}");
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(KeybindingScheme::ChemDraw.export(), "Ctrl+Command+E");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(KeybindingScheme::ChemDraw.export(), "CmdOrCtrl+E");
+        // The set's id is the only one the webview's menu push and the tour protocol accept.
+        assert_eq!(
+            serde_json::to_value(KeybindingScheme::ChemDraw).unwrap(),
+            serde_json::json!("chemdraw")
+        );
+        assert!(
+            serde_json::from_value::<KeybindingScheme>(serde_json::json!("chemdraft")).is_err()
+        );
+    }
+
+    #[test]
+    fn desktop_preferences_load_any_stored_shortcut_set_id_unchanged() {
+        // A retired preset's id, an unknown id and the set's own id all load, so an old
+        // preferences.json never fails startup, and the webview's one-time move still sees the old
+        // id and the custom keys stored under it.
+        for id in ["chemdraft", "chemdraw", "vim"] {
+            let stored: DesktopPreferences = serde_json::from_value(serde_json::json!({
+                "shortcutScheme": id,
+                "shortcutOverrides": { id: { "commands": { "document.save": ["Mod+F9"] } } }
+            }))
+            .unwrap();
+            assert_eq!(
+                stored.shortcut_scheme,
+                Some(StoredShortcutSetId(id.to_owned()))
+            );
+            assert_eq!(
+                serde_json::to_value(&stored).unwrap(),
+                serde_json::json!({
+                    "shortcutScheme": id,
+                    "shortcutOverrides": { id: { "commands": { "document.save": ["Mod+F9"] } } }
+                })
+            );
+        }
+        let empty: DesktopPreferences = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty.shortcut_scheme, None);
+    }
 
     #[test]
     fn desktop_preferences_persist_shortcut_schemes_independently() {
@@ -13334,12 +15169,23 @@ mod tests {
 
     #[test]
     fn committed_sidecar_placeholders_are_never_runnable() {
-        let binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-            let placeholder = binaries.join(format!("avogadro3d-sidecar-{triple}"));
-            assert!(is_sidecar_placeholder(&placeholder), "{triple}");
-            assert!(!is_runnable_sidecar(&placeholder), "{triple}");
-        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let binaries = manifest.join("binaries");
+        let placeholder = binaries.join("avogadro3d-sidecar-aarch64-unknown-linux-gnu");
+        assert!(is_sidecar_placeholder(&placeholder));
+        assert!(!is_runnable_sidecar(&placeholder));
+        // The x86_64 Linux sidecar is a placeholder exactly until a maintainer commits the build
+        // pinned in scripts/engine3d-sidecar-linux.json.
+        let pin: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(manifest.join("../../../scripts/engine3d-sidecar-linux.json"))
+                .expect("Linux sidecar pin"),
+        )
+        .expect("Linux sidecar pin JSON");
+        let pending = pin["sha256"] == "PENDING-MAINTAINER-COMMIT";
+        let linux = binaries.join("avogadro3d-sidecar-x86_64-unknown-linux-gnu");
+        assert_eq!(is_sidecar_placeholder(&linux), pending);
+        // Windows also requires a PE image, which an ELF is not.
+        assert_eq!(is_runnable_sidecar(&linux), !pending && !cfg!(windows));
         for real in [
             "avogadro3d-sidecar-aarch64-apple-darwin",
             "avogadro3d-sidecar-x86_64-apple-darwin",
@@ -13360,27 +15206,34 @@ mod tests {
     }
 
     #[test]
-    fn palette_content_fit_recovers_the_title_strip_and_keeps_a_reachable_dragged_origin() {
+    fn palette_content_fit_recovers_the_grip_rail_and_keeps_a_reachable_dragged_origin() {
         let area = ScreenRect::new(0.0, 24.0, 950.0, 636.0);
         for scale in [1.0, 1.5, 2.0] {
             let physical = |(x, y): (f64, f64)| ((x * scale) as i32, (y * scale) as i32);
-            // In each case the body may be visible but the title does not have a usable strip.
+            // In each case the body may be visible but the grip rail (close control on top) is
+            // not on the work area.
             for origin in [
                 (286.0, -100.0),
                 (286.0, 0.0),
-                (904.0, 110.0),
+                (-100.0, 110.0),
+                (940.0, 110.0),
                 (310.0, 640.0),
             ] {
                 let fit = toolset_content_placement(physical(origin), (940.0, 200.0), scale, area);
                 assert_ne!(fit.position, physical(origin));
-                assert!(area.contains_title_strip(
+                assert!(area.contains_grip_rail(
                     f64::from(fit.position.0) / scale,
                     f64::from(fit.position.1) / scale,
-                    940.0,
-                    TOOLSET_TITLE_HEIGHT,
                 ));
             }
-            for origin in [(310.0, 110.0), (902.0, 638.0)] {
+            // A palette whose right part runs off the screen keeps its place while the rail is on
+            // it (904: only 46 of 940 points are on screen, all of them the rail and beyond).
+            for origin in [
+                (310.0, 110.0),
+                (902.0, 638.0),
+                (904.0, 110.0),
+                (936.0, 110.0),
+            ] {
                 let dragged = physical(origin);
                 let fit = toolset_content_placement(dragged, (940.0, 660.0), scale, area);
                 assert_eq!(fit.position, dragged);
@@ -13400,7 +15253,6 @@ mod tests {
         };
         let area = toolset_work_area_for_origin(
             origin,
-            500.0,
             &[(primary, primary), (secondary, secondary_work_area)],
         )
         .unwrap();
@@ -13501,32 +15353,264 @@ mod tests {
     }
 
     #[test]
-    fn palette_title_does_not_overlap_a_high_dpi_monitor_across_a_physical_gap() {
-        // The 200% display starts at x = 1920. The 160 px palette on the 100% display starts
-        // 200 physical pixels before that edge, leaving a 40 px gap.
+    fn a_squeezed_inspector_title_lands_below_the_main_toolbar_and_a_user_frame_is_kept() {
+        // B9: 1024x768 with a 44 px panel, Main 1024x85 at 0,135.
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (1024, 768),
+            },
+            scale: 1.0,
+            work_area: ScreenRect::new(0.0, 0.0, 1024.0, 724.0),
+        };
+        let monitors = [monitor];
+        let main = Some(ScreenRect::new(0.0, 135.0, 1024.0, 85.0));
+        let clamp = |origin: (i32, i32), size: (f64, f64), toolbar: Option<ScreenRect>| {
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical(origin, 1.0),
+                size,
+                true,
+                &monitors,
+                &monitors[0],
+                toolbar,
+            )
+        };
+
+        // The 1680 frame squeezed onto 1024: its clamped title (y 124) would sit inside Main, so
+        // it goes below Main and gives up height to stay inside the work area.
+        let (placement, adjusted) = clamp((900, 160), (520.0, 600.0), main);
+        assert!(adjusted);
+        assert_eq!(
+            (placement.position, placement.size),
+            ((504, 220), (520, 504))
+        );
+        // Without a Main toolbar the clamp is unchanged.
+        let (placement, adjusted) = clamp((900, 160), (520.0, 600.0), None);
+        assert!(adjusted);
+        assert_eq!(
+            (placement.position, placement.size),
+            ((504, 124), (520, 600))
+        );
+        // A frame that fits is the user's and is never moved, wherever it sits.
+        let (placement, adjusted) = clamp((100, 150), (300.0, 300.0), main);
+        assert!(!adjusted);
+        assert_eq!(
+            (placement.position, placement.size),
+            ((100, 150), (300, 300))
+        );
+    }
+
+    #[test]
+    fn palette_grip_rail_does_not_overlap_a_high_dpi_monitor_across_a_physical_gap() {
+        // The 200% display starts at x = 1920. A 100% palette's 14 px rail must lie wholly on it.
         let high_dpi_work_area = tauri::PhysicalRect {
             position: tauri::PhysicalPosition::new(1920, 0),
             size: tauri::PhysicalSize::new(3840, 2080),
         };
-        assert!(!toolset_title_in_physical_work_area(
+        // 200 px before the edge: most of a wide palette may be on the display, never the rail.
+        assert!(!toolset_grip_rail_in_physical_work_area(
             (1720, 100),
-            160.0,
             1.0,
             &high_dpi_work_area,
         ));
-        assert!(toolset_title_in_physical_work_area(
-            (1808, 100),
-            160.0,
+        assert!(!toolset_grip_rail_in_physical_work_area(
+            (1919, 100),
             1.0,
             &high_dpi_work_area,
         ));
-        // At 200%, a 22-point title needs 44 physical pixels below the top edge.
-        assert!(!toolset_title_in_physical_work_area(
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (1920, 100),
+            1.0,
+            &high_dpi_work_area,
+        ));
+        // At 200% the rail's reach (close control and first grip dots, 22 points) needs 44
+        // physical pixels above the bottom edge, and its 14 points need 28 before the right edge.
+        assert!(!toolset_grip_rail_in_physical_work_area(
             (1920, 2040),
-            160.0,
             2.0,
             &high_dpi_work_area,
         ));
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (1920, 2036),
+            2.0,
+            &high_dpi_work_area,
+        ));
+        assert!(toolset_grip_rail_in_physical_work_area(
+            (5732, 100),
+            2.0,
+            &high_dpi_work_area,
+        ));
+        assert!(!toolset_grip_rail_in_physical_work_area(
+            (5733, 100),
+            2.0,
+            &high_dpi_work_area,
+        ));
+    }
+
+    #[test]
+    fn a_palette_saved_with_its_grip_rail_off_the_left_edge_moves_on_screen() {
+        let bounds = ScreenRect::new(0.0, 0.0, 1440.0, 900.0);
+        let area = ScreenRect::new(0.0, 24.0, 1440.0, 876.0);
+        let saved = ToolsetWindowPosition {
+            x: -100.0,
+            y: 200.0,
+        };
+        // 200 of the 300 points are on screen, which a title row would have accepted (analysis
+        // panels still use that rule), but the rail and its close control (x -100..-86) are not.
+        assert!(area.contains_title_strip(saved.x, saved.y, 300.0, TOOLSET_TITLE_HEIGHT));
+        assert!(!area.contains_grip_rail(saved.x, saved.y));
+        // No work area can explain the origin, so the caller falls back to the primary.
+        assert_eq!(toolset_work_area_for_origin(saved, &[(bounds, area)]), None);
+        let (position, width, height) =
+            toolset_frame_in_work_area(saved, (300.0, 60.0), false, area);
+        assert_eq!(
+            (position.x, position.y, width, height),
+            (0.0, 200.0, 300.0, 60.0)
+        );
+        assert!(area.contains_grip_rail(position.x, position.y));
+        // The content fit moves it too, at every scale.
+        for scale in [1.0, 1.5, 2.0] {
+            let origin = ((saved.x * scale) as i32, (saved.y * scale) as i32);
+            let fit = toolset_content_placement(origin, (300.0, 60.0), scale, area);
+            assert_eq!(fit.position, (0, (200.0 * scale) as i32));
+        }
+        // And so does the Windows clamp in virtual-desktop pixels.
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (1440, 900),
+            },
+            scale: 1.0,
+            work_area: area,
+        };
+        let (placement, adjusted) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((-100, 200), 1.0),
+            (300.0, 60.0),
+            false,
+            std::slice::from_ref(&monitor),
+            &monitor,
+            None,
+        );
+        assert!(adjusted);
+        assert_eq!(placement.position, (0, 200));
+    }
+
+    #[test]
+    fn a_palette_whose_right_part_is_off_screen_keeps_its_place_while_its_rail_is_visible() {
+        let bounds = ScreenRect::new(0.0, 0.0, 1440.0, 900.0);
+        let area = ScreenRect::new(0.0, 24.0, 1440.0, 876.0);
+        // Only the rail and 26 points of tools are on screen; the rest runs past the right edge.
+        for x in [1400.0, 1426.0, 0.0] {
+            let saved = ToolsetWindowPosition { x, y: 200.0 };
+            assert!(area.contains_grip_rail(saved.x, saved.y));
+            assert_eq!(
+                toolset_work_area_for_origin(saved, &[(bounds, area)]),
+                Some(area)
+            );
+            let (position, _, _) = toolset_frame_in_work_area(saved, (300.0, 60.0), false, area);
+            assert_eq!((position.x, position.y), (x, 200.0));
+        }
+        // One point further and the rail's right edge leaves the screen.
+        assert!(!area.contains_grip_rail(1427.0, 200.0));
+        let (position, _, _) = toolset_frame_in_work_area(
+            ToolsetWindowPosition {
+                x: 1427.0,
+                y: 200.0,
+            },
+            (300.0, 60.0),
+            false,
+            area,
+        );
+        assert_eq!((position.x, position.y), (1140.0, 200.0));
+        let monitor = ToolsetMonitor {
+            identity: panel_window_frame::MonitorIdentity {
+                name: None,
+                position: (0, 0),
+                size: (1440, 900),
+            },
+            scale: 1.0,
+            work_area: area,
+        };
+        let (placement, adjusted) = clamp_toolset_frame_in_physical_space_clear_of(
+            ToolsetFrameOrigin::Physical((1400, 200), 1.0),
+            (300.0, 60.0),
+            false,
+            std::slice::from_ref(&monitor),
+            &monitor,
+            None,
+        );
+        assert!(!adjusted);
+        assert_eq!(placement.position, (1400, 200));
+    }
+
+    #[test]
+    fn a_palette_grip_rail_is_judged_at_its_monitor_scale_across_mixed_displays() {
+        // A 100% primary and a 200% secondary to its right (2560x1500 pixels, 1280x750 points
+        // with a 720-point work area).
+        let monitors = [
+            ToolsetMonitor {
+                identity: panel_window_frame::MonitorIdentity {
+                    name: None,
+                    position: (0, 0),
+                    size: (1920, 1080),
+                },
+                scale: 1.0,
+                work_area: ScreenRect::new(0.0, 0.0, 1920.0, 1080.0),
+            },
+            ToolsetMonitor {
+                identity: panel_window_frame::MonitorIdentity {
+                    name: None,
+                    position: (1920, 0),
+                    size: (2560, 1500),
+                },
+                scale: 2.0,
+                work_area: ScreenRect::new(0.0, 0.0, 1280.0, 720.0),
+            },
+        ];
+        let clamp = |origin: (i32, i32), scale: f64| {
+            clamp_toolset_frame_in_physical_space_clear_of(
+                ToolsetFrameOrigin::Physical(origin, scale),
+                (300.0, 60.0),
+                false,
+                &monitors,
+                &monitors[0],
+                None,
+            )
+        };
+        // On the 200% display the rail is 28 pixels: at 1240 points its rail (to 1254) is on
+        // the 1280-point work area while most of the 300-point palette is past the edge.
+        let (placement, adjusted) = clamp((1920 + 2480, 200), 2.0);
+        assert!(!adjusted);
+        assert_eq!(placement.position, (4400, 200));
+        // At 1275 points the rail would end at 1289: moved back so the whole palette fits.
+        let (placement, adjusted) = clamp((1920 + 2550, 200), 2.0);
+        assert!(adjusted);
+        assert_eq!(placement.position, (1920 + 2 * 980, 200));
+        // A 100% palette straddling the seam has its rail on neither display.
+        let physical_area = |monitor: &ToolsetMonitor| tauri::PhysicalRect {
+            position: tauri::PhysicalPosition::new(
+                monitor.identity.position.0 + (monitor.work_area.x * monitor.scale) as i32,
+                monitor.identity.position.1 + (monitor.work_area.y * monitor.scale) as i32,
+            ),
+            size: tauri::PhysicalSize::new(
+                (monitor.work_area.width * monitor.scale) as u32,
+                (monitor.work_area.height * monitor.scale) as u32,
+            ),
+        };
+        let areas = monitors.iter().map(physical_area).collect::<Vec<_>>();
+        let reachable = |position: (i32, i32), scale: f64| {
+            areas
+                .iter()
+                .any(|area| toolset_grip_rail_in_physical_work_area(position, scale, area))
+        };
+        assert!(!reachable((1910, 200), 1.0));
+        assert!(reachable((1906, 200), 1.0));
+        assert!(reachable((1920, 200), 1.0));
+        // A 200% palette's rail needs 28 pixels on the 100% display, a 100% palette's only 14.
+        assert!(!reachable((1900, 200), 2.0));
+        assert!(reachable((1900, 200), 1.0));
     }
 
     #[test]
@@ -15477,6 +17561,88 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_tool_choices_are_credited_to_the_sending_windows_own_toolbar() {
+        // A plugin toolbar claiming a core toolbar's control: the toolset in the payload is ignored
+        // and the choice is credited to the toolset Rust recorded for the plugin's window.
+        let forged: ToolbarToolChoiceClaim = serde_json::from_value(serde_json::json!({
+            "toolsetId": "core.structure",
+            "itemId": "tool.bond",
+            "flyoutId": "bond-tools"
+        }))
+        .expect("claim");
+        let choice = verified_toolbar_tool_choice(
+            ToolbarToolChoiceSender::Palette("plugin.fixture"),
+            "tool.dashedBond",
+            forged,
+        );
+        expect_eq("plugin.fixture", choice.toolset_id.as_str());
+        expect_eq(Some("tool.bond"), choice.item_id.as_deref());
+
+        // A popover speaks for the dropdown of its verified opening, whatever the claim says.
+        let opening = ToolsetFlyoutOpening {
+            toolset_id: "plugin.fixture".into(),
+            flyout_id: "fixture-tools".into(),
+            opened_at: 1.0,
+            generation: Some(1),
+            bond_stereo_session_id: None,
+        };
+        let choice = verified_toolbar_tool_choice(
+            ToolbarToolChoiceSender::Flyout(&opening),
+            "tool.wedgeBond",
+            ToolbarToolChoiceClaim {
+                item_id: Some("tool.bond".into()),
+                flyout_id: Some("bond-tools".into()),
+            },
+        );
+        expect_eq(
+            &ToolbarToolChoice {
+                toolset_id: "plugin.fixture".into(),
+                command_id: "tool.wedgeBond".into(),
+                item_id: None,
+                flyout_id: Some("fixture-tools".into()),
+            },
+            &choice,
+        );
+        // The DOM payload the toolbars read: camelCase, no nulls for missing controls.
+        expect_eq(
+            serde_json::json!({
+                "toolsetId": "plugin.fixture",
+                "commandId": "tool.wedgeBond",
+                "flyoutId": "fixture-tools"
+            }),
+            serde_json::to_value(&choice).expect("payload"),
+        );
+    }
+
+    #[test]
+    fn toolbar_tool_choices_reach_every_toolbar_window_but_the_sender() {
+        let palettes = [
+            "toolset-core-main".to_string(),
+            "toolset-core-structure".to_string(),
+            "toolset-plugin-fixture".to_string(),
+        ];
+        // An inline choice is never echoed back to the palette it was made in.
+        expect_eq(
+            vec![
+                MAIN_WINDOW_LABEL.to_string(),
+                "toolset-core-main".to_string(),
+                "toolset-plugin-fixture".to_string(),
+            ],
+            toolbar_tool_choice_targets("toolset-core-structure", &palettes),
+        );
+        // A flyout's choice reaches every palette, its owner included.
+        expect_eq(
+            vec![
+                MAIN_WINDOW_LABEL.to_string(),
+                "toolset-core-main".to_string(),
+                "toolset-core-structure".to_string(),
+                "toolset-plugin-fixture".to_string(),
+            ],
+            toolbar_tool_choice_targets("toolset-popover-core-main", &palettes),
+        );
+    }
+
+    #[test]
     fn toolset_window_labels_are_stable_and_sanitized() {
         expect_eq("toolset-core-main", &toolset_window_label("core.main"));
         expect_eq(
@@ -15486,12 +17652,32 @@ mod tests {
     }
 
     #[test]
+    fn toolset_popovers_stack_above_the_palette_that_opened_them() {
+        let open = ["main", "toolset-core-main", "toolset-plugin-my-tools"];
+        let exists = |label: &str| open.contains(&label);
+        expect_eq(
+            "toolset-core-main",
+            &toolset_popover_owner_label("core.main", exists),
+        );
+        // The palette label's sanitizing, not the popover label's dot-only replacement.
+        expect_eq(
+            "toolset-plugin-my-tools",
+            &toolset_popover_owner_label("plugin.my_tools", exists),
+        );
+        // The canvas's E/Z popover has no palette; a closed palette's popover falls back too.
+        expect_eq(
+            MAIN_WINDOW_LABEL,
+            &toolset_popover_owner_label("core.bondStereo", exists),
+        );
+        expect_eq(
+            MAIN_WINDOW_LABEL,
+            &toolset_popover_owner_label("core.arrows", exists),
+        );
+    }
+
+    #[test]
     fn only_scrolling_toolsets_allow_user_resize() {
-        for id in [
-            "core.molecularInspector",
-            "core.drawnStructureSettings",
-            "core.ringInspector",
-        ] {
+        for id in ["core.molecularInspector", "core.drawnStructureSettings"] {
             assert!(toolset_is_resizable(id), "{id}");
         }
         for id in [
@@ -15504,6 +17690,7 @@ mod tests {
             "core.layout",
             "core.style",
             "core.text",
+            "core.ringInspector",
             "plugin.fixture",
             "user.fixture",
         ] {
@@ -15516,8 +17703,11 @@ mod tests {
         let state: PersistedToolsetState =
             serde_json::from_str(r#"{"x":-125.0,"y":275.0,"width":413.0,"height":317.0}"#).unwrap();
         for (id, expected) in [
+            ("core.main", None),
             ("core.layout", None),
+            ("core.ringInspector", None),
             ("core.molecularInspector", Some((413.0, 317.0))),
+            ("core.drawnStructureSettings", Some((413.0, 317.0))),
         ] {
             let position = state.position().unwrap();
             assert_eq!((position.x, position.y), (-125.0, 275.0));
@@ -15540,21 +17730,22 @@ mod tests {
     }
 
     #[test]
-    fn palette_wider_than_the_work_area_is_capped_only_on_linux() {
-        // Linux VM report B3: a 1311-px Main toolbar on a 1280-px screen ran off the right edge.
+    fn palette_wider_than_the_work_area_keeps_its_natural_width_on_every_platform() {
+        // Owner decision for 1.2.3: a fixed toolbar is never shrunk, wrapped or given a scrollbar.
+        // A 1311-px Main toolbar on a 1280-px work area keeps its width and position, runs off the
+        // right edge, and the user drags it to reach the rest (Linux VM report B3).
         let area = ScreenRect::new(0.0, 32.0, 1280.0, 768.0);
-        for scale in [1.0, 2.0] {
+        for scale in [1.0, 1.5, 2.0] {
             let physical = |(x, y): (f64, f64)| ((x * scale) as i32, (y * scale) as i32);
             let origin = physical((88.0, 154.0));
             let fit = toolset_content_placement(origin, (1311.0, 85.0), scale, area);
-            let size = ((1311.0 * scale) as u32, (85.0 * scale) as u32);
-            if cfg!(target_os = "linux") {
-                assert_eq!(fit.size, ((1280.0 * scale) as u32, size.1));
-                assert_eq!(fit.position, physical((0.0, 154.0)));
-            } else {
-                assert_eq!(fit.size, size);
-                assert_eq!(fit.position, origin);
-            }
+            let size = ((1311.0 * scale).ceil() as u32, (85.0 * scale).ceil() as u32);
+            assert_eq!(fit.size, size);
+            assert_eq!(fit.position, origin);
+            // About 1400 px, the Main toolbar with the zoom widget: still its natural width.
+            let fit = toolset_content_placement(origin, (1400.0, 85.0), scale, area);
+            assert_eq!(fit.size, ((1400.0 * scale) as u32, size.1));
+            assert_eq!(fit.position, origin);
             // A palette that fits keeps its frame on every platform.
             let fit = toolset_content_placement(origin, (1180.0, 85.0), scale, area);
             assert_eq!(fit.size, ((1180.0 * scale) as u32, size.1));
@@ -15563,24 +17754,61 @@ mod tests {
     }
 
     #[test]
-    fn linux_window_menu_items_act_on_the_document_window() {
-        let ids = [
-            LINUX_MINIMIZE_MENU_ID,
-            LINUX_TOGGLE_MAXIMIZE_MENU_ID,
+    fn content_fit_extents_round_up_to_cover_the_content() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for logical in 1..=2000 {
+                let logical = f64::from(logical);
+                let physical = physical_extent_covering(logical, scale);
+                // Never short of the content, and never a whole pixel over it.
+                assert!(
+                    f64::from(physical) / scale + 1e-9 >= logical,
+                    "{logical} at {scale}"
+                );
+                assert!(
+                    f64::from(physical) < logical * scale + 1.0,
+                    "{logical} at {scale}"
+                );
+            }
+        }
+        // 81 CSS px at 1.25 is 101.25 px: nearest gives 101 (80.8 CSS px), covering gives 102.
+        assert_eq!(physical_extent_covering(81.0, 1.25), 102);
+        // A product a hair under a whole number is not pushed up a pixel.
+        assert_eq!(physical_extent_covering(1243.0 + 1.0 / 3.0, 1.5), 1865);
+        assert_eq!(physical_extent_covering(0.0, 1.5), 0);
+        assert_eq!(physical_extent_covering(f64::NAN, 1.5), 0);
+        // GTK units: 1966 px at GTK scale 3 needs 656 units (655 would cover only 1965 px).
+        assert_eq!(logical_extent_covering(1966, 3.0), 656);
+        assert_eq!(logical_extent_covering(1966, 2.0), 983);
+        assert_eq!(logical_extent_covering(1967, 1.0), 1967);
+    }
+
+    #[test]
+    fn linux_window_menu_items_route_as_registry_commands() {
+        let menu_ids = [
+            WINDOW_MINIMIZE_COMMAND_ID,
+            WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID,
             LINUX_CLOSE_WINDOW_FILE_MENU_ID,
-            LINUX_CLOSE_WINDOW_WINDOW_MENU_ID,
+            WINDOW_CLOSE_COMMAND_ID,
         ];
         assert_eq!(
-            ids.map(linux_window_menu_action),
+            menu_ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            menu_ids.len(),
+            "muda menu ids must be unique"
+        );
+        assert_eq!(
+            menu_ids.map(linux_menu_command_id),
             [
-                Some(LinuxWindowMenuAction::Minimize),
-                Some(LinuxWindowMenuAction::ToggleMaximize),
-                Some(LinuxWindowMenuAction::Close),
-                Some(LinuxWindowMenuAction::Close),
+                WINDOW_MINIMIZE_COMMAND_ID,
+                WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID,
+                WINDOW_CLOSE_COMMAND_ID,
+                WINDOW_CLOSE_COMMAND_ID,
             ]
         );
         assert_eq!(
-            ids.map(linux_window_menu_title),
+            menu_ids.map(linux_window_menu_title),
             [
                 "Minimize",
                 "Maximize / Restore",
@@ -15589,14 +17817,44 @@ mod tests {
             ]
         );
         assert_eq!(
-            ids.iter().collect::<std::collections::HashSet<_>>().len(),
-            ids.len()
+            linux_menu_command_id("document.closeTab"),
+            "document.closeTab"
         );
-        for id in ids {
-            // Handled natively, never sent to the webview's command dispatcher.
-            assert!(!is_routed_menu_command(id));
+        for command_id in LINUX_WINDOW_COMMAND_IDS {
+            // Routed to the webview's command registry on Linux only; macOS and Windows show the
+            // predefined OS items, which never reach the dispatcher.
+            assert_eq!(
+                is_routed_menu_command(command_id),
+                cfg!(target_os = "linux"),
+                "{command_id}"
+            );
+            assert!(!MENU_COMMAND_IDS.contains(command_id));
         }
-        assert_eq!(linux_window_menu_action("document.closeTab"), None);
+        assert!(!is_routed_menu_command(LINUX_CLOSE_WINDOW_FILE_MENU_ID));
+
+        // The command's native half: its event payload names the command it runs.
+        assert_eq!(
+            [
+                r#"{"commandId":"window.minimize"}"#,
+                r#"{"commandId":"window.toggleMaximize"}"#,
+                r#"{"commandId":"window.close"}"#,
+            ]
+            .map(linux_window_action_request),
+            [
+                Some(LinuxWindowMenuAction::Minimize),
+                Some(LinuxWindowMenuAction::ToggleMaximize),
+                Some(LinuxWindowMenuAction::Close),
+            ]
+        );
+        for payload in [
+            r#"{"commandId":"window.close.fileMenu"}"#,
+            r#"{"commandId":"document.closeTab"}"#,
+            r#"{"action":"minimize"}"#,
+            "not json",
+        ] {
+            assert_eq!(linux_window_action_request(payload), None, "{payload}");
+        }
+        assert_eq!(WINDOW_ACTION_EVENT, "chemdraft://window-action");
 
         // muda drops the predefined items from GTK menus, so Linux must build its own.
         let source = include_str!("lib.rs");
@@ -15611,9 +17869,9 @@ mod tests {
             "#[cfg(not(target_os = \"linux\"))]\n                    &PredefinedMenuItem::minimize",
             "#[cfg(not(target_os = \"linux\"))]\n                    &PredefinedMenuItem::maximize",
             "#[cfg(windows)]\n                    &PredefinedMenuItem::close_window",
-            "&linux_window_menu_item(app, LINUX_MINIMIZE_MENU_ID)?",
-            "&linux_window_menu_item(app, LINUX_TOGGLE_MAXIMIZE_MENU_ID)?",
-            "&linux_window_menu_item(app, LINUX_CLOSE_WINDOW_WINDOW_MENU_ID)?",
+            "&linux_window_menu_item(app, WINDOW_MINIMIZE_COMMAND_ID)?",
+            "&linux_window_menu_item(app, WINDOW_TOGGLE_MAXIMIZE_COMMAND_ID)?",
+            "&linux_window_menu_item(app, WINDOW_CLOSE_COMMAND_ID)?",
         ] {
             assert!(menu.contains(item), "Window menu lacks {item}");
         }
@@ -15625,10 +17883,13 @@ mod tests {
             .split(".on_window_event(")
             .next()
             .unwrap();
+        // No native shortcut: the Linux items take the same routed path as every other menu item.
         assert!(dispatch.contains(
-            "if let Some(action) = linux_window_menu_action(command_id) {\n                \
-             run_linux_window_menu_action(app, action);\n                return;"
+            "#[cfg(target_os = \"linux\")]\n            let command_id = linux_menu_command_id(command_id);"
         ));
+        assert!(!dispatch.contains("run_linux_window_menu_action"));
+        assert!(source
+            .contains("#[cfg(target_os = \"linux\")]\n    listen_for_linux_window_actions(app);"));
     }
 
     #[test]
@@ -15758,6 +18019,22 @@ mod tests {
     #[test]
     fn toolset_windows_do_not_take_focus_from_document_window() {
         expect_false(toolset_window_focusable());
+    }
+
+    #[test]
+    fn tooltip_show_applies_only_a_complete_positive_size() {
+        assert_eq!(
+            tooltip_content_size(Some(105.0), Some(22.0)),
+            Some((105.0, 22.0))
+        );
+        // macOS and Windows pass no size; the webview already sized the window.
+        assert_eq!(tooltip_content_size(None, None), None);
+        assert_eq!(tooltip_content_size(Some(105.0), None), None);
+        assert_eq!(tooltip_content_size(None, Some(22.0)), None);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(tooltip_content_size(Some(bad), Some(22.0)), None);
+            assert_eq!(tooltip_content_size(Some(105.0), Some(bad)), None);
+        }
     }
 
     #[test]
@@ -16514,6 +18791,33 @@ mod tests {
     }
 
     #[test]
+    fn interactive3d_menu_item_is_omitted_without_a_runnable_sidecar() {
+        // Built only when the sidecar can run: never a permanently disabled item (AGENTS.md §10).
+        let source = include_str!("lib.rs");
+        let structure = source
+            .split("let structure_menu = Submenu::with_id_and_items(")
+            .nth(1)
+            .unwrap()
+            .split("let structure_plugin_items")
+            .next()
+            .unwrap();
+        let gated = structure
+            .split("if interactive3d_menu_item_shown() {")
+            .nth(1)
+            .expect("the Interactive 3D item is gated on the sidecar");
+        assert!(gated.contains("STRUCTURE_INTERACTIVE3D_COMMAND_ID,"));
+        assert_eq!(
+            structure
+                .matches("STRUCTURE_INTERACTIVE3D_COMMAND_ID")
+                .count(),
+            1
+        );
+        assert!(!structure.contains("\"structure.openInteractive3d\""));
+        let status = engine3d_sidecar_status_from(Some("/definitely/not/a/sidecar".to_owned()));
+        assert_eq!(status.available, status.source != "missing");
+    }
+
+    #[test]
     fn layout_menu_commands_are_routed() {
         expect_true(is_routed_menu_command("layout.group"));
         expect_true(is_routed_menu_command("layout.ungroup"));
@@ -16558,6 +18862,245 @@ mod tests {
     }
 
     #[test]
+    fn restoring_after_a_dialog_keeps_the_inspector_full_frame_fit() {
+        // Resizable inspectors are fitted whole, whatever their title strip does; the title is
+        // not even measured.
+        for fitted in [false, true] {
+            expect_true(restore_refits_toolset(true, fitted, || {
+                panic!("an inspector's title strip is never measured")
+            }));
+        }
+        // A palette the user left partly off-screen keeps its place while its grip rail is
+        // reachable.
+        expect_false(restore_refits_toolset(false, false, || true));
+        expect_true(restore_refits_toolset(false, false, || false));
+        // A frame ChemDraft fitted earlier still recovers.
+        expect_true(restore_refits_toolset(false, true, || true));
+        expect_true(toolset_is_resizable("core.molecularInspector"));
+    }
+
+    #[test]
+    fn palette_diagnostics_need_the_switch_set_to_one() {
+        expect_true(palette_focus_log_value_enabled(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            expect_false(palette_focus_log_value_enabled(value));
+        }
+        // Read at run time, on every platform, so a release build honors it.
+        let source = include_str!("lib.rs");
+        let start = source.find("const PALETTE_FOCUS_LOG_ENV_VAR").unwrap();
+        let start = source[..start].rfind("\n\n").unwrap();
+        let end = source.find("fn palette_focus_log_value_enabled(").unwrap();
+        let gate = &source[start..end];
+        expect_true(gate.contains("fn palette_focus_env_log_enabled()"));
+        expect_false(gate.contains("#[cfg("));
+        expect_false(gate.contains("debug_assertions"));
+    }
+
+    #[test]
+    fn a_palette_is_pinned_before_every_show_that_maps_it_again() {
+        let source = include_str!("lib.rs");
+        let body = |signature: &str| {
+            let start = source.find(signature).unwrap();
+            let rest = &source[start..];
+            &rest[..rest.find("\n}\n").unwrap()]
+        };
+        // After a dialog: decided from the frame recorded before the hide, pinned before the show.
+        let restore = body("fn restore_utility_labels<");
+        let hidden = restore.find(".hidden_position(&label)").unwrap();
+        let pin = restore.find("pin_palette_for_map(").unwrap();
+        let show = restore
+            .find("restore_utility_in_document_group(&window)")
+            .unwrap();
+        expect_true(hidden < restore.find("toolset_grip_rail_reachable(").unwrap());
+        expect_true(pin < show);
+        // A palette shown again at its pin's clamp is moved back without waiting for a Moved event.
+        expect_true(
+            show < restore
+                .find("correct_pinned_palette_after_map(&window")
+                .unwrap(),
+        );
+        let suspend = body("async fn suspend_toolset_windows(");
+        expect_true(suspend.find(".hiding_at(").unwrap() < suspend.find("window.hide()").unwrap());
+        // A palette still pinned is remembered, and saved on close, at its pin, not at the clamp.
+        expect_true(
+            suspend.find("palette_position_to_keep(").unwrap()
+                < suspend.find(".hiding_at(").unwrap(),
+        );
+        let close = body("fn close_toolset_window(");
+        expect_true(
+            close.find("palette_position_to_keep_at(").unwrap()
+                < close.find("persist_toolset_position(").unwrap(),
+        );
+        // The close hands the saved position to the pins for a reopen of the same window.
+        expect_true(
+            close.find("persist_toolset_position(").unwrap() < close.find("pins.close(").unwrap(),
+        );
+        // Re-opened from View ▸ Toolbars: pinned from the position saved at a pinned close (read
+        // before the recovery moves the frame), and moved back at once if shown at its clamp.
+        let ensure = body("fn ensure_toolset_window<");
+        let reopen = &ensure[..ensure.find("builder.build()").unwrap()];
+        let reopen_at = reopen.find("closed_pin_for_map(&window)").unwrap();
+        let reopen_pin = reopen.find("pin_palette_for_map(").unwrap();
+        let reopen_show = reopen.find("window.show()").unwrap();
+        expect_true(reopen_at < reopen.find("recover_offscreen_toolset_window(").unwrap());
+        expect_true(reopen_at < reopen_pin);
+        expect_true(reopen_pin < reopen_show);
+        expect_true(
+            reopen_show
+                < reopen
+                    .find("correct_pinned_palette_after_map(&window")
+                    .unwrap(),
+        );
+        // The window manager's placement is caught before the suspension gate drops the event.
+        let handler = &source[source
+            .find("// Linux X11: a window manager placing")
+            .unwrap()..];
+        expect_true(
+            handler.find("palette_moved_by_map(window)").unwrap()
+                < handler.find("if utility_windows_suspended()").unwrap(),
+        );
+        // A destroyed palette's pin goes with it, even while a dialog suspends the palettes.
+        expect_true(
+            handler.find("pins.forget(window.label())").unwrap()
+                < handler.find("if utility_windows_suspended()").unwrap(),
+        );
+    }
+
+    #[test]
+    fn closing_a_palette_hides_only_the_tooltip_shown_for_it() {
+        expect_true(toolset_tooltip_owned_by(Some("core.art"), "core.art"));
+        // Palette B's tooltip under the pointer survives palette A's close.
+        expect_false(toolset_tooltip_owned_by(Some("core.rings"), "core.art"));
+        // A hidden tooltip has no owner, so there is nothing to hide.
+        expect_false(toolset_tooltip_owned_by(None, "core.art"));
+    }
+
+    #[test]
+    fn a_pending_tooltip_reveal_cannot_show_for_a_closed_or_hidden_palette() {
+        let mut asked = Vec::new();
+        expect_true(toolset_tooltip_reveal_allowed(Some("core.art"), |id| {
+            asked.push(id.to_owned());
+            Some(true)
+        }));
+        assert_eq!(asked, ["core.art"]);
+        // Closed (hidden) after the reveal was requested, or its window is already gone.
+        expect_false(toolset_tooltip_reveal_allowed(Some("core.art"), |_| {
+            Some(false)
+        }));
+        expect_false(toolset_tooltip_reveal_allowed(Some("core.art"), |_| None));
+        // A reveal that names no palette keeps the old behavior and queries nothing.
+        expect_true(toolset_tooltip_reveal_allowed(None, |_| unreachable!()));
+        // Wiring: the show checks its source after the popover guard and before any placement,
+        // on every platform, and records the owner only once the tooltip is shown.
+        let source = include_str!("lib.rs");
+        let start = source.find("fn show_toolset_tooltip_window(").unwrap();
+        let show = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let guard = show.find("toolset_tooltip_reveal_allowed(").unwrap();
+        expect_true(show.find("toolset_tooltip_suppressed(").unwrap() < guard);
+        expect_true(guard < show.find("set_window_global_logical_position").unwrap());
+        expect_true(guard < show.find("#[cfg(").unwrap());
+        let owner = show.find("*TOOLSET_TOOLTIP_OWNER").unwrap();
+        expect_true(show.find("window.show()").unwrap() < owner);
+        expect_true(show.find("orderFront(None)").unwrap() < owner);
+    }
+
+    #[test]
+    fn a_hidden_tooltip_is_not_restored_when_a_dialog_ends() {
+        let mut state = utility_suspension::UtilitySuspension::default();
+        state.begin(
+            [
+                ("toolset-core-art".into(), true, false, false),
+                (TOOLSET_TOOLTIP_WINDOW_LABEL.into(), true, false, false),
+            ],
+            None,
+        );
+        expect_true(state.needs_restore(TOOLSET_TOOLTIP_WINDOW_LABEL));
+        // What hide_toolset_tooltip does while the dialog is up (the pointer left, or the palette
+        // hid its tooltip): the palette still comes back, the tooltip does not.
+        state.closed(TOOLSET_TOOLTIP_WINDOW_LABEL);
+        assert_eq!(
+            state.release(false),
+            Some(vec!["toolset-core-art".to_string()])
+        );
+        // Every hide drops the restore entry and the owner before hiding the window.
+        let source = include_str!("lib.rs");
+        let start = source.find("fn hide_toolset_tooltip<R: Runtime>(").unwrap();
+        let hide = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let window = hide.find("window.hide()").unwrap();
+        expect_true(hide.find(".closed(TOOLSET_TOOLTIP_WINDOW_LABEL)").unwrap() < window);
+        expect_true(hide.find(".take()").unwrap() < window);
+        expect_false(hide.contains("#[cfg("));
+    }
+
+    #[test]
+    fn the_shared_tooltip_hides_when_its_palette_closes_or_the_pointer_leaves() {
+        let source = include_str!("lib.rs");
+        let body = |signature: &str| {
+            let start = source.find(signature).unwrap();
+            let rest = &source[start..];
+            &rest[..rest.find("\n}\n").unwrap()]
+        };
+        // Closing a palette hides the tooltip on every platform, but only once the close proceeds
+        // (past the suspension gate and the closed mark) and only when the tooltip is this
+        // palette's: another palette's tooltip under the pointer stays.
+        let close = body("fn close_toolset_window(");
+        let hide = close.find("hide_toolset_tooltip(&app)").unwrap();
+        expect_true(close.find("if utility_windows_suspended()").unwrap() < hide);
+        expect_true(
+            close
+                .find("mark_toolset_window_closed(&app, &toolset_id)?")
+                .unwrap()
+                < hide,
+        );
+        let owned = close
+            .find("let owns_tooltip = toolset_tooltip_owned_by(")
+            .unwrap();
+        expect_true(owned < hide);
+        expect_true(close[owned..hide].contains("TOOLSET_TOOLTIP_OWNER"));
+        expect_true(close[owned..hide].contains("if owns_tooltip {"));
+        expect_false(close[..hide].contains("#[cfg("));
+        // macOS: the pointer feed's leave hides the native tooltip before telling the palette,
+        // mirroring the Linux native leave (install_toolset_pointer_leave).
+        let feed = body("fn start_palette_pointer_feed(app: tauri::AppHandle)");
+        let leave = &feed[feed.find("fn emit_leave(").unwrap()..];
+        let leave = &leave[..leave.find("\n    }\n").unwrap()];
+        expect_true(
+            leave.find("hide_toolset_tooltip(app)").unwrap()
+                < leave.find("PALETTE_POINTER_LEAVE_EVENT").unwrap(),
+        );
+        let linux = body("fn install_toolset_pointer_leave<");
+        expect_true(
+            linux.find("hide_toolset_tooltip(&app)").unwrap()
+                < linux.find("PALETTE_POINTER_LEAVE_EVENT").unwrap(),
+        );
+    }
+
+    #[test]
+    fn agent_bridge_check_survives_an_argument_that_is_not_unicode() {
+        // A Linux file name is bytes; Windows command lines can hold an unpaired surrogate.
+        // Neither may panic the launch, and the flag is still found beside them.
+        #[cfg(unix)]
+        let odd = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.cdxml").to_os_string()
+        };
+        #[cfg(windows)]
+        let odd = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x63, 0xD800, 0x2E])
+        };
+        let flag = std::ffi::OsString::from(AGENT_BRIDGE_CLI_ARG);
+
+        let status =
+            agent_bridge_status_from(None, [std::ffi::OsString::from("ChemDraft"), odd.clone()]);
+        expect_false(status.enabled);
+
+        let status = agent_bridge_status_from(None, [odd, flag]);
+        expect_true(status.enabled);
+        expect_eq("argument", status.source.as_str());
+    }
+
+    #[test]
     fn engine3d_sidecar_status_tracks_env_override_without_running_shell() {
         // Windows accepts only a real PE image as the sidecar (see is_runnable_sidecar); the running
         // test binary is one, and it is never written or removed here.
@@ -16565,9 +19108,27 @@ mod tests {
         let (path, owned) = (std::env::current_exe().expect("test executable"), false);
         #[cfg(not(windows))]
         let (path, owned) = {
+            use std::os::unix::fs::PermissionsExt;
+
             let path = std::env::temp_dir()
                 .join(format!("chemdraft-engine3d-status-{}", std::process::id()));
             fs::write(&path, "").expect("fixture should write");
+            // A file its owner cannot execute is never the sidecar: the override is skipped (the
+            // bundled sidecar or "missing" decides) rather than winning and failing every session.
+            // Root may execute a file with any execute bit set (access(2)), so 0o055 only below it.
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let root = unsafe { libc::geteuid() } == 0;
+            for mode in [0o644, 0o600, 0o055] {
+                if mode == 0o055 && root {
+                    continue;
+                }
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
+                expect_true(!is_runnable_sidecar(&path));
+                let status = engine3d_sidecar_status_from(Some(path.to_string_lossy().to_string()));
+                expect_true(status.source != "environment");
+                expect_true(status.resolved_path != Some(path.to_string_lossy().to_string()));
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
             (path, true)
         };
 
@@ -16584,6 +19145,106 @@ mod tests {
         if owned {
             let _ = fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn engine3d_sidecar_status_names_the_source_it_resolved() {
+        let dir =
+            std::env::temp_dir().join(format!("chemdraft-engine3d-source-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("fixture dir");
+        let missing_override = Some(dir.join("no-such-sidecar").to_string_lossy().to_string());
+
+        // An override that cannot run, and nothing bundled: missing.
+        let status = engine3d_sidecar_status_in(missing_override.clone(), Some(&dir));
+        expect_eq("missing", status.source.as_str());
+        expect_true(!status.available);
+        expect_eq(None, status.resolved_path);
+
+        // The same override beside a runnable bundled sidecar: the bundle is chosen, and the
+        // status says so rather than "environment".
+        #[cfg(windows)]
+        let bundled = {
+            // The smallest file is_pe_image accepts: MZ, e_lfanew = 0x40, then PE\0\0.
+            let mut image = vec![0u8; 0x44];
+            image[..2].copy_from_slice(b"MZ");
+            image[0x3c] = 0x40;
+            image[0x40..].copy_from_slice(b"PE\0\0");
+            let path = dir.join("avogadro3d-sidecar.exe");
+            fs::write(&path, image).expect("fixture should write");
+            path
+        };
+        #[cfg(not(windows))]
+        let bundled = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = dir.join("avogadro3d-sidecar");
+            fs::write(&path, "#!/bin/sh\n").expect("fixture should write");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        };
+        let status = engine3d_sidecar_status_in(missing_override, Some(&dir));
+        expect_eq("bundled", status.source.as_str());
+        expect_true(status.available);
+        expect_eq(
+            Some(bundled.to_string_lossy().to_string()),
+            status.resolved_path,
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine3d_log_is_opt_in_with_exactly_one() {
+        expect_true(engine3d_log_flag_enabled(Some("1")));
+        expect_true(engine3d_log_flag_enabled(Some(" 1\n")));
+        expect_true(!engine3d_log_flag_enabled(None));
+        expect_true(!engine3d_log_flag_enabled(Some("")));
+        expect_true(!engine3d_log_flag_enabled(Some("0")));
+        expect_true(!engine3d_log_flag_enabled(Some("true")));
+    }
+
+    #[test]
+    fn engine3d_log_summarizes_protocol_lines_without_payloads() {
+        expect_eq(
+            "beginDrag (engine3d-4)".to_string(),
+            engine3d_protocol_line_summary(
+                "{\"protocolVersion\":2,\"requestId\":\"engine3d-4\",\"type\":\"beginDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\"}",
+            ),
+        );
+        expect_eq(
+            "response ok (engine3d-4)".to_string(),
+            engine3d_protocol_line_summary(
+                "{\"protocolVersion\":2,\"requestId\":\"engine3d-4\",\"sessionId\":\"s1\",\"type\":\"response\",\"ok\":true}",
+            ),
+        );
+        expect_eq(
+            "response failed: Unknown dragged atom id. (engine3d-5)".to_string(),
+            engine3d_protocol_line_summary(
+                "{\"protocolVersion\":2,\"requestId\":\"engine3d-5\",\"sessionId\":\"s1\",\"type\":\"response\",\"ok\":false,\"error\":\"Unknown dragged atom id.\"}",
+            ),
+        );
+        let coordinates = engine3d_protocol_line_summary(
+            "{\"protocolVersion\":2,\"requestId\":\"engine3d-6.event\",\"sessionId\":\"s1\",\"type\":\"event\",\"eventType\":\"coordinatesChanged\",\"coordinateRevision\":7,\"reason\":\"settle\",\"coords3dByAtomId\":{\"a1\":{\"x\":1.25,\"y\":0,\"z\":0}}}",
+        );
+        expect_eq(
+            "event coordinatesChanged reason=settle (engine3d-6.event)".to_string(),
+            coordinates.clone(),
+        );
+        expect_true(!coordinates.contains("1.25"));
+        expect_eq(
+            "unparsed line (8 bytes)".to_string(),
+            engine3d_protocol_line_summary("not json"),
+        );
+        expect_eq("a b".to_string(), engine3d_log_text("a\nb"));
+        expect_eq(300, engine3d_log_text(&"x".repeat(400)).chars().count());
+        // Decoded newlines in metadata stay on one line, and long metadata is bounded.
+        let hostile = engine3d_protocol_line_summary(&format!(
+            "{{\"type\":\"event\\nforged\",\"eventType\":\"a\\rb\",\"reason\":\"r\\nq\",\"requestId\":\"{}\"}}",
+            "i".repeat(200)
+        ));
+        expect_true(!hostile.contains('\n') && !hostile.contains('\r'));
+        expect_true(hostile.starts_with("event forged a b reason=r q ("));
+        expect_eq(80, hostile.matches('i').count());
     }
 
     #[test]

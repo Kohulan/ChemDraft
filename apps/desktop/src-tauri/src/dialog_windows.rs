@@ -234,7 +234,7 @@ struct GuidedTourSnapshot {
     /// Plugin commands the menus offered when the tour opened. Absent in older payloads.
     #[serde(default)]
     plugins: Vec<GuidedTourPluginCommand>,
-    /// An optional map of schemes to single-character keys, or null for cleared bindings.
+    /// The bond key a tour step shows, by set id (only the one set's), or null when cleared.
     #[serde(default, rename = "bondKeys")]
     _bond_keys: BTreeMap<super::KeybindingScheme, Option<char>>,
 }
@@ -263,10 +263,6 @@ enum GuidedTourPluginCommand {
 enum GuidedTourAction {
     Cancel {},
     Finish {},
-    ChooseShortcuts {
-        #[serde(rename = "scheme")]
-        _scheme: super::KeybindingScheme,
-    },
     TryTourCommand {
         #[serde(rename = "command")]
         _command: GuidedTourCommand,
@@ -2323,11 +2319,14 @@ pub(crate) async fn dialog_send(
             if message.dialog_kind == "about" && message.data["action"] == "copyVersion" {
                 // Copy only these fields from the trusted owner snapshot. No host-supplied text
                 // reaches the system clipboard, and copying does not reserve a terminal action.
+                // The version is copied as the About box shows it ("1.2.3β" on Linux).
                 let text = format!(
                     "ChemDraft {} (build {})",
-                    session.snapshot.data["version"]
-                        .as_str()
-                        .unwrap_or_default(),
+                    super::display_version(
+                        session.snapshot.data["version"]
+                            .as_str()
+                            .unwrap_or_default()
+                    ),
                     session.snapshot.data["buildStamp"]
                         .as_str()
                         .unwrap_or_default()
@@ -5974,19 +5973,22 @@ mod tests {
         assert!(is_dialog_label("dialog-main-guidedTour-1"));
         let mut message = snapshot();
         message.dialog_kind = "guidedTour".into();
-        message.data = json!({"title":"Take the Tour", "scheme":"chemdraft", "automatic":true});
+        message.data = json!({"title":"Take the Tour", "scheme":"chemdraw", "automatic":true});
         assert!(message.validate().is_ok());
         message.data["automatic"] = json!("true");
         assert!(message.validate().is_err());
         message.message_type = "action".into();
-        for data in [
-            json!({"action":"cancel"}),
-            json!({"action":"finish"}),
-            json!({"action":"chooseShortcuts","scheme":"chemdraft"}),
-            json!({"action":"chooseShortcuts","scheme":"chemdraw"}),
-        ] {
+        for data in [json!({"action":"cancel"}), json!({"action":"finish"})] {
             message.data = data;
             assert!(message.validate().is_ok());
+        }
+        // There is one shortcut set: the tour offers no choice of set.
+        for data in [
+            json!({"action":"chooseShortcuts","scheme":"chemdraw"}),
+            json!({"action":"chooseShortcuts","scheme":"chemdraft"}),
+        ] {
+            message.data = data;
+            assert!(message.validate().is_err(), "{}", message.data);
         }
     }
 
@@ -5995,8 +5997,7 @@ mod tests {
         let mut message = snapshot();
         message.dialog_kind = "guidedTour".into();
         let tour = |plugins: Option<Value>| {
-            let mut data =
-                json!({"title":"Take the Tour", "scheme":"chemdraft", "automatic":false});
+            let mut data = json!({"title":"Take the Tour", "scheme":"chemdraw", "automatic":false});
             if let Some(plugins) = plugins {
                 data["plugins"] = plugins;
             }
@@ -6024,14 +6025,14 @@ mod tests {
     }
 
     #[test]
-    fn guided_tour_snapshot_accepts_only_known_schemes_and_single_character_keys() {
+    fn guided_tour_snapshot_accepts_only_the_one_set_and_single_character_keys() {
         let mut message = snapshot();
         message.dialog_kind = "guidedTour".into();
-        message.data = json!({"title":"Take the Tour", "scheme":"chemdraft", "automatic":false});
+        message.data = json!({"title":"Take the Tour", "scheme":"chemdraw", "automatic":false});
         assert_eq!(message.validate(), Ok(()));
         for bond_keys in [
-            json!({"chemdraft":"1", "chemdraw":null}),
-            json!({"chemdraft":null, "chemdraw":"😀"}),
+            json!({"chemdraw":null}),
+            json!({"chemdraw":"😀"}),
             json!({"chemdraw":"j"}),
             json!({}),
         ] {
@@ -6040,9 +6041,9 @@ mod tests {
         }
         for bond_keys in [
             json!({"unknown":"1"}),
-            json!({"ChemDraft":"1"}),
-            json!({"chemdraft":"12"}),
-            json!({"chemdraft":""}),
+            json!({"chemdraft":"1"}),
+            json!({"chemdraw":"12"}),
+            json!({"chemdraw":""}),
             json!({"chemdraw":1}),
             json!([]),
             json!(null),
@@ -6050,6 +6051,8 @@ mod tests {
             message.data["bondKeys"] = bond_keys;
             assert!(message.validate().is_err(), "{}", message.data);
         }
+        message.data = json!({"title":"Take the Tour", "scheme":"chemdraft", "automatic":false});
+        assert!(message.validate().is_err());
     }
 
     #[test]
@@ -6075,6 +6078,57 @@ mod tests {
         }
         message.data = json!({"action":"tryTourCommand","command":"document.save"});
         assert!(message.validate().is_err());
+    }
+
+    /// Finding on #422: a Guided Tour action that keeps the tour open reserves the terminal slot,
+    /// and the owner's `accepted` receipt does not clear it. The owner's closing receipt (what
+    /// `DialogCoordinator.ts` publishes once the action ran) does, so the next action goes through;
+    /// only an action still running holds the slot, as for every other dialog kind.
+    #[test]
+    fn guided_tour_actions_that_keep_the_tour_open_release_the_slot_on_the_owner_receipt() {
+        let mut registry = Registry::default();
+        let mut tour = snapshot();
+        tour.dialog_kind = "guidedTour".into();
+        tour.data = json!({"title":"Take the Tour", "scheme":"chemdraw", "automatic":false});
+        let (registration, _) = register(&mut registry, tour.clone(), false).unwrap();
+        let session = registry.sessions.get_mut(&registration.host_id).unwrap();
+        // Messages are built from the JSON the dialog window sends, then checked as `dialog_send` does.
+        let message = |request_id: &str, message_type: &str, data: Value| {
+            let mut message = tour.clone();
+            message.request_id = request_id.into();
+            message.message_type = message_type.into();
+            message.data = data;
+            let wire = serde_json::to_string(&message).unwrap();
+            let message: Message = serde_json::from_str(&wire).unwrap();
+            assert_eq!(message.validate(), Ok(()), "{wire}");
+            message
+        };
+        for (index, data) in [
+            json!({"action":"tryTourCommand","command":"view.openKeyboardPreferences"}),
+            json!({"action":"tryTourCommand","command":"help.tour.openSample"}),
+            json!({"action":"tryTourCommand","command":"analyze.molecularProperties"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("keep-open-{index}");
+            let action = message(&id, "action", data);
+            assert!(reserve_action(session, &action).unwrap(), "{id}");
+            // While the owner is still running it, a second action waits (cancel never does).
+            let finish = message("finish-early", "action", json!({"action":"finish"}));
+            assert!(reserve_action(session, &finish).is_err(), "{id}");
+            // `accepted` keeps the reservation; the closing receipt releases it.
+            let accepted = message(&id, "result", json!({"status":"accepted"}));
+            assert_eq!(accepted.data["status"], "accepted");
+            assert_eq!(session.terminal_request.as_ref(), Some(&id));
+            complete_action(
+                session,
+                &message(&id, "result", json!({"status":"cancelled"})),
+            );
+            assert!(session.terminal_request.is_none(), "{id}");
+        }
+        let finish = message("finish", "action", json!({"action":"finish"}));
+        assert!(reserve_action(session, &finish).unwrap());
     }
 
     #[test]

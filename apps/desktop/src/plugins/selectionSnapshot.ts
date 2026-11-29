@@ -25,8 +25,8 @@ function liveSelectedAtoms(document: ChemDraftDocument, parts: readonly NativeMo
     ids.add(item.atomId);
     atomIdsByObject.set(item.objectId, ids);
   }
-  const pages = selectionPages ?? pinSelectionPages(document, [...atomIdsByObject.keys()],
-    document.selection.pageId ?? document.pages[0]?.id).pages;
+  const pages = selectionPages ?? new Map([...pinSelectionPages(document, [...atomIdsByObject.keys()],
+    document.selection.pageId ?? document.pages[0]?.id).pages].map(([id, pin]) => [id, pin.pageId]));
   const selected = new Map<string, string[]>();
   for (const [objectId, ids] of atomIdsByObject) {
     const pageId = pages.get(objectId);

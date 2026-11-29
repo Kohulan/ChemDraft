@@ -23,8 +23,6 @@ export type { ChemDraftDocument, DocumentObject, DocumentPatch, MoleculeBond, Mo
 import type { DocumentObject } from "@chemdraft/chem-core";
 
 /**
- * API 0.1.28 must not ship before the change reserving API 0.1.27 lands.
- *
  * 0.1.1 adds `PluginChemistryAPI.nameToStructure`; 0.1.2 adds `structureFromSmiles`; 0.1.3 adds
  * `PluginDialogsAPI.promptText`; 0.1.4 adds command-scoped `PluginDocumentAPI.applyPatch`; 0.1.5
  * adds command-scoped, host-owned `PluginImagesAPI.requestImage`; 0.1.6 adds host-owned local
@@ -51,7 +49,8 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * 0.1.24 adds binary CDX import/export (#316) and optional reaction arrowObjectIds/plusObjectIds (#335); shared scheme arrows and plus signs are referenced by id, never copied.
  * 0.1.25 adds optional native bracketUsage, repeatCount and scoped crossingBondIds (#338 bracketed groups).
  * 0.1.26 adds optional request-bound document access, tool sessions, chemistry and depiction, and document-change events.
- * 0.1.27 is reserved for stated hydrogen counts (PR #468).
+ * 0.1.27 adds optional machine-readable refusal fields, `reason` and `details`, on PluginWorkerErrorPayload,
+ * PluginWorkerCapabilityError and PluginRequestError (first reason: `hydrogen_count_unrepresentable`).
  * 0.1.28 adds native app handoff and manifest-declared companion pipelines, gated by `apps.handoff` and `native.execute`.
  * 0.1.28 adds drawn X connection points to selection snapshots.
  * 0.1.28 adds the selected-molecule handoff graph and bond growth suggestions, and graph input to embed3d.
@@ -2061,6 +2060,7 @@ export {
   supportsPluginTableInsertion,
   supportsPluginRequestTools,
   supportsPluginHandoffSelection,
+  supportsPluginRefusalFields,
   isPinnedRequestToolCapability,
   checkWorkerHandshake,
   type PluginWorkerCapabilityNamespace,
@@ -2073,6 +2073,7 @@ export {
 } from "./workerProtocol";
 
 export { runPluginWorker, PluginWorkerCapabilityError, type PluginWorkerRegistration } from "./workerRuntime";
+export { pluginRefusalFields, PluginRefusalLimits, type PluginRefusalDetails, type PluginRefusalFields } from "./refusal";
 
 // --- Built plugin package (ADR-0029 §5, M35) -------------------------------------------------------
 // The `manifest.json` contract of the installable zip: a superset of PluginManifest carrying the built

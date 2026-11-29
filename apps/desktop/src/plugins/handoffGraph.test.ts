@@ -285,7 +285,10 @@ describe("connection point patch preparation", () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
-  it("accepts a content-equivalent molecule and a matching explicit page scope", async () => {
+  it.each([
+    ["accepts the selected molecule under a matching explicit page scope", false],
+    ["refuses an identical copy that replaced the selected molecule", true]
+  ] as const)("%s", async (_name, replaced) => {
     const mol = molecule(["C", "C"], [[0, 1]]);
     const doc = selected(mol);
     const receipt = { applied: true as const, objectIds: [mol.id] };
@@ -295,12 +298,15 @@ describe("connection point patch preparation", () => {
     host.registerPlugin({ id: "org.test.mark", name: "Mark", version: "1", entry: "main.js", apiVersion: PluginApiVersion,
       permissions: ["document.write"], contributes: { commands: [{ id: commandId, title: "Mark" }] } }, {
       commandHandlers: { [commandId]: context => {
-        doc.pages[0]!.objects[0] = structuredClone(mol);
+        // Equal content under the same id is still a different object: scope is granted by identity.
+        if (replaced) doc.pages[0]!.objects[0] = structuredClone(mol);
         return context.documents.addConnectionPoints!({ ...request, anchors: ["a0"] });
       } }
     });
-    await expect(host.invokeCommand(commandId, { writeSelection: { pageId: "p1", objectIds: [mol.id], molecules: [] } })).resolves.toEqual(receipt);
-    expect(apply).toHaveBeenCalledOnce();
+    const run = host.invokeCommand(commandId, { writeSelection: { pageId: "p1", objectIds: [mol.id], molecules: [] } });
+    if (replaced) await expect(run).rejects.toThrow(/is no longer there; reselect it/);
+    else await expect(run).resolves.toEqual(receipt);
+    expect(apply).toHaveBeenCalledTimes(replaced ? 0 : 1);
   });
   it("uses the suggestion coordinates for every new X and preserves the existing graph", () => {
     const doc = selected(molecule(["C", "C"], [[0, 1]]));
