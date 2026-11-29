@@ -95,6 +95,20 @@ describe("Spin 3D flatten chemistry refusals", () => {
   const overlay = () => container.querySelector<SVGSVGElement>("[data-spin3d-overlay]");
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot().document;
 
+  // Poll OUTSIDE act, flushing React on each try. An act scope holds React updates back until it
+  // exits, so `act(() => vi.waitFor(...))` never sees an update that lands after a macrotask, however
+  // long it waits. Flatten lands after one whenever the mount-time OCL preload is still loading
+  // when it awaits the same import (a cold worker on a loaded Linux runner, CI run 45693901107):
+  // a single injected setTimeout(0) in flatten failed the old wait at 1000 ms and at 5000 ms, with
+  // the commit done at 45 ms. Locally the whole first flatten takes ~45 ms (35 of them RDKit's stereo
+  // reference) on this branch and on 7f2322bb0 alike; the Linux runner spent 1728 ms on the test.
+  async function waitRendered(assertion: () => void, timeout = 1000) {
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      assertion();
+    }, { timeout });
+  }
+
   async function command(commandId: string) {
     await act(async () => { window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId } })); });
   }
@@ -121,7 +135,8 @@ describe("Spin 3D flatten chemistry refusals", () => {
       bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 20, clientY: 20
     });
     await act(async () => { spin!.dispatchEvent(event); });
-    await act(async () => vi.waitFor(() => expect(status()).not.toBe(spinStatus)));
+    // The first flatten in a worker may wait on the cold OCL load (above), so allow it time.
+    await waitRendered(() => expect(status()).not.toBe(spinStatus), 5000);
   }
 
   async function mountPhosphineBoraneForRotation() {
@@ -133,9 +148,14 @@ describe("Spin 3D flatten chemistry refusals", () => {
     });
     const handle = container.querySelector<HTMLButtonElement>("[data-selection-tilt3d-handle]")!;
     expect(handle).not.toBeNull();
-    const page = handle.closest<HTMLElement>(".page")!;
-    page.setPointerCapture = vi.fn();
-    page.hasPointerCapture = () => false;
+    // Handles are drawn in `.page-handle-layer`, a sibling of `.page`; a group handle drag captures
+    // the pointer on `.page` itself (pageRef), falling back to the handle.
+    const page = handle.closest(".document-board")!.querySelector<HTMLElement>(".page")!;
+    expect(page).not.toBeNull();
+    for (const element of [page, handle]) {
+      element.setPointerCapture = vi.fn();
+      element.hasPointerCapture = () => false;
+    }
     return { handle, page };
   }
 
@@ -154,7 +174,7 @@ describe("Spin 3D flatten chemistry refusals", () => {
     const writer = vi.mocked(writeClipboardText);
     writer.mockClear();
     await command(flavor === "v2000" ? "clipboard.copyAs.molV2000" : "clipboard.copyAs.mol");
-    await act(async () => vi.waitFor(() => expect(writer, status()).toHaveBeenCalledOnce()));
+    await waitRendered(() => expect(writer, status()).toHaveBeenCalledOnce());
     return writer.mock.calls[0][0];
   }
 
@@ -222,6 +242,69 @@ describe("Spin 3D flatten chemistry refusals", () => {
     const after = snapshot();
     expect(getSelectedMolecule(after)!.atoms).not.toEqual(getSelectedMolecule(before)!.atoms);
     expect(after.pages[0].objects.slice(1)).toEqual(before.pages[0].objects.slice(1));
+  });
+
+  describe("when the drawing changes while Spin 3D is open", () => {
+    const changedRefusal = "Couldn't flatten: the drawing changed while Spin 3D was open. Reopen Spin 3D and try again.";
+
+    // A bent butane that Clean Up redraws, as in a Linux beta tester's video (#304): Spin 3D was open,
+    // Clean Up ran, and every later click outside refused while the stale overlay stayed on screen.
+    async function mountSpinThenCleanUp() {
+      const source = insertNativeMolfileMolecule(createPhase4Document(), { x: 300, y: 300 },
+        depictSmiles2D("CCCC").molfile, "molfile-v2000");
+      const molecule = getSelectedMolecule(source)!;
+      const x = [260, 300, 302, 345];
+      const y = [300, 300, 340, 338];
+      const bent = applyPatch(source, { op: "updateObject", objectId: molecule.id,
+        changes: { atoms: molecule.atoms.map((atom, index) => ({ ...atom, x: x[index], y: y[index] })) } });
+      const coords3d = Float64Array.from(x.flatMap((value, index) => [(value - 300) / 20, (300 - y[index]) / 20, 0]));
+      await mount(bent, coords3d, [0, 0, 1], 0);
+      await command("structure.spin3d");
+      expect(overlay(), status()).not.toBeNull();
+      const beforeCleanUp = getSelectedMolecule(snapshot())!;
+      await command("structure.cleanup2d");
+      await waitRendered(() => expect(status()).toMatch(/^Cleaned up/));
+      const cleaned = snapshot();
+      expect(getSelectedMolecule(cleaned)!.atoms).not.toEqual(beforeCleanUp.atoms);
+      return cleaned;
+    }
+
+    async function clickOutsideSpin() {
+      const spin = overlay()!;
+      const { width, height } = snapshot().pages[0];
+      spin.getBoundingClientRect = () => new DOMRect(0, 0, width, height);
+      const before = status();
+      await act(async () => {
+        spin.dispatchEvent(new MouseEvent("pointerdown", {
+          bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 20, clientY: 20
+        }));
+      });
+      await waitRendered(() => expect(status()).not.toBe(before));
+    }
+
+    it("closes the stale overlay when a click outside refuses, keeping the changed drawing", async () => {
+      const cleaned = await mountSpinThenCleanUp();
+
+      await clickOutsideSpin();
+
+      expect(status()).toBe(changedRefusal);
+      expect(overlay()).toBeNull();
+      expect(snapshot()).toEqual(cleaned);
+    });
+
+    it("reopens Spin 3D on the changed molecule instead of keeping the stale session", async () => {
+      const cleaned = await mountSpinThenCleanUp();
+
+      await command("structure.spin3d");
+      await waitRendered(() => expect(overlay(), status()).not.toBeNull());
+      expect(status()).not.toMatch(/already active/);
+
+      await clickOutsideSpin();
+
+      expect(status()).toMatch(/^Flattened /);
+      expect(overlay()).toBeNull();
+      expect(getSelectedMolecule(snapshot())!.id).toBe(getSelectedMolecule(cleaned)!.id);
+    });
   });
 
   it.each(views)("guards the directed P→B bond in view $view", async ({ axis, degrees, refused }) => {

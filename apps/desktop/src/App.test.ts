@@ -60,6 +60,7 @@ import {
   toolbarCustomizationActions,
   viewActions
 } from "./commands";
+import { sessionUnavailableCommandIds } from "./sessionUnavailableCommands";
 import {
   applyAnalysisToSelectedMolecule,
   applyChargeToolAtNativeAtom,
@@ -161,7 +162,6 @@ import {
   eraserSweepInSelectionRect,
   eraserSweepStatus,
   flattenWarningMessages,
-  hoverLabelAtomTargetForKey,
   graphicArtTransformPreviewSvgDataUrl,
   groupedDragObjectIdsForPointer,
   selectionInSelectionLasso,
@@ -190,7 +190,7 @@ import type { DesktopToolsetRegistry } from "./toolsets";
 import { ToolPalette, cmykToRgbColor, hexToRgbColor, rgbToCmykColor, rgbToHexColor } from "./ToolPalette";
 import { createArtInspectorModel, selectedGraphicObjectsForArtInspector } from "./artInspectorModel";
 import { createDesktopShortcutRegistry } from "./keyboardShortcuts";
-import { applyKeybindingSchemeToCommands, chemDrawHoveredTargetHotkeyCommand } from "./keybindingScheme";
+import { applyKeybindingSchemeToCommands, defaultHoverHotkeyCommand } from "./keybindingScheme";
 import {
   DEFAULT_TOOLSET_ID,
   PALETTE_COMMAND_CANCEL_EVENT,
@@ -665,13 +665,33 @@ describe("ChemDraft desktop shell", () => {
     )).toEqual({ x: 220, y: 220 });
   });
 
+  it.each(["windows", "macos", "linux"] as const)("renders the floating toolbar close button on %s", (platform) => {
+    const markup = renderToStaticMarkup(createElement(PaletteWindow, { platform }));
+    const button = markup.match(/<button\b[^>]*class="palette-close-button[^"]*"[^>]*>.*?<\/button>/)?.[0] ?? "";
+
+    expect(markup).toContain(`class="palette-title" data-platform="${platform}"`);
+    if (platform === "windows") {
+      expect(button).toContain('class="palette-close-button palette-close-button--end"');
+      expect(button).toContain('aria-label="Close Main"');
+      expect(button).toContain('title="Close"');
+      expect(button).toContain('<span aria-hidden="true">×</span>');
+    } else {
+      expect(button).toContain('class="palette-close-button"');
+      expect(button).not.toContain("palette-close-button--end");
+      expect(button).toContain('aria-label="Hide Main Toolbar"');
+      expect(button).not.toContain("×");
+    }
+  });
+
   it("renders the native palette route as an independent palette-only surface", () => {
-    const markup = renderToStaticMarkup(createElement(PaletteWindow));
+    const markup = renderToStaticMarkup(createElement(PaletteWindow, { platform: "macos" }));
 
     expect(markup).toContain("palette-window-shell");
     expect(markup).toContain("data-palette-drag-surface");
     expect(markup).not.toContain("data-tauri-drag-region");
-    expect(markup).toContain('data-palette-content-drag-grip="true"');
+    // The shell's grip rail (close button on top) replaces the in-content grip and the title row.
+    expect(markup).not.toContain("data-palette-content-drag-grip");
+    expect(markup).toContain('data-palette-window-grip="true"');
     expect(markup).toContain("palette-close-button");
     expect(markup).toContain('aria-label="Hide Main Toolbar"');
     expect(markup).toContain("Main");
@@ -1112,47 +1132,6 @@ describe("ChemDraft desktop shell", () => {
     expect(kept?.atoms).toHaveLength(chain.atoms.length);
     expect(kept?.atoms.find((atom) => atom.id === end.id)?.element).toBe("O");
     expect(kept?.bonds).toHaveLength(chain.bonds.length - 1);
-  });
-
-  describe("which atom a label key typed over a bond belongs to", () => {
-    function singleBond() {
-      const document = insertNativeSingleBondMolecule(createPhase4Document("Hover label target"), { x: 220, y: 240 });
-      const molecule = document.pages[0].objects.find((object): object is MoleculeObject => object.type === "molecule")!;
-      const bond = molecule.bonds[0]!;
-      const target = { objectId: molecule.id, kind: "bond" as const, bondId: bond.id, fromAtomId: bond.fromAtomId, toAtomId: bond.toAtomId, distanceToPointer: 0 };
-      return { document, molecule, bond, target };
-    }
-
-    it("breaks an exact-midpoint tie toward the bond's from-atom, every time", () => {
-      const { document, molecule, bond, target } = singleBond();
-      const from = molecule.atoms.find((atom) => atom.id === bond.fromAtomId)!;
-      const to = molecule.atoms.find((atom) => atom.id === bond.toAtomId)!;
-      const midpoint = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
-      for (let repeat = 0; repeat < 3; repeat++) {
-        expect(hoverLabelAtomTargetForKey(document, target, midpoint, undefined, "O")).toMatchObject({ kind: "atom", atomId: from.id });
-      }
-      // Off the midpoint, the nearer end wins.
-      expect(hoverLabelAtomTargetForKey(document, target, { x: to.x - 1, y: to.y }, undefined, "O")).toMatchObject({ atomId: to.id });
-    });
-
-    it("handles a zero-length bond without failing", () => {
-      const { document, molecule, bond, target } = singleBond();
-      const from = molecule.atoms.find((atom) => atom.id === bond.fromAtomId)!;
-      const collapsed = applyPatch(document, {
-        op: "updateObject",
-        objectId: molecule.id,
-        changes: { atoms: molecule.atoms.map((atom) => atom.id === bond.toAtomId ? { ...atom, x: from.x, y: from.y } : atom) }
-      });
-      const result = hoverLabelAtomTargetForKey(collapsed, target, { x: from.x + 5, y: from.y + 5 }, undefined, "N");
-      expect(result).toMatchObject({ kind: "atom", atomId: from.id });
-      expect(Number.isFinite(result!.distanceToPointer)).toBe(true);
-    });
-
-    it("leaves digits and non-element letters to the bond when no label is in progress", () => {
-      const { document, target } = singleBond();
-      expect(hoverLabelAtomTargetForKey(document, target, { x: 0, y: 0 }, undefined, "2")).toBeUndefined();
-      expect(hoverLabelAtomTargetForKey(document, target, { x: 0, y: 0 }, undefined, "e")).toBeUndefined();
-    });
   });
 
   it("erases an atom inside the sweep together with its bonds", () => {
@@ -1865,12 +1844,13 @@ describe("ChemDraft desktop shell", () => {
     expect(mainWindowSource).toContain("async function writeNativeExportResult(");
     expect(mainWindowSource).toContain("const result = await createDialogExportResult(source, { ...options, busy: false }, false, title)");
     expect(mainWindowSource).toContain("nativePathJoin(lastExportDirectoryRef.current, options.filename)");
-    expect(mainWindowSource).toContain("await pickNativeExportPath(defaultPath, descriptor.menuLabel, descriptor.extensions, dialogCoordinatorRef.current?.exportSessionId(tabId))");
-    expect(mainWindowSource).toContain("await writeNativeExportResult(path, result)");
+    expect(mainWindowSource).toContain("await pickNativeExportTarget(defaultPath, descriptor.menuLabel, descriptor.extensions, dialogCoordinatorRef.current?.exportSessionId(tabId), shortcutPlatform)");
+    expect(mainWindowSource).toContain("await writeNativeSavePanelGrant(exportGrantsRef.current, tabId, path, async (target, { createNew }) => {");
+    expect(mainWindowSource).toContain("await writeNativeExportResult(target, result, createNew)");
     expect(mainWindowSource).toContain("downloadExportResult(filename, result)");
     expect(mainWindowSource).toContain("rasterizeSvgNative(svgResult.contents, rasterFormat");
-    expect(mainWindowSource).toContain("await writeNativeTextFile(path, result.contents)");
-    expect(mainWindowSource).toContain("await writeNativeBinaryFile(path, result.bytes)");
+    expect(mainWindowSource).toContain("await writeNativeTextFile(path, result.contents, createNew)");
+    expect(mainWindowSource).toContain("await writeNativeBinaryFile(path, result.bytes, createNew)");
     expect(mainWindowSource).toContain('if (result.kind === "text")');
     expect(mainWindowSource).toContain("descriptor.menuLabel");
     expect(mainWindowSource).toContain("setStatus(`Command failed: ${message}`)");
@@ -1973,8 +1953,8 @@ describe("ChemDraft desktop shell", () => {
     expect(groupedRegistry.conflicts()).toEqual([]);
   });
 
-  it("builds ChemDraw-compatible shortcuts when the chemdraw scheme is active", () => {
-    const commands = applyKeybindingSchemeToCommands(allShellCommands(createPhase4Document()), "chemdraw");
+  it("builds the built-in shortcut set's keys", () => {
+    const commands = applyKeybindingSchemeToCommands(allShellCommands(createPhase4Document()));
     const registry = createDesktopShortcutRegistry(commands, "macos");
 
     // ChemDraw generic tool hotkeys.
@@ -1997,7 +1977,7 @@ describe("ChemDraft desktop shell", () => {
     expect(registry.resolve({ key: "-" })).toBeUndefined();
     expect(registry.resolve({ key: "k" })).toBeUndefined();
 
-    // Menu chords that differ between the schemes.
+    // Menu chords the set binds.
     expect(registry.resolve({ key: "e", metaKey: true, ctrlKey: true })).toBe("export.open");
     expect(registry.resolve({ key: "e", metaKey: true, shiftKey: true })).toBeUndefined();
     expect(registry.resolve({ key: ">", metaKey: true, shiftKey: true })).toBe("view.zoomIn");
@@ -2006,7 +1986,7 @@ describe("ChemDraft desktop shell", () => {
     expect(registry.resolve({ key: "r", metaKey: true })).toBeUndefined();
     expect(registry.resolve({ key: "x", metaKey: true, altKey: true })).toBe("view.toggleCrosshairs");
 
-    // Chords the schemes share stay put.
+    // Standard chords stay put.
     expect(registry.resolve({ key: "a", metaKey: true })).toBe("edit.selectAll");
     expect(registry.resolve({ key: "k", metaKey: true, shiftKey: true })).toBe(structureCleanupCommandId);
     expect(registry.resolve({ key: "d", metaKey: true })).toBe("clipboard.copyAs.cdxml");
@@ -2029,7 +2009,7 @@ describe("ChemDraft desktop shell", () => {
       layoutPage.objects.map((object) => object.id)
     );
     const layoutRegistry = createDesktopShortcutRegistry(
-      applyKeybindingSchemeToCommands(allShellCommands(selectedLayoutDocument), "chemdraw"),
+      applyKeybindingSchemeToCommands(allShellCommands(selectedLayoutDocument)),
       "macos"
     );
     expect(layoutRegistry.resolve({ key: "[", metaKey: true })).toBe("layout.bringToFront");
@@ -2041,11 +2021,11 @@ describe("ChemDraft desktop shell", () => {
     expect(layoutRegistry.conflicts()).toEqual([]);
   });
 
-  it("shows the ChemDraw-scheme shortcuts in palette tooltips, not the manifest's ChemDraft keys", () => {
+  it("shows the built-in set's shortcuts in palette tooltips, not the manifest's registry keys", () => {
     // The regression: functional bindings were remapped but tooltips still read the manifest's
     // static shortcut text (V/M/C/L…), because the transformed spec's cleared fields lost the
     // `override ?? base` merges against the manifest-derived base.
-    const commands = applyKeybindingSchemeToCommands(allShellCommands(createPhase4Document()), "chemdraw");
+    const commands = applyKeybindingSchemeToCommands(allShellCommands(createPhase4Document()));
     const overrides = new Map(commands.map((command) => [command.id, command] as const));
     const items = getToolsetItemGroups("core.main", desktopToolsetRegistry, overrides).flat();
     const tooltipFor = (id: string) => items.find((item) => item.id === id)?.tooltip;
@@ -2054,27 +2034,11 @@ describe("ChemDraft desktop shell", () => {
     expect(tooltipFor("tool.bond")?.shortcutLabel).toBe("X");
     expect(createDesktopShortcutRegistry(commands, "macos").resolve({ key: "X", shiftKey: true })).toBe("tool.chain");
     expect(tooltipFor("tool.text")?.shortcutLabel).toBe("T");
-    // Unbound keys show no shortcut at all — not the stale ChemDraft key.
+    // Unbound keys show no shortcut at all — not the stale registry key.
     expect(tooltipFor("tool.lasso")?.shortcut).toBeNull();
     expect(tooltipFor("tool.lasso")?.shortcutLabel).toBeNull();
     expect(items.some(item => item.id === "tool.cyclopentane")).toBe(false);
     expect(tooltipFor("tool.benzene")?.shortcutLabel).toBe("J");
-
-    // The default scheme still shows the ChemDraft keys.
-    const chemdraftItems = getToolsetItemGroups(
-      "core.main",
-      desktopToolsetRegistry,
-      new Map(allShellCommands(createPhase4Document()).map((command) => [command.id, command] as const))
-    ).flat();
-    const chemdraftTooltip = (id: string) => chemdraftItems.find((item) => item.id === id)?.tooltip;
-    expect(chemdraftTooltip("tool.select")?.shortcutLabel).toBe("V");
-    expect(createDesktopShortcutRegistry(allShellCommands(createPhase4Document()), "macos").resolve({ key: "c" })).toBe("tool.chain");
-    expect(chemdraftTooltip("tool.lasso")?.shortcutLabel).toBe("L");
-  });
-
-  it("keeps the chemdraft scheme byte-identical through the scheme transform", () => {
-    const commands = allShellCommands(createPhase4Document());
-    expect(applyKeybindingSchemeToCommands(commands, "chemdraft")).toEqual(commands);
   });
 
   it("lets system clipboard events own copy cut and paste shortcuts", () => {
@@ -2433,15 +2397,16 @@ describe("ChemDraft desktop shell", () => {
     expect(hoveredNativeTargetShortcutCommand(bondTarget, "3")).toBe("bond.setHoveredBondOrder.triple");
     expect(hoveredNativeTargetShortcutCommand(bondTarget, "w")).toBe("bond.setHoveredBondDisplay.wedge");
     expect(hoveredNativeTargetShortcutCommand(bondTarget, "W")).toBe("bond.setHoveredBondDisplay.hashed");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "w")).toBeUndefined();
+    // Over an atom, w is nitrogen in the built-in set.
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "w")).toBe("atom.setHoveredElement.N");
     expect(hoveredNativeTargetShortcutCommand(undefined, "w")).toBeUndefined();
     expect(hoveredNativeTargetShortcutCommand(bondTarget, "e")).toBeUndefined();
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "k")).toBe("atom.addCarbonylToHoveredAtom");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "K")).toBe("atom.addCarbonylToHoveredAtom");
+    // The retired preset's k/K carbonyl keys are gone; 2 adds the carbonyl.
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "k")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "K")).toBeUndefined();
     expect(hoveredNativeTargetShortcutCommand(atomTarget, "c")).toBe("atom.setHoveredElement.C");
     expect(hoveredNativeTargetShortcutCommand(atomTarget, "t")).toBeUndefined();
     expect(hoveredNativeTargetShortcutCommand(bondTarget, "c")).toBeUndefined();
-    // ChemDraw's numeric drawing hotkeys work in both schemes.
     expect(hoveredNativeTargetShortcutCommand(atomTarget, "2")).toBe("atom.addCarbonylToHoveredAtom");
     expect(hoveredNativeTargetShortcutCommand(atomTarget, "3")).toBe("atom.attachRingToHoveredAtom.benzene");
     expect(hoveredNativeTargetShortcutCommand(atomTarget, "4")).toBe("atom.sproutStereoBondAtHoveredAtom.wedge");
@@ -2469,7 +2434,7 @@ describe("ChemDraft desktop shell", () => {
     }, undefined, "1")).toBe("bond.setHoveredBondOrder.single");
   });
 
-  it("resolves ChemDraw hover hotkeys case-sensitively under the chemdraw scheme", () => {
+  it("resolves the built-in hover hotkeys case-sensitively", () => {
     const atomTarget = {
       objectId: "mol_001",
       kind: "atom",
@@ -2486,41 +2451,41 @@ describe("ChemDraft desktop shell", () => {
     } as const;
 
     // Atom hotkeys: elements are case-sensitive (b→Br vs B→boron, c→C vs C→Cl).
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "c", "chemdraw")).toBe("atom.setHoveredElement.C");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "C", "chemdraw")).toBe("atom.setHoveredElement.Cl");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "l", "chemdraw")).toBe("atom.setHoveredElement.Cl");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "b", "chemdraw")).toBe("atom.setHoveredElement.Br");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "B", "chemdraw")).toBe("atom.setHoveredElement.B");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "L", "chemdraw")).toBe("atom.setHoveredElement.Li");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "S", "chemdraw")).toBe("atom.setHoveredElement.Si");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "w", "chemdraw")).toBe("atom.setHoveredElement.N");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "q", "chemdraw")).toBe("atom.setHoveredElement.O");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "c")).toBe("atom.setHoveredElement.C");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "C")).toBe("atom.setHoveredElement.Cl");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "l")).toBe("atom.setHoveredElement.Cl");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "b")).toBe("atom.setHoveredElement.Br");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "B")).toBe("atom.setHoveredElement.B");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "L")).toBe("atom.setHoveredElement.Li");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "S")).toBe("atom.setHoveredElement.Si");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "w")).toBe("atom.setHoveredElement.N");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "q")).toBe("atom.setHoveredElement.O");
     // Carbonyl sits on "2" over an atom; "k" (ChemDraw: sulfonyl, unsupported) does nothing.
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "1", "chemdraw")).toBe("atom.addSingleBondToHoveredAtom");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "2", "chemdraw")).toBe("atom.addCarbonylToHoveredAtom");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "k", "chemdraw")).toBeUndefined();
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "K", "chemdraw")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "1")).toBe("atom.addSingleBondToHoveredAtom");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "2")).toBe("atom.addCarbonylToHoveredAtom");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "k")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "K")).toBeUndefined();
     // The numeric sprout row and its "a" aliases.
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "3", "chemdraw")).toBe("atom.attachRingToHoveredAtom.benzene");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "a", "chemdraw")).toBe("atom.attachRingToHoveredAtom.benzene");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "6", "chemdraw")).toBe("atom.attachRingToHoveredAtom.cyclohexane");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "0", "chemdraw")).toBe("atom.addCyclicBondToHoveredAtom");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "5", "chemdraw")).toBe("bond.fuseRingAtHoveredBond.cyclopentane");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "a", "chemdraw")).toBe("bond.fuseRingAtHoveredBond.benzene");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "0", "chemdraw")).toBe("bond.fuseRingAtHoveredBond.chairCyclohexaneB");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "+", "chemdraw")).toBe("atom.addPositiveChargeToHoveredAtom");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "-", "chemdraw")).toBe("atom.addNegativeChargeToHoveredAtom");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "3")).toBe("atom.attachRingToHoveredAtom.benzene");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "a")).toBe("atom.attachRingToHoveredAtom.benzene");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "6")).toBe("atom.attachRingToHoveredAtom.cyclohexane");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "0")).toBe("atom.addCyclicBondToHoveredAtom");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "5")).toBe("bond.fuseRingAtHoveredBond.cyclopentane");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "a")).toBe("bond.fuseRingAtHoveredBond.benzene");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "0")).toBe("bond.fuseRingAtHoveredBond.chairCyclohexaneB");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "+")).toBe("atom.addPositiveChargeToHoveredAtom");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "-")).toBe("atom.addNegativeChargeToHoveredAtom");
 
     // Bond hotkeys: orders plus display styles.
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "1", "chemdraw")).toBe("bond.setHoveredBondOrder.single");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "2", "chemdraw")).toBe("bond.setHoveredBondOrder.double");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "3", "chemdraw")).toBe("bond.setHoveredBondOrder.triple");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "w", "chemdraw")).toBe("bond.setHoveredBondDisplay.wedge");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "h", "chemdraw")).toBe("bond.setHoveredBondDisplay.hashed");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "H", "chemdraw")).toBe("bond.setHoveredBondDisplay.hashed");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "b", "chemdraw")).toBe("bond.setHoveredBondDisplay.bold");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "d", "chemdraw")).toBe("bond.setHoveredBondDisplay.dashed");
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "c", "chemdraw")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "1")).toBe("bond.setHoveredBondOrder.single");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "2")).toBe("bond.setHoveredBondOrder.double");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "3")).toBe("bond.setHoveredBondOrder.triple");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "w")).toBe("bond.setHoveredBondDisplay.wedge");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "h")).toBe("bond.setHoveredBondDisplay.hashed");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "H")).toBe("bond.setHoveredBondDisplay.hashed");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "b")).toBe("bond.setHoveredBondDisplay.bold");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "d")).toBe("bond.setHoveredBondDisplay.dashed");
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "c")).toBeUndefined();
     // MainWindow's canvas hover path has no jsdom layout harness, so pin both user-facing outcomes
     // through the same source-wiring assertions used by the other hover-hotkey status tests.
     expect(mainWindowSource).toContain('setStatus("Dashed (dative) display needs a single bond")');
@@ -2528,15 +2493,15 @@ describe("ChemDraft desktop shell", () => {
 
     // Nickname labels: verbatim text labels on the hovered atom, case-sensitive like the
     // element keys. `e` over an atom is Et — the arrow tool only gets `e` with nothing hovered.
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "e", "chemdraw")).toBe("atom.setHoveredLabel.Et");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "E", "chemdraw")).toBe("atom.setHoveredLabel.CO2Me");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "m", "chemdraw")).toBe("atom.setHoveredLabel.Me");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "O", "chemdraw")).toBe("atom.setHoveredLabel.OMe");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "P", "chemdraw")).toBe("atom.setHoveredLabel.Ph");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "y", "chemdraw")).toBe("atom.setHoveredLabel.Boc");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "x", "chemdraw")).toBe("atom.setHoveredLabel.X");
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "Z", "chemdraw")).toBe("atom.setHoveredLabel.N3");
-    const unknownLabelCommandId = hoveredNativeTargetShortcutCommand(atomTarget, "!", "chemdraw");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "e")).toBe("atom.setHoveredLabel.Et");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "E")).toBe("atom.setHoveredLabel.CO2Me");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "m")).toBe("atom.setHoveredLabel.Me");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "O")).toBe("atom.setHoveredLabel.OMe");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "P")).toBe("atom.setHoveredLabel.Ph");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "y")).toBe("atom.setHoveredLabel.Boc");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "x")).toBe("atom.setHoveredLabel.X");
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "Z")).toBe("atom.setHoveredLabel.N3");
+    const unknownLabelCommandId = hoveredNativeTargetShortcutCommand(atomTarget, "!");
     expect(unknownLabelCommandId).toBe("atom.setHoveredLabel.unknown");
 
     // The registered handler consumes the reverse lookup instead of treating the schema-safe
@@ -2568,15 +2533,13 @@ describe("ChemDraft desktop shell", () => {
     );
     expect(labeledMolecule?.atoms[0].element).toBe("?");
     // A→Ac stays unmapped: "Ac" normalizes to actinium (the abbreviation/element collision).
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "A", "chemdraw")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(atomTarget, "A")).toBeUndefined();
     // Nicknames are atom-only; over a bond, `e` falls through (to the arrow tool binding).
-    expect(hoveredNativeTargetShortcutCommand(bondTarget, "e", "chemdraw")).toBeUndefined();
-    // The default ChemDraft scheme keeps `e` free for the eraser, hovering or not.
-    expect(hoveredNativeTargetShortcutCommand(atomTarget, "e")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(bondTarget, "e")).toBeUndefined();
 
     // No hovered target → hover hotkeys stay inert (matches ChemDraw's hotspot requirement).
-    expect(hoveredNativeTargetShortcutCommand(undefined, "c", "chemdraw")).toBeUndefined();
-    expect(chemDrawHoveredTargetHotkeyCommand("atom", "toString")).toBeUndefined();
+    expect(hoveredNativeTargetShortcutCommand(undefined, "c")).toBeUndefined();
+    expect(defaultHoverHotkeyCommand("atom", "toString")).toBeUndefined();
   });
 
   it("sends every committed document through the one commit funnel, which records label bond sides", () => {
@@ -2595,38 +2558,44 @@ describe("ChemDraft desktop shell", () => {
     // Inactive-tab spacing keeps its original direct normalization; insertion tab commits
     // share preparation, and plugin/proposal preflight also normalizes before checking fit.
     // The conditions editor also commits to its original tab while it is inactive.
-    // A molecule-part drag (commitNativePartDrag) normalizes before naming its charge-aware Undo
-    // label (chargeAssociationUndoLabel), so the label describes the reconciled charge marks the
-    // committed document carries; commitDocumentHistoryFrom then normalizes it again, idempotently.
-    // The funnel now also runs the commit-time chemistry guard (commitChemistryGuard.ts) on every
-    // commit; a part drag moves atoms of a molecule, which is drawing, so it declares itself a
-    // chemistry edit (CHEMISTRY_EDIT) as the funnel's last argument.
+    // A molecule-part drag (commitNativePartDrag) normalizes its result; commitDocumentHistoryFrom
+    // then normalizes it again, idempotently. The funnel also runs the commit-time chemistry guard
+    // (commitChemistryGuard.ts) on every commit. owner ruling 2026-11-21: charge always follows, so
+    // a part drag carries its marks, is labelled plain "Move" and preserves chemistry (1.2.2 named a
+    // charge-aware label with chargeAssociationUndoLabel and declared CHEMISTRY_EDIT).
+    // prepareDocumentCommit, given the document an edit started from, first carries every mark of
+    // an atom the edit moved (carryElectronMarksWithMovedAtoms) before normalizing, unless the
+    // commit's policy rebuilt atoms under new ids (a structure-editor save, review fix P1).
     expect(mainWindowSource.match(/normalizeCommittedDocument\(/g)).toHaveLength(15);
     expect(mainWindowSource).toContain(
-      "const committed = normalizeCommittedDocument(result.document);\n    commitDocumentHistoryFrom(drag.startDocument, committed, chargeAssociationUndoLabel(drag.startDocument, committed, \"Move\"), undefined, CHEMISTRY_EDIT);"
+      "const committed = normalizeCommittedDocument(result.document);\n    if (!commitDocumentHistoryFrom(drag.startDocument, committed, \"Move\", undefined, preserveChemistry(\"move\"))) return;"
     );
     const prepareDocumentCommitSource = mainWindowSource.slice(
       mainWindowSource.indexOf("const prepareDocumentCommit = useCallback("),
       mainWindowSource.indexOf("const pageFitPendingRef =")
     );
     expect(prepareDocumentCommitSource).toMatch(
-      /const normalized = normalizeCommittedDocument\(nextDocument\);\s*const present = assertFinalDocument\?\.\(normalized\) \?\? normalized;/
+      /const normalized = normalizeCommittedDocument\(before \? carryElectronMarksWithMovedAtoms\(before, nextDocument, chemistry\) : nextDocument\);\s*const present = assertFinalDocument\?\.\(normalized\) \?\? normalized;/
     );
     expect(prepareDocumentCommitSource).toContain("return present;");
+    // A structure-editor (Ketcher) save may change only the molecule it edited, and its marks are
+    // not carried by id (it reuses atom ids by index).
+    expect(mainWindowSource).toContain(
+      "commitDocumentChangeWithPageFit(applied.document, undefined, undefined, undefined, structureEditorChemistry(result.object.id));");
     const commitDocumentHistorySource = mainWindowSource.slice(
       mainWindowSource.indexOf("const commitDocumentHistoryFrom ="),
       mainWindowSource.indexOf("const commitInsertionHistoryWithPageFit =")
     );
-    expect(commitDocumentHistorySource).toContain("const verified = assertFinalDocument ? prepareDocumentCommit(nextDocument, undoLabel, assertFinalDocument) : undefined;");
-    expect(commitDocumentHistorySource).toContain("const present = verified ?? prepareDocumentCommit(nextDocument, undoLabel);");
+    expect(commitDocumentHistorySource).toContain("const verified = assertFinalDocument ? prepareDocumentCommit(nextDocument, undoLabel, assertFinalDocument, startDocument, chemistry) : undefined;");
+    expect(commitDocumentHistorySource).toContain("const present = verified ?? prepareDocumentCommit(nextDocument, undoLabel, undefined, startDocument, chemistry);");
     const commitDocumentChangeSource = mainWindowSource.slice(
       mainWindowSource.indexOf("const commitDocumentChange ="),
       mainWindowSource.indexOf("const commitDocumentChangeWithPageFit =")
     );
     // The Undo label may be a function (before, after) => string, so both guarded and unguarded
     // paths go through one local `prepare` helper that still calls prepareDocumentCommit.
-    expect(commitDocumentChangeSource).toContain("return prepareDocumentCommit(next, undoLabel, assertFinalDocument);");
-    expect(commitDocumentChangeSource).toContain("const present = prepareDocumentCommit(next, undefined, assertFinalDocument);");
+    expect(commitDocumentChangeSource).toContain("return prepareDocumentCommit(next, undoLabel, assertFinalDocument, before, chemistry);");
+    expect(commitDocumentChangeSource).toContain("const present = prepareDocumentCommit(next, undefined, assertFinalDocument, before, chemistry);");
     expect(commitDocumentChangeSource).toContain("const present = reusablePresent ?? prepare(currentHistory.present, nextDocument);");
     const finalGuardIndex = commitDocumentChangeSource.indexOf("guardedPresent = prepare(current, next);");
     expect(finalGuardIndex).toBeGreaterThan(-1);
@@ -2656,7 +2625,7 @@ describe("ChemDraft desktop shell", () => {
       /const flushed = committedDraft\?\.tabId === activeDocumentTabIdRef\.current\s*\? committedDraft\.document : documentForFlush\(\);/
     );
     expect(sessionFlushSource).toContain("const tabDocument = draft?.document ?? (tab.id === activeDocumentTabIdRef.current ? flushed : snapshot.history.present);");
-    expect(sessionFlushSource).toContain("createNativeSavePayload(tabDocument)");
+    expect(sessionFlushSource).toContain("createDocumentSessionSource(tabDocument)");
     const quitDraftSource = mainWindowSource.slice(
       mainWindowSource.indexOf("const lockCommittedQuit ="),
       mainWindowSource.indexOf("const writeQuitSession =")
@@ -3007,9 +2976,37 @@ describe("ChemDraft desktop shell", () => {
   });
 
   it("keeps palette buttons backed by command ids", () => {
+    // The desktop build (a Tauri global, as other renders here use) keeps every palette button and
+    // title, Interactive 3D included, while its sidecar status is pending (a static render never
+    // runs the effect that reads it).
+    const tauriGlobal = globalThis as { __TAURI_INTERNALS__?: unknown };
+    tauriGlobal.__TAURI_INTERNALS__ = {};
+    const desktopMarkup = (() => {
+      try {
+        return renderToStaticMarkup(createElement(PaletteWindow));
+      } finally {
+        delete tauriGlobal.__TAURI_INTERNALS__;
+      }
+    })();
+    expect(paletteGroups.flat().some((command) => command.id === structureInteractive3dCommandId)).toBe(true);
+    for (const command of paletteGroups.flat()) {
+      expect(desktopMarkup).toContain(`data-command-id="${command.id}"`);
+      expect(desktopMarkup).toContain(command.title);
+    }
+
     const markup = renderToStaticMarkup(createElement(PaletteWindow));
+    // paletteGroups is the shipped registry. The palette leaves out the commands this session
+    // cannot provide (AGENTS.md §10): this test host has no desktop bridge, so, like the browser
+    // build, it has no 3D sidecar and omits Interactive 3D. commands.test.ts ("Interactive 3D
+    // availability") covers the desktop build with a runnable sidecar keeping it.
+    const unavailable = sessionUnavailableCommandIds(undefined);
+    expect(unavailable).toEqual(new Set([structureInteractive3dCommandId]));
 
     for (const command of paletteGroups.flat()) {
+      if (unavailable.has(command.id)) {
+        expect(markup).not.toContain(`data-command-id="${command.id}"`);
+        continue;
+      }
       expect(markup).toContain(`data-command-id="${command.id}"`);
       expect(markup).toContain(command.title);
     }

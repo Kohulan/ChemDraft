@@ -6,6 +6,7 @@ import { desktopExportFormatDescriptors as exportFormatDescriptors, getDesktopEx
 import { useExportPreviewEnabled } from "./useExportPreviewEnabled";
 import { isDesktopRuntime } from "../window-manager";
 import type { NativeRasterExportFormat } from "../nativeRasterExport";
+import { supportsTransparentRasterBackground } from "./exportOptions";
 import type { ExportOptions, ExportFrame, ExportPreviewResult, ExportDialogState, ExportDialogFormat, SvgDialogExportOptions, PdfDialogExportOptions, RasterDialogExportOptions, CdxmlDialogExportOptions } from "./exportOptions";
 import { exportOptions, validExportOptions } from "./exportOptionsValidation";
 import { detectDialogPlatform, type DialogPlatform } from "./dialogProtocol";
@@ -138,6 +139,9 @@ function ExportFormBody({
     return () => { active = false; controller.abort(); window.clearTimeout(timer); };
   }, [previewEnabled, previewKey, state.busy, visual, sizeError, previewOptionsValid, !!renderPreview]);
   const descriptor = getExportFormatDescriptor(state.format);
+  const warningSummary = state.raster.background === "transparent"
+    ? descriptor.transparentBackgroundWarningSummary ?? descriptor.warningSummary
+    : descriptor.warningSummary;
   const implemented = descriptor.status === "implemented";
   const rasterFormat = rasterExportFormatForDialogFormat(state.format);
   const destinationLabel = state.destinationPath ?? (isDesktopRuntime() ? "Choose a location" : "Downloads");
@@ -220,9 +224,9 @@ function ExportFormBody({
             </optgroup>
           ))}
         </select>
-        {descriptor.warningSummary || !implemented ? (
+        {warningSummary || !implemented ? (
           <p style={implemented ? exportDialogHintStyle : exportDialogWarningStyle}>
-            {implemented ? descriptor.warningSummary : `${descriptor.menuLabel} export is not available yet.`}
+            {implemented ? warningSummary : `${descriptor.menuLabel} export is not available yet.`}
           </p>
         ) : null}
 
@@ -413,7 +417,7 @@ function ExportFormBody({
               }}
             >
               <option value="white">White page</option>
-              <option value="transparent" disabled={rasterFormat !== "png"}>
+              <option value="transparent" disabled={!supportsTransparentRasterBackground(rasterFormat)}>
                 Transparent
               </option>
             </select>
@@ -537,7 +541,7 @@ export function updateExportDialogFormat(state: ExportDialogState, format: Expor
     destinationPath: exportPathWithFilename(state.destinationPath, filename),
     raster: {
       ...state.raster,
-      background: rasterFormat === "png" ? state.raster.background : "white"
+      background: supportsTransparentRasterBackground(rasterFormat) ? state.raster.background : "white"
     }
   };
 }

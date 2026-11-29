@@ -1,5 +1,13 @@
 import type { ChemDraftDocument, DocumentObject } from "@chemdraft/chem-core";
 import type { DocumentSessionEnvelope } from "./documentSession";
+import { IMPLIED_RADICAL_CACHE_NOT_REFRESHED_CODE } from "@chemdraft/document-workflow-core";
+
+/**
+ * The open report's code for a molecule whose lone-H (H•) cache the refresh
+ * (`withImpliedRadicalChemistryRederived`, document-workflow-core) declined to change, re-exported so
+ * the session restore's report merge below and its callers name it from here.
+ */
+export { IMPLIED_RADICAL_CACHE_NOT_REFRESHED_CODE };
 
 /** Opens and closes the current document's file warning list. */
 export const TOGGLE_OPEN_WARNINGS_COMMAND_ID = "view.toggleOpenWarnings";
@@ -34,17 +42,62 @@ export interface OpenWarningsReport {
   warnings: readonly OpenWarning[];
 }
 
-/** Independent optional session metadata: a malformed report must not discard its sibling or tab. */
-export function restoreSessionWarningReports(session: Pick<DocumentSessionEnvelope, "openWarnings" | "saveWarnings">): {
+/**
+ * Independent optional session metadata: a malformed report must not discard its sibling or tab.
+ *
+ * `reread` is what the restore's own read of the autosaved contents reported. A saved open report
+ * keeps every warning it had (it describes the original file, which the session no longer holds),
+ * and gains each reread warning it does not already name, so a warning about what the document
+ * holds now (an H atom stating a count it cannot carry) is never hidden behind an older report.
+ * Without a saved open report the reread one stands. A save report takes its place only for what
+ * a save report also flags (such an H atom): the reread warnings no save can report
+ * (`readOnlyWarningCodes`: a lone H's cache the restore's refresh keeps stale) still stand.
+ */
+export function restoreSessionWarningReports(
+  session: Pick<DocumentSessionEnvelope, "openWarnings" | "saveWarnings">,
+  reread?: OpenWarningsReport
+): {
   warnings?: OpenWarningsReport;
   saveWarnings?: OpenWarningsReport;
 } {
-  const open = session.openWarnings;
-  const save = session.saveWarnings;
+  const open = session.openWarnings?.operation === "save" ? undefined : session.openWarnings;
+  const save = session.saveWarnings ?? (session.openWarnings?.operation === "save" ? session.openWarnings : undefined);
   return {
-    warnings: open?.operation === "save" ? undefined : open,
-    saveWarnings: save ?? (open?.operation === "save" ? open : undefined)
+    warnings: open ? mergeOpenWarnings(open, reread?.warnings ?? []) : save ? readOnlyWarnings(reread) : reread,
+    saveWarnings: save
   };
+}
+
+/**
+ * Warnings only a read of the document reports, which a save report never carries: the lone-H
+ * refresh runs on open and restore, never on save, so its declined-refresh warning exists only in
+ * the read's report.
+ */
+const readOnlyWarningCodes: ReadonlySet<string> = new Set([IMPLIED_RADICAL_CACHE_NOT_REFRESHED_CODE]);
+
+/** `report` limited to `readOnlyWarningCodes`, or nothing when none is left. */
+function readOnlyWarnings(report: OpenWarningsReport | undefined): OpenWarningsReport | undefined {
+  const warnings = report?.warnings.filter((warning) => readOnlyWarningCodes.has(warning.code)) ?? [];
+  return report && warnings.length ? { ...report, warnings } : undefined;
+}
+
+/** The same warning: its code and what it names (molecule, atoms, bonds), or its words when it names nothing. */
+function openWarningKey(warning: OpenWarning): string {
+  const ids = (list: readonly string[] | undefined) => [...list ?? []].sort().join(",");
+  return warning.sourceObjectId === undefined && !warning.atomIds?.length && !warning.bondIds?.length
+    ? JSON.stringify([warning.code, warning.message])
+    : JSON.stringify([warning.code, warning.sourceObjectId ?? "", ids(warning.atomIds), ids(warning.bondIds)]);
+}
+
+function mergeOpenWarnings(report: OpenWarningsReport, added: readonly OpenWarning[]): OpenWarningsReport {
+  const known = new Set(report.warnings.map(openWarningKey));
+  const fresh = added.filter((warning) => {
+    const key = openWarningKey(warning);
+    if (known.has(key)) return false;
+    known.add(key);
+    return true;
+  });
+  return fresh.length ? { ...report, warnings: [...report.warnings, ...fresh] } : report;
 }
 
 /** What a warning's Show button selects: an object, and the atoms or bonds of it the warning names. */
@@ -89,6 +142,18 @@ export function fileWarningsTooltip(reports: readonly OpenWarningsReport[]): str
   return reports.length > 0
     ? reports.map((report) => [openWarningsHeading(report), ...report.warnings.map((warning) => warning.message)].join("\n")).join("\n\n")
     : undefined;
+}
+
+/**
+ * The status line's tooltip: the status as displayed, which the line truncates (several refusals),
+ * then the file warnings on the lines after it. A status line the warnings already state is not
+ * repeated; no text, no tooltip.
+ */
+export function statusMessageTitle(displayed: string | undefined, warningsTooltip: string | undefined): string | undefined {
+  const text = displayed?.trim() ? displayed : undefined;
+  if (!warningsTooltip) return text;
+  if (!text || warningsTooltip.split("\n").includes(text)) return warningsTooltip;
+  return `${text}\n\n${warningsTooltip}`;
 }
 
 export function describeOpenWarningTarget(document: ChemDraftDocument, warning: OpenWarning): OpenWarningTarget {

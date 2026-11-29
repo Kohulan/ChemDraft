@@ -2,6 +2,7 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import {
   ChemDraftDocumentSchema,
   DocumentSchemaVersion,
+  atomIgnoresStatedHydrogenCount,
   atomicNumberForElementSymbol,
   bracketPairs,
   bracketPairSemantics,
@@ -12,6 +13,7 @@ import {
   drawnLabelBondSide,
   isDativeBond,
   isEngineDocument,
+  moleculeRadicalCount,
   moleculeToMolfileV3000,
   nativeTextStyleFromObjectStyle,
   parseDocument,
@@ -42,13 +44,19 @@ import {
   type ReactionObject,
   type TextObject,
   type TableObject,
-  type UnknownCompatibilityObject
+  type UnknownCompatibilityObject,
+  statedHydrogenCountNotCountedText
 } from "@chemdraft/chem-core";
-import { measureTextRun, planTableLayout, textObjectSpansForRendering, transformPointForObject } from "@chemdraft/layout-engine";
+import { importedRingDoubleBondPlacements, measureTextRun, offsetDoubleBondSideTowardPoint, planTableLayout,
+  textObjectSpansForRendering, transformPointForObject } from "@chemdraft/layout-engine";
 import { bondedElementLabelMeaning, isGenericAtomLabel } from "@chemdraft/template-library";
 import { planMoleculeAtomLabels } from "@chemdraft/layout-engine";
+import { atomDerivedHydrogenCount, nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
 import { sha256Hex, utf8Bytes, utf8String } from "./sha256";
 import { PROPS } from "./cdxTags";
+import { cdxmlLimits } from "./cdxmlLimits";
+import { addImportedRadicalMarks } from "./importedRadicalMarks";
+import { isStandardAtomRadicalMark, standardRadicalMarkPageIndex, type StandardRadicalMarkPageIndex } from "./standardRadicalMarks";
 import { equalPrintMargins, fitPageSetup, importPageSetup, pagePrintMargins, type VisiblePageSetup } from "./pageSetup";
 import {
   CDX_NATIVE_ENVELOPE_ATTRIBUTE,
@@ -63,7 +71,7 @@ import {
 } from "./cdxBinary";
 import { abbreviationExpansionIssue, cdxmlAtomChemistry, cdxmlAtomNativeState, elementFromCdxmlAtom, restoreCdxmlAbbreviations } from "./abbreviations";
 import { cdxmlToCssPx, cssPxToCdxml, formatNumber, formatPoint } from "./coordinates";
-import { nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx } from "@chemdraft/layout-engine";
+import { countCdxmlFontEntries, indexCdxmlFonts, lookupCdxmlFont, trackCdxmlFontTable, type CdxmlFont } from "./cdxmlFontIndex";
 
 export interface CompatibilityConversionWarning {
   code: string;
@@ -318,7 +326,10 @@ interface IdAllocator {
 }
 
 // Entries retain source indices (including duplicate colors); new colors append in first-use order.
-type ExportColorTable = string[];
+// The table holds at most `cdxmlLimits.colorTable` entries (indices 2..65535, 16-bit): a color that
+// would need a later index is not added but recorded in `unplaced`, written without its own color,
+// and reported once per export (cdxml.color_table_full).
+type ExportColorTable = string[] & { unplaced?: Set<string> };
 
 interface VisibleExportContext {
   page: DocumentPage;
@@ -333,6 +344,8 @@ interface VisibleExportContext {
   sourceIds: Map<string, string>;
   crossingPartnerKeysByRefKey: Map<string, Set<string>>;
   crossingFrontKeysByRefKey: Map<string, { front: number; back: number }>;
+  /** Built on the page's first radical-dot check (isStandardAtomRadicalMark), then reused. */
+  radicalMarks?: StandardRadicalMarkPageIndex;
 }
 
 interface UnknownObjectExportDiagnostics {
@@ -345,9 +358,204 @@ interface UnknownObjectExportDiagnostics {
 interface CdxmlColorTable {
   warnings: CompatibilityConversionWarning[];
   colorByIndex: Map<number, string>;
+  /** Import only: the document-wide budget of whole-table copies stored on texts and graphics. */
+  /** `partial`: some object past the budget stored only the colors it uses (see attachDocumentColorTable). */
+  copies?: { entries: number; shared?: Readonly<Record<string, string>>; partial?: boolean };
 }
 
-type CdxmlFont = Record<string, string>;
+/**
+ * Import cap on one font entry. Every caption keeps the fonts its runs name (and its own style
+ * names its font again), so an unbounded font name was copied into every caption's saved state:
+ * a 331 KB crafted file of 4,000 captions over one long name saved ~48.7 MB of native JSON
+ * (Codex security finding). Real font names are short (a Windows face name fits in 32 characters,
+ * LF_FACESIZE), so 256 characters is far above any real font yet keeps each caption's copy small.
+ * The whole entry (id, charset, name and any other attribute, keys included) is capped too, since
+ * the entry is what each caption stores. A font over either cap is
+ * not used: text set in it keeps the default font, with one warning naming the font ids. A name is
+ * never truncated, which would silently set the text in a different font.
+ */
+const CDXML_FONT_NAME_LIMIT = 256;
+const CDXML_FONT_ENTRY_LIMIT = 512;
+
+/** The imported font table, indexed by id (the first entry wins, as a linear search did). */
+interface CdxmlImportFonts {
+  table: readonly CdxmlFont[];
+  byId: ReadonlyMap<string | undefined, CdxmlFont>;
+  /** Document-wide budgets, shared by every page's import. */
+  usage: { captionRuns: number; captionRunLimitReached: boolean; fontTableEntries: number; fontTableChars: number };
+  /** Characters in `table` (keys and values), what one shared copy adds to the budget. */
+  tableChars: number;
+  /** Ids of fonts left out for being over the per-font caps (a text naming one is marked). */
+  omittedIds: ReadonlySet<string>;
+}
+
+function cdxmlFontEntryChars(font: Readonly<Record<string, unknown>>): number {
+  let chars = 0;
+  for (const [key, value] of Object.entries(font)) chars += key.length + String(value).length;
+  return chars;
+}
+
+/** Over either per-font cap (CDXML_FONT_NAME_LIMIT, CDXML_FONT_ENTRY_LIMIT): the font is not used. */
+function cdxmlFontEntryTooLong(font: Readonly<Record<string, unknown>>, chars = cdxmlFontEntryChars(font)): boolean {
+  return String(font.name ?? "").length > CDXML_FONT_NAME_LIMIT || chars > CDXML_FONT_ENTRY_LIMIT;
+}
+
+/** A font id as a warning names it: an oversized entry's id may itself be long, so only a short number is quoted. */
+function cdxmlFontIdLabel(id: unknown): string {
+  return id === undefined ? "<unnamed>" : typeof id === "string" && /^\d{1,10}$/.test(id) ? id : "<invalid id>";
+}
+
+/**
+ * A saved native payload's text font tables (cdxmlTextFontTable) are not read by CDXML import, so a
+ * crafted or damaged document could carry a font no import would accept. Opening it drops such
+ * entries, under the same per-font caps and with the same one warning; the text itself (its style
+ * and runs) is untouched, and export applies the caps again (exportCdxmlFonts).
+ *
+ * Once an entry is gone, export no longer knows its id is not written, so an unchanged source text
+ * whose runs name it would be copied out naming a font the saved table does not list (or one a new
+ * font later takes). Such a text is marked cdxmlTextFontOmitted, as import marks a text naming a font
+ * it left out, so export writes it as plain styled text and names it in its one font warning.
+ */
+function limitStoredCdxmlFontTables(document: ChemDraftDocument): CompatibilityConversionWarning[] {
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  const droppedIds = new Set<string>();
+  for (const page of document.pages) {
+    let changed = false;
+    const objects = page.objects.map(object => {
+      const unknown = object.compatibility?.unknown;
+      const table = unknown?.cdxmlTextFontTable;
+      if (!unknown || !Array.isArray(table) || !table.some(entry => isRecord(entry) && cdxmlFontEntryTooLong(entry))) return object;
+      changed = true;
+      const kept = table.filter(entry => {
+        if (!isRecord(entry) || !cdxmlFontEntryTooLong(entry)) return true;
+        const label = cdxmlFontIdLabel(entry.id);
+        if (!seen.has(label)) { seen.add(label); labels.push(label); }
+        if (typeof entry.id === "string") droppedIds.add(entry.id);
+        return false;
+      });
+      return { ...object, compatibility: { ...object.compatibility!, unknown: { ...unknown, cdxmlTextFontTable: kept } } };
+    });
+    if (changed) page.objects = objects;
+  }
+  // Any text's runs may name a dropped id (later texts keep only part of the table and rely on the
+  // first one's), so every text with source XML is checked, as export checks notWrittenIds.
+  if (droppedIds.size) for (const page of document.pages) {
+    page.objects = page.objects.map(object => {
+      const unknown = object.compatibility?.unknown;
+      if (object.type !== "text" || !unknown || unknown.cdxmlTextFontOmitted === true || typeof unknown.cdxmlTextElement !== "string" ||
+          !sourceTextNamesFont(unknown.cdxmlTextElement, droppedIds)) return object;
+      return { ...object, compatibility: { ...object.compatibility!, unknown: { ...unknown, cdxmlTextFontOmitted: true } } };
+    });
+  }
+  return labels.length ? [cdxmlFontEntryTooLongWarning("ChemDraft document", "font ", labels,
+    "dropped from the text font tables stored in this document, and saving to CDXML or CDX does not write {it}.")] : [];
+}
+
+/** Whether a text's stored source XML has a run naming one of `ids` (export never copies unparsable source). */
+function sourceTextNamesFont(source: string, ids: ReadonlySet<string>): boolean {
+  try {
+    const node = parseCdxml(source).find(node => elementView(node)?.name === "t");
+    return node !== undefined && findElements([node], "s").some(run => run.attributes.font !== undefined && ids.has(run.attributes.font));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The one cdxml.font_entry_too_long warning of an import, open or export. It names fonts by id (or
+ * by the text that uses them), never by the name itself.
+ */
+function cdxmlFontEntryTooLongWarning(prefix: string, noun: string, labels: readonly string[], outcome: string): CompatibilityConversionWarning {
+  const named = labels.slice(0, 10).join(", ") + (labels.length > 10 ? ` and ${labels.length - 10} more` : "");
+  const one = labels.length === 1;
+  return warning("cdxml.font_entry_too_long", `${prefix}: ${noun}${named} ` +
+    `${one ? "has" : "have"} a name longer than ${CDXML_FONT_NAME_LIMIT} characters, or more than ` +
+    `${CDXML_FONT_ENTRY_LIMIT} characters of font attributes, far beyond any real font; ` +
+    `${one ? "it was" : "they were"} ${outcome.split("{it}").join(one ? "it" : "them")}`);
+}
+
+/**
+ * What export did with text set in a font it did not write. `source`: a stored font-table entry
+ * over the caps, or a source font import or open left out; text whose source runs name it is not
+ * copied from its source but written from its current text and styles (a marked caption keeps its
+ * frame and run fonts when those fonts can be written; exportTextObject). `caption`/`table`: the
+ * name of a font a caption or table is set in is too long; the caption is written as plain styled
+ * text, the table in the default font.
+ */
+type CdxmlFontNotWrittenKind = "source" | "caption" | "table";
+
+/** Export's one cdxml.font_entry_too_long warning, saying for each kind present what happened to its text. */
+function exportFontEntryTooLongWarning(entries: readonly { label: string; kind: CdxmlFontNotWrittenKind }[]): CompatibilityConversionWarning {
+  const kinds = new Set(entries.map(entry => entry.kind));
+  // One kind: "it"/"them" are the fonts named; several: each clause is about some of them.
+  const font = kinds.size > 1 ? "one of them" : "{it}";
+  const clauses = ([
+    ["source", `text whose source runs name ${font} was written from its current text and styles instead of being copied from its source`],
+    ["caption", `a caption set in ${font} was written as plain styled text, without its caption frame and run fonts`],
+    ["table", `a table set in ${font} was written in the default font`]
+  ] as const).filter(([kind]) => kinds.has(kind)).map(([, clause]) => clause);
+  return cdxmlFontEntryTooLongWarning("CDXML export", "", entries.map(entry => entry.label),
+    `not written${clauses.length > 1 ? ": " + clauses.join("; ") : ", and " + clauses[0]}.`);
+}
+
+function importCdxmlFonts(tree: OrderedXmlTree, sourceFormat: string, warnings: CompatibilityConversionWarning[]): CdxmlImportFonts {
+  const listed = findElements(tree, "fonttable").flatMap(table => childElements(table, "font").map(font => font.attributes));
+  if (listed.length > cdxmlLimits.fontTable) {
+    warnings.push(warning("cdxml.font_table_truncated", `${sourceFormat} import: the font table lists ${listed.length} fonts, ` +
+      `more than the ${cdxmlLimits.fontTable} supported; only the first ${cdxmlLimits.fontTable} were imported, ` +
+      "and text set in a later font keeps the default font."));
+  }
+  const usable: CdxmlFont[] = [];
+  const oversized: string[] = [];
+  const omittedIds = new Set<string>();
+  let tableChars = 0;
+  for (const font of listed.slice(0, cdxmlLimits.fontTable)) {
+    const chars = cdxmlFontEntryChars(font);
+    if (cdxmlFontEntryTooLong(font, chars)) {
+      oversized.push(cdxmlFontIdLabel(font.id));
+      if (font.id !== undefined) omittedIds.add(font.id);
+      continue;
+    }
+    tableChars += chars;
+    usable.push(font);
+  }
+  if (oversized.length) {
+    warnings.push(cdxmlFontEntryTooLongWarning(`${sourceFormat} import`, "font ", oversized,
+      "not used, and text set in {it} keeps the default font."));
+  }
+  const table = trackCdxmlFontTable(usable);
+  return { table, byId: indexCdxmlFonts(table, font => font.id), tableChars, omittedIds,
+    usage: { captionRuns: 0, captionRunLimitReached: false, fontTableEntries: 0, fontTableChars: 0 } };
+}
+
+/** The fonts a CDXML export writes, indexed by name (the first entry wins, as a linear search did). */
+interface CdxmlExportFonts {
+  table: readonly CdxmlFont[];
+  byName: ReadonlyMap<string | undefined, CdxmlFont>;
+  /**
+   * Captions past the document-wide run cap, on this export or on import; they are written as
+   * plain styled text, even when unchanged since import.
+   */
+  plainCaptionIds: ReadonlySet<string>;
+  /** Set once the export has reported the cap (one warning per document). */
+  captionRunLimitWarned: boolean;
+  /**
+   * Stored font ids over the per-font caps, which the font table does not write. An unchanged
+   * source text naming one (or marked cdxmlTextFontOmitted on import) is not copied back out, which
+   * would leave its runs naming a font the file does not list; it is written as plain styled text.
+   */
+  notWrittenIds: ReadonlySet<string>;
+  /**
+   * Stored font ids export cannot write: not a number, or at or past cdxmlLimits.fontId (import
+   * accepts them). The font's name is registered under a new id when a caption uses it, but an
+   * unchanged source text naming the old id is not copied back out, which would leave its runs naming
+   * a font the file does not list; it is written from its native state, with one warning.
+   */
+  unwritableIds: ReadonlySet<string>;
+  /** Set once the export has reported an unwritable id (one warning per document). */
+  unwritableIdWarned: boolean;
+}
 
 interface CdxmlCrossingImportHint {
   sourceBondId: string;
@@ -364,9 +572,14 @@ interface ImportPageContext {
   displayByRefKey: Map<string, string>;
   crossingHints: CdxmlCrossingImportHint[];
   colorTable: CdxmlColorTable;
-  fonts: readonly CdxmlFont[];
+  /** The document's font table, indexed by id once per document (`importCdxmlFonts`). */
+  fonts: CdxmlImportFonts;
   curveLineDefaults: Record<string, string>;
   preserveReactionIds: boolean;
+  /** Every node id a lone pair may reference, abbreviation aliases included; undefined when ambiguous. */
+  atomAnchorsBySourceId: Map<string, Anchor | undefined>;
+  /** How many <n> elements on the whole page carry each id (nested and skipped fragments included). */
+  nodeCountBySourceId: Map<string, number>;
 }
 
 type DoubleBondSide = NonNullable<MoleculeBond["display"]>["doubleBondSide"];
@@ -422,12 +635,27 @@ function exportCdxml(
   const nativePayloadHash = sha256Utf8Hex(nativeJson);
   const fonts = exportCdxmlFonts(parsedDocument, warnings);
   // Source compatibility graphics retain their color indices as well as their other attributes.
-  const colors: string[] = [...standardCdxmlColorTable];
+  const colors: ExportColorTable = [...standardCdxmlColorTable];
   const sourceColors = new Map<number, string>();
+  // The document's one whole copy (attachDocumentColorTable) goes first, so the objects' own tables
+  // still decide any index they disagree on, as they did before it existed.
+  let sourceTableSize = 0;
+  for (const page of parsedDocument.pages) {
+    const unknown = page.compatibility?.unknown;
+    if (Number.isSafeInteger(unknown?.cdxmlColorTableSize)) sourceTableSize = Math.max(sourceTableSize, Math.min(unknown!.cdxmlColorTableSize as number, cdxmlLimits.colorTable));
+    const table = unknown?.cdxmlColorTable;
+    if (isRecord(table)) for (const [index, color] of Object.entries(table)) {
+      if (/^\d+$/.test(index) && Number(index) >= 2 && Number(index) < cdxmlLimits.colorTable + 2 && typeof color === "string" && normalizeHexColor(color)) {
+        sourceColors.set(Number(index), color);
+        while (colors.length <= Number(index) - 2) colors.push("#000000");
+        colors[Number(index) - 2] = color;
+      }
+    }
+  }
   for (const page of parsedDocument.pages) for (const object of page.objects) {
     const table = object.compatibility?.unknown.cdxmlGraphicColorTable ?? object.compatibility?.unknown.cdxmlTextColorTable;
     if (isRecord(table)) for (const [index, color] of Object.entries(table)) {
-      if (/^\d+$/.test(index) && Number(index) >= 2 && Number(index) < 65536 && typeof color === "string" && normalizeHexColor(color)) {
+      if (/^\d+$/.test(index) && Number(index) >= 2 && Number(index) < cdxmlLimits.colorTable + 2 && typeof color === "string" && normalizeHexColor(color)) {
         const previous = sourceColors.get(Number(index));
         if (previous && previous !== color) warnings.push({ code: object.type === "text" ? "cdxml.text_color_table_conflict" : "cdxml.graphic_color_table_conflict", sourceObjectId: object.id,
           message: `Source ${object.type === "text" ? "text" : "graphic"} color index ${index} refers to different colors in this document; its attribute is retained, but the shared CDXML color table uses ${color}.` });
@@ -437,14 +665,32 @@ function exportCdxml(
       }
     }
   }
-  for (const color of standardCdxmlColorTable) if (!colors.includes(color)) colors.push(color);
+  // The page that stored the whole source table is gone and no object holds the entries it alone had.
+  if (sourceTableSize) {
+    const missing: number[] = [];
+    for (let index = 2; index < sourceTableSize + 2; index++) if (!sourceColors.has(index)) missing.push(index);
+    if (missing.length) warnings.push(warning("cdxml.color_table_entries_not_kept", `${format.toUpperCase()} export: ` +
+      `${missing.length} of the ${sourceTableSize} colors in the source file's color table (${missing.length === 1 ? "index" : "indices"} ` +
+      `${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ` and ${missing.length - 10} more` : ""}) are used by nothing left in the document, ` +
+      "and the page that kept the whole table was deleted; they are not written, and the table holds black in their place where later colors follow."));
+  }
+  // The standard colors fill free entries only: a source table at the 16-bit limit stays within it.
+  for (const color of standardCdxmlColorTable) if (colors.length < cdxmlLimits.colorTable && !colors.includes(color)) colors.push(color);
   // Source reaction lists use document-wide ids. Reserve them before allocating any new ids,
   // including atom/bond ids carried by opaque atom-mapping attributes.
-  const preserveReferenceIds = parsedDocument.pages.some(page => page.objects.some(needsSourceGraphicIds));
+  // Retained source atom/bond ids (a lone pair's atom reference, say) are document-wide too: a
+  // per-page allocator would reissue them on another page.
+  const preserveReferenceIds = parsedDocument.pages.some(page => page.objects.some(object => needsSourceGraphicIds(object) ||
+    ["cdxmlAtomIdsByAtomId", "cdxmlBondIdsByBondId"].some(key =>
+      Object.keys(preservedCurveAttributes(object.compatibility?.unknown[key])).length > 0)));
   const reactionIds = new Set<string>(parsedDocument.pages.map(page => page.id));
   for (const page of parsedDocument.pages) {
+    // Object ids are written back only on a page whose source graphics refer to them
+    // (buildVisiblePageChildren); elsewhere objects get new ids. Reserving those unused ids too
+    // made the new ids skip past them, so successive saves alternated between two id sets.
+    const retainsObjectIds = page.objects.some(needsSourceGraphicIds);
     for (const object of page.objects) {
-      if (object.compatibility?.originalId) reactionIds.add(object.compatibility.originalId);
+      if (retainsObjectIds && object.compatibility?.originalId) reactionIds.add(object.compatibility.originalId);
       const source = object.compatibility?.unknown;
       if (typeof source?.cdxmlSchemeId === "string") reactionIds.add(source.cdxmlSchemeId);
       for (const key of ["cdxmlAtomIdsByAtomId", "cdxmlBondIdsByBondId"]) {
@@ -483,6 +729,7 @@ function exportCdxml(
     }
     return fitted;
   });
+  if (colors.unplaced?.size) warnings.push(cdxmlColorTableFullWarning(colors.unplaced, format, embedNativePayload));
   const droppedIds = unknownObjects.droppedOriginalIds;
   if (droppedIds.length) {
     const uniqueIds = [...new Set(droppedIds)];
@@ -495,6 +742,16 @@ function exportCdxml(
   }
   const embedded = embedNativePayload;
   const rootPageSetup = { ...fittedPages[0]?.setup.rootAttributes };
+  // The first page is now one that stored only its grid attributes (past the import's copy budget):
+  // the pages that stored the whole root setup were deleted or moved after it.
+  const omittedRootSetup = parsedDocument.pages[0]?.compatibility?.unknown.cdxmlRootPageAttributesOmitted;
+  if (Array.isArray(omittedRootSetup) && omittedRootSetup.length) {
+    const names = omittedRootSetup.filter((name): name is string => typeof name === "string" && /^[A-Za-z]{1,32}$/.test(name)).slice(0, 16);
+    warnings.push({ code: "cdxml.page_setup_not_kept", sourceObjectId: parsedDocument.pages[0].id,
+      message: `${format.toUpperCase()} export: the source file's document page settings${names.length ? ` (${names.join(", ")})` : ""} ` +
+        `were stored only with its first pages, since a copy on every page would have exceeded ${cdxmlLimits.rootPageAttributeCopyChars} ` +
+        `characters, and page ${parsedDocument.pages[0].id} is now the first page; they are not written.` });
+  }
   if (fittedPages.some(({ setup }) => setup.attributes.WidthPages !== undefined || setup.attributes.HeightPages !== undefined
       || setup.attributes.PrintMargins !== undefined
       || setup.rootAttributes.WidthPages !== undefined || setup.rootAttributes.HeightPages !== undefined)
@@ -509,7 +766,7 @@ function exportCdxml(
     });
   }
   const visiblePages = fittedPages.map(({ page, children, setup }) => buildPageXml(page, children, setup));
-  const visibleEnvelope = buildCdxmlEnvelope(creationProgram, visiblePages, fonts, colors, embedded, rootPageSetup);
+  const visibleEnvelope = buildCdxmlEnvelope(creationProgram, visiblePages, fonts.table, colors, embedded, rootPageSetup);
   const visibleCdxmlHash = visibleHashForCdxml(visibleEnvelope);
   const metadata = buildMetadataObjectTags({
     codecVersion: CdxmlEnvelopeCodecVersion,
@@ -521,7 +778,7 @@ function exportCdxml(
   const envelopePages = fittedPages.map(({ page, children, setup }, pageIndex) =>
     buildPageXml(page, `${children}${pageIndex === 0 ? metadata : ""}`, setup)
   );
-  const contents = buildCdxmlEnvelope(creationProgram, envelopePages, fonts, colors, embedded, rootPageSetup);
+  const contents = buildCdxmlEnvelope(creationProgram, envelopePages, fonts.table, colors, embedded, rootPageSetup);
   // No runtime self-check that the metadata leaves the visible hash alone. The one this replaced
   // re-parsed and re-hashed the whole finished envelope, payload included — a full XML parse of
   // megabytes on every save — and a textual stand-in could never fire, since `contents` is the
@@ -699,6 +956,7 @@ export function openChemDraftPayload(contents: string, sourceFormat: "CDXML" | "
     };
   }
   const embeddedDocument = nativeRead.document;
+  const storedFontWarnings = limitStoredCdxmlFontTables(embeddedDocument);
   const nativeVersions = nativeRead.formatVersion !== undefined || embeddedDocument.minAppVersion !== undefined
     ? { nativeDocumentVersions: { formatVersion: nativeRead.formatVersion, minAppVersion: nativeRead.minAppVersion } }
     : {};
@@ -733,7 +991,8 @@ export function openChemDraftPayload(contents: string, sourceFormat: "CDXML" | "
           `The visible ${sourceFormat} layer was modified outside ChemDraft; choose whether to trust the embedded native payload or import the edited visible subset.`
         ),
         ...visibleImport.warnings,
-        ...nativeRead.warnings
+        ...nativeRead.warnings,
+        ...storedFontWarnings
       ],
       conflict: {
         kind: "visible-layer-modified",
@@ -746,7 +1005,7 @@ export function openChemDraftPayload(contents: string, sourceFormat: "CDXML" | "
   return {
     document: embeddedDocument,
     source: "native-payload",
-    warnings: [...nativeRead.warnings, ...embeddedDocument.compatibility.warnings
+    warnings: [...nativeRead.warnings, ...storedFontWarnings, ...embeddedDocument.compatibility.warnings
       .filter(item => item.code === "document.bracket_partner_missing")
       .map(item => ({ code: item.code, message: item.message, sourceObjectId: item.objectId }))],
     ...nativeVersions
@@ -814,10 +1073,11 @@ export function decodeBase64UrlUtf8(value: string): string {
 function openLegacyJsonDocument(contents: string): ChemDraftOpenResult {
   try {
     const nativeRead = readSerializedDocument(contents);
+    const storedFontWarnings = limitStoredCdxmlFontTables(nativeRead.document);
     return {
       document: nativeRead.document,
       source: "legacy-json",
-      warnings: [...nativeRead.warnings, ...nativeRead.document.compatibility.warnings
+      warnings: [...nativeRead.warnings, ...storedFontWarnings, ...nativeRead.document.compatibility.warnings
         .filter(item => item.code === "document.bracket_partner_missing")
         .map(item => ({ code: item.code, message: item.message, sourceObjectId: item.objectId }))],
       ...(nativeRead.formatVersion !== undefined || nativeRead.document.minAppVersion !== undefined
@@ -854,14 +1114,33 @@ function unsupportedSchemaWarningFromJson(contents: string): CompatibilityConver
   return undefined;
 }
 
-function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityConversionWarning[]): CdxmlFont[] {
+// The font table is built once per export and indexed by name, so registering each restored
+// caption run's font is a lookup, not a scan of the table (Codex security finding: autosave runs
+// this right after a file opens, and a crafted 1.5 MB file cost ~400 million comparisons).
+function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityConversionWarning[]): CdxmlExportFonts {
   const fonts = new Map<string, CdxmlFont>();
+  // A stored font over the per-font caps (a native payload's table is not checked by import) is not
+  // written, and its id stays reserved so that no new font takes it. An unchanged source text that
+  // names it is written from its current text and styles (exportTextObject), never copied back out
+  // naming a font the file does not list. One warning names every font not written, and what happened to the
+  // text set in each kind (exportFontEntryTooLongWarning).
+  const tooLong: { label: string; kind: CdxmlFontNotWrittenKind }[] = [];
+  const tooLongIds = new Set<string>();
+  const unwritableIds = new Set<string>();
   for (const page of document.pages) for (const object of page.objects) {
     const source = object.compatibility?.unknown.cdxmlTextFontTable;
     if (!Array.isArray(source)) continue;
+    countCdxmlFontEntries(source.length);
     for (const entry of source) {
       const font = preservedCurveAttributes(entry);
-      if (!/^\d+$/.test(font.id ?? "") || Number(font.id) >= 65535) continue;
+      if (!/^\d+$/.test(font.id ?? "") || Number(font.id) >= cdxmlLimits.fontId) {
+        if (font.id !== undefined) unwritableIds.add(font.id);
+        continue;
+      }
+      if (cdxmlFontEntryTooLong(font)) {
+        if (!tooLongIds.has(font.id)) { tooLongIds.add(font.id); tooLong.push({ label: `font ${font.id}`, kind: "source" }); }
+        continue;
+      }
       const previous = fonts.get(font.id);
       if (previous && (previous.name !== font.name || previous.charset !== font.charset)) {
         warnings.push({ code: "cdxml.text_font_table_conflict", sourceObjectId: object.id,
@@ -870,16 +1149,66 @@ function exportCdxmlFonts(document: ChemDraftDocument, warnings: CompatibilityCo
       fonts.set(font.id, font);
     }
   }
-  let nextId = 1;
+  // A text whose source runs named a font import left out (over the caps) has no font to write for
+  // them; it is written from its current text and styles, reported in the one warning below.
   for (const page of document.pages) for (const object of page.objects) {
-    if (object.type !== "table") continue;
-    const name = nativeTextStyleFromObjectStyle(object.style).fontFamily;
-    if ([...fonts.values()].some(font => font.name === name)) continue;
-    while (fonts.has(String(nextId))) nextId++;
-    const id = String(nextId++);
-    fonts.set(id, { id, charset: "iso-8859-1", name });
+    if (object.type === "text" && object.compatibility?.unknown.cdxmlTextFontOmitted === true) {
+      tooLong.push({ label: `the source font of text ${object.id}`, kind: "source" });
+    }
   }
-  return [...fonts.values()];
+  const byName = indexCdxmlFonts<string | undefined>(fonts.values(), font => font.name);
+  const plainCaptionIds = new Set<string>();
+  let nextId = 1, captionRuns = 0, captionRunLimitReached = false, tableFullWarned = false;
+  for (const page of document.pages) for (const object of page.objects) {
+    let names: unknown[] = [];
+    if (object.type === "table") names = [nativeTextStyleFromObjectStyle(object.style).fontFamily];
+    else if (object.type === "text" && object.compatibility?.unknown.cdxmlCaptionRunsLimited === true) {
+      // Imported past the cap: it has no caption frame to restore, so it stays plain styled text.
+      plainCaptionIds.add(object.id);
+    } else if (object.type === "text" && object.compatibility?.unknown.sourceCdxmlAttributes) {
+      const spans = textObjectSpansForRendering(object);
+      // Past the document-wide cap a caption is written as plain styled text (exportTextObject).
+      if (captionRunLimitReached || captionRuns + spans.length > cdxmlLimits.documentCaptionRuns) {
+        captionRunLimitReached = true;
+        plainCaptionIds.add(object.id);
+        continue;
+      }
+      captionRuns += spans.length;
+      names = spans.map(span => span.style.fontFamily ?? object.style.fontFamily);
+    }
+    let nameTooLong = false;
+    for (const name of names) {
+      if (typeof name !== "string" || !name || lookupCdxmlFont(byName, name)) continue;
+      // Not registered: a caption set in it is written as plain styled text, a table in the default font.
+      if (name.length > CDXML_FONT_NAME_LIMIT) {
+        if (!nameTooLong) {
+          nameTooLong = true;
+          tooLong.push({ label: `the font of ${object.type} ${object.id}`, kind: object.type === "table" ? "table" : "caption" });
+        }
+        continue;
+      }
+      while (nextId < cdxmlLimits.fontId && (fonts.has(String(nextId)) || tooLongIds.has(String(nextId)))) nextId++;
+      // No supported id left: the font is not registered, so a caption set in it is written as
+      // plain styled text (exportTextObject's fallback, with its own warning) and a table falls
+      // back to the default font. Writing an id past the limit would lose the font on reopen.
+      if (nextId >= cdxmlLimits.fontId || fonts.size >= cdxmlLimits.fontTable) {
+        if (!tableFullWarned) {
+          tableFullWarned = true;
+          warnings.push({ code: "cdxml.font_table_full", sourceObjectId: object.id,
+            message: `CDXML export: the font table is full (font ids below ${cdxmlLimits.fontId}); from ${object.type} ${object.id} on, ` +
+              "fonts not already in it were not written, and text set in them was written without its caption frame and run fonts, or in the default font." });
+        }
+        continue;
+      }
+      const id = String(nextId++);
+      const font = { id, charset: "iso-8859-1", name };
+      fonts.set(id, font);
+      byName.set(name, font);
+    }
+  }
+  if (tooLong.length) warnings.push(exportFontEntryTooLongWarning(tooLong));
+  return { table: trackCdxmlFontTable([...fonts.values()]), byName, plainCaptionIds, captionRunLimitWarned: false, notWrittenIds: tooLongIds,
+    unwritableIds, unwritableIdWarned: false };
 }
 
 function buildCdxmlEnvelope(creationProgram: string, pages: readonly string[], fonts: readonly CdxmlFont[], colors: ExportColorTable, embedded = true, pageSetup: Record<string, string> = {}): string {
@@ -994,7 +1323,7 @@ function restorePageOffset(page: XmlElementView, warnings: CompatibilityConversi
   }
 }
 
-function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: readonly CdxmlFont[], colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics): string {
+function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: string, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts, colors: ExportColorTable, allocator: IdAllocator, unknownObjects: UnknownObjectExportDiagnostics): string {
   const context = createVisibleExportContext(page, pageBackgroundColor, colors, unknownObjects.format === "cdx" ? "CDX" : "CDXML", unknownObjects.embedNativePayload);
   const objectsById = new Map(page.objects.map((object) => [object.id, object]));
   const preserveSourceIds = page.objects.some(needsSourceGraphicIds);
@@ -1302,53 +1631,31 @@ function exportReactionSchemes(
   });
 }
 
-/** Default atom-tool dots carry the Radical attribute written on the atom, not separate
- * authored appearance. A moved or styled dot still needs the ordinary loss diagnostics. */
-function isStandardAtomRadicalMark(
-  mark: ElectronMarkObject,
-  page: DocumentPage,
-  objectsById: ReadonlyMap<string, DocumentObject>
-): boolean {
-  if (mark.markKind !== "radical-dot" || mark.anchor.kind !== "atom"
-      || mark.style.source !== "chemdraft-native-charge"
-      || Object.entries(mark.style).some(([key, value]) => key !== "source" && value !== undefined)
-      || mark.width !== nativeChargeMarkSizePx || mark.height !== nativeChargeMarkSizePx || mark.rotation !== 0) return false;
-  const { objectId, atomId } = mark.anchor;
-  const molecule = objectId && objectsById.get(objectId);
-  if (!molecule || molecule.type !== "molecule") return false;
-  const atom = molecule.atoms.find(atom => atom.id === atomId);
-  if (!atom) return false;
-  // Source handles follow direct edits to the atom's radical state, including its removal.
-  // Compare the current atom-relative frame: a stationary dot must not stay exempt when
-  // its atom moves away, while translating both together preserves the imported appearance.
-  const imported = mark.compatibility?.unknown.cdxmlRadicalMarkPlacement;
-  if (isRecord(imported)) {
-    if (imported.objectId !== objectId || imported.atomId !== atomId) return false;
-    if (typeof imported.offsetX === "number" && typeof imported.offsetY === "number") {
-      const atomPoint = transformPointForObject(molecule, atom);
-      return Math.abs(mark.x - atomPoint.x - imported.offsetX) < 1e-8
-        && Math.abs(mark.y - atomPoint.y - imported.offsetY) < 1e-8;
-    }
-    // Older native payloads lack relative coordinates: require the current default below.
-  }
-  if (!isRecord(imported) && atom.markRadicals !== 1 && atom.markRadicals !== 2) return false;
-  const carried = page.objects.filter(object => object.type === "electron-mark"
-    && object.anchor.kind === "atom" && object.anchor.objectId === molecule.id && object.anchor.atomId === atom.id
-    && (object.markKind === "radical-dot" || object.markKind === "charge" && object.radical)).length;
-  if (!isRecord(imported) && carried !== atom.markRadicals) return false;
-  // Legacy imports placed both triplet dots in the charge-tool slot. Keep those untouched
-  // payloads warning-free too, but only while that slot still matches the atom's position.
-  const point = isRecord(imported)
-    ? nativeChargePlacementPointForAtom(molecule, atom.id,
-      // Reconstruct the legacy slot before mixed-mark collision avoidance existed.
-      page.objects.filter(object => object.type !== "electron-mark" || object.markKind === "charge"), page.width, page.height)
-    : nativeRadicalPlacementPointForAtom(molecule, atom.id,
-      page.objects.slice(0, page.objects.indexOf(mark)), page.width, page.height);
-  if (!point) return false;
-  const size = nativeChargeMarkSizePx;
-  const x = Math.max(0, Math.min(point.x - size / 2, page.width - size));
-  const y = Math.max(0, Math.min(point.y - size / 2, page.height - size));
-  return Math.abs(mark.x - x) < 1e-8 && Math.abs(mark.y - y) < 1e-8;
+function exportLonePair(
+  mark: ElectronMarkObject, context: VisibleExportContext, allocator: IdAllocator,
+  objects: ReadonlyMap<string, DocumentObject>
+): string | undefined {
+  if (mark.markKind !== "lone-pair" || mark.width <= 0 || mark.width !== mark.height ||
+      Object.keys(mark.style).some(key => !["color", "source", "strokeWidth"].includes(key)) ||
+      (mark.style.strokeWidth !== undefined && mark.style.strokeWidth !== 1.5) ||
+      (mark.style.color !== undefined && !normalizeHexColorValue(mark.style.color))) return undefined;
+  let attachment = "";
+  if (mark.anchor.kind === "atom") {
+    const { objectId, atomId } = mark.anchor;
+    const molecule = objectId && objects.get(objectId);
+    if (!atomId || !molecule || molecule.type !== "molecule" || !molecule.atoms.some(atom => atom.id === atomId)) return undefined;
+    const nodeId = idFor(atomIdsForMolecule(molecule, context, allocator), atomId, allocator);
+    attachment = `<represent object="${nodeId}" attribute="Radical"/>`;
+  } else if (mark.anchor.kind !== "point") return undefined;
+  // A symbol's BoundingBox stores the center and a size/orientation handle, in that order.
+  // Writing a graphic does not change the atom's count of unpaired electrons.
+  const radius = mark.width / 2;
+  const center = { x: mark.x + radius, y: mark.y + radius };
+  const angle = mark.rotation * Math.PI / 180;
+  const handle = { x: center.x - radius * Math.cos(angle), y: center.y - radius * Math.sin(angle) };
+  const attrs = [`id="${idFor(context.ids, mark.id, allocator)}"`, 'GraphicType="Symbol"', 'SymbolType="LonePair"',
+    `BoundingBox="${formatPoint(center)} ${formatPoint(handle)}"`, ...cdxmlColorAttribute(mark.style.color, context.colors)];
+  return `<graphic ${attrs.join(" ")}>${attachment}</graphic>`;
 }
 
 function exportVisibleObject(
@@ -1357,7 +1664,7 @@ function exportVisibleObject(
   allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[],
   objectsById: ReadonlyMap<string, DocumentObject>,
-  fonts: readonly CdxmlFont[],
+  fonts: CdxmlExportFonts,
   unknownObjects: UnknownObjectExportDiagnostics
 ): string {
   if (object.type === "unknown-compatibility-object" && object.sourceObjectType === "curve") {
@@ -1378,10 +1685,10 @@ function exportVisibleObject(
     return exportMoleculeObject(object, context, allocator, warnings);
   }
   if (object.type === "text") {
-    return exportTextObject(object, context, allocator, warnings);
+    return exportTextObject(object, context, allocator, warnings, fonts);
   }
   if (object.type === "plus") {
-    return exportTextObject({ ...object, type: "text", text: "+", spans: [] }, context, allocator, warnings);
+    return exportTextObject({ ...object, type: "text", text: "+", spans: [] }, context, allocator, warnings, fonts);
   }
   if (object.type === "reaction-arrow") {
     return exportReactionArrowObject(object, context.ids, allocator, objectsById, warnings, context.colors, unknownObjects.format);
@@ -1410,7 +1717,9 @@ function exportVisibleObject(
     return "";
   }
   if (object.type === "electron-mark") {
-    if (isStandardAtomRadicalMark(object, context.page, objectsById)) return "";
+    if (isStandardAtomRadicalMark(object, context.page, objectsById, () => context.radicalMarks ??= standardRadicalMarkPageIndex(context.page))) return "";
+    const lonePair = exportLonePair(object, context, allocator, objectsById);
+    if (lonePair) return lonePair;
     warnings.push({
       code: "cdxml.electron_mark_appearance_payload_only",
       message: `${unknownObjects.format.toUpperCase()} export: electron mark ${object.compatibility?.originalId ?? object.id}, including its position, size (${object.width} × ${object.height}), thickness (${object.style.strokeWidth ?? 1.5}) and rotation (${object.rotation}°), ${unknownObjects.embedNativePayload
@@ -1876,6 +2185,16 @@ function appendCrossingDepthCount(
   map.set(key, current);
 }
 
+// A symbol may precede its fragment in drawing order. Both must allocate from the same map.
+function atomIdsForMolecule(molecule: MoleculeObject, context: VisibleExportContext, allocator: IdAllocator): Map<string, string> {
+  const existing = context.atomIdsByObjectId.get(molecule.id);
+  if (existing) return existing;
+  const atomIds = new Map(Object.entries(preservedCurveAttributes(molecule.compatibility?.unknown.cdxmlAtomIdsByAtomId))
+    .map(([atomId, sourceId]) => [atomId, allocator.sourceId(sourceId)]));
+  context.atomIdsByObjectId.set(molecule.id, atomIds);
+  return atomIds;
+}
+
 function exportMoleculeObject(
   molecule: MoleculeObject,
   context: VisibleExportContext,
@@ -1883,9 +2202,7 @@ function exportMoleculeObject(
   warnings: CompatibilityConversionWarning[]
 ): string {
   const fragmentId = idFor(context.ids, molecule.id, allocator);
-  const atomIds = new Map(Object.entries(preservedCurveAttributes(molecule.compatibility?.unknown.cdxmlAtomIdsByAtomId))
-    .map(([atomId, sourceId]) => [atomId, allocator.sourceId(sourceId)]));
-  context.atomIdsByObjectId.set(molecule.id, atomIds);
+  const atomIds = atomIdsForMolecule(molecule, context, allocator);
   const bondedAtomIds = new Set(molecule.bonds.flatMap((bond) => [bond.fromAtomId, bond.toAtomId]));
   const hasIsotopes = molecule.atoms.some((atom) =>
     atom.isotope !== undefined || atom.element === "D" || atom.element === "T");
@@ -1917,6 +2234,9 @@ function exportMoleculeObject(
       `p="${formatPoint(atom)}"`,
       ...cdxmlColorAttribute(moleculePartColor(molecule.style.atomLabelColors, atom.id) ?? molecule.style.atomLabelColor, context.colors)
     ];
+    if (typeof atom.z === "number" && Number.isFinite(atom.z)) {
+      attributes.push(`xyz="${formatPoint(atom)} ${formatNumber(cssPxToCdxml(atom.z))}"`);
+    }
     if (elementNumber !== undefined && atom.element !== "C") {
       attributes.push(`Element="${elementNumber}"`);
     }
@@ -1966,7 +2286,8 @@ function exportMoleculeObject(
     }
     // NumHydrogens is the standard CDXML atom constraint, understood without ChemDraft's native
     // payload. Keep aromatic display (Order=1.5) while preserving the source's chosen N–H site.
-    // In particular, zero is a constraint too; omitting it reopens the tautomer choice.
+    // In particular, zero is a constraint too; omitting it reopens the tautomer choice, and on an
+    // ordinary atom (a kept count that disagrees with the derived one) adds the implicit H back.
     if (atom.hydrogenCount !== undefined) {
       attributes.push(`NumHydrogens="${atom.hydrogenCount}"`);
     }
@@ -2000,7 +2321,9 @@ function exportMoleculeObject(
       const split = value.lastIndexOf(":");
       return visibleStereo.get(atomIds.get(value.slice(0, split)) ?? "") !== value.slice(split + 1);
     });
-    const visibleRadicals = molecule.atoms.reduce((total, atom) => total + (atom.markRadicals ?? 0), 0);
+    // Radical attributes, plus a lone hydrogen atom's implied radical (H•): it is written as a bare H
+    // node and read back as H• by the same rule (`atomImpliedRadicalCount`), so nothing is lost.
+    const visibleRadicals = moleculeRadicalCount(molecule.atoms, molecule.bonds);
     const missingRadicals = (molecule.chemistry?.radicalCount ?? 0) > visibleRadicals;
     if (!missingRadicals && !missingStereo) return;
     warnings.push({
@@ -2132,12 +2455,12 @@ function exportTableObject(
   ids: Map<string, string>,
   allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[],
-  fonts: readonly CdxmlFont[],
+  fonts: CdxmlExportFonts,
   colors: ExportColorTable
 ): string {
   const layout = planTableLayout(table);
   const style = nativeTextStyleFromObjectStyle(table.style);
-  const font = fonts.find(font => font.name === style.fontFamily)?.id ?? "1";
+  const font = lookupCdxmlFont(fonts.byName, style.fontFamily)?.id ?? "1";
   const texts: string[] = [];
   const writeLines = (lines: typeof layout.cells[number]["lines"], fontSizePx: number) => {
     for (const line of lines) {
@@ -2192,20 +2515,115 @@ function textSourceState(text: TextObject): string {
   return JSON.stringify([text.text, text.spans, text.style, text.width, text.height, text.rotation]);
 }
 
-function exportTextObject(text: TextObject, context: VisibleExportContext, allocator: IdAllocator, warnings: CompatibilityConversionWarning[]): string {
+// CDXML stores the baseline independently of the editable text frame. Keep the source
+// inset when placing the current runs, including after the user translates a caption.
+function exportFramedCaption(text: TextObject, id: string, fonts: CdxmlExportFonts, colors: ExportColorTable,
+  warnings: CompatibilityConversionWarning[], format: string): string | undefined {
+  const a = preservedCurveAttributes(text.compatibility?.unknown.sourceCdxmlAttributes);
+  const box = parseCaptionBoundingBox(a.BoundingBox);
+  const baseline = parseCaptionPoint(a.p);
+  if (!baseline || (!box && a.BoundingBox !== undefined) || text.rotation ||
+      Object.keys(a).some(key => !["id", "p", "BoundingBox", "Justification", "color"].includes(key))) return undefined;
+  const alignments: Record<string, string> = { left: "Left", center: "Center", right: "Right", justify: "Full" };
+  const alignment = alignments[String(text.style.textAlign ?? "left")];
+  if (!alignment || (text.style.lineHeight ?? 1.2) !== 1.2 || (text.style.letterSpacingPx ?? 0) !== 0 ||
+      (text.style.paragraphSpacingPx ?? 0) !== 0) return undefined;
+  const runKeys = ["fontFamily", "fontSizePx", "fontWeight", "fontStyle", "textDecoration", "color"];
+  if (Object.keys(text.style).some(k => ![...runKeys, "textAlign", "lineHeight", "letterSpacingPx", "paragraphSpacingPx"].includes(k))) return undefined;
+  const runs: string[] = [];
+  for (const span of textObjectSpansForRendering(text)) {
+    if (Object.keys(span.style).some(k => !runKeys.includes(k))) return undefined;
+    const style = { ...text.style, ...span.style };
+    // A name lookup, not a scan of the font table per run: Save As stays linear like opening.
+    const font = lookupCdxmlFont(fonts.byName, style.fontFamily);
+    if (!font || typeof style.fontSizePx !== "number" || !(style.fontSizePx > 0) ||
+        ![400, 700].includes(Number(style.fontWeight ?? 400)) ||
+        !["normal", "italic"].includes(String(style.fontStyle ?? "normal")) ||
+        !["none", "underline"].includes(String(style.textDecoration ?? "none")) ||
+        (style.color !== undefined && !normalizeHexColorValue(style.color))) return undefined;
+    const face = (style.fontWeight === 700 ? 1 : 0) | (style.fontStyle === "italic" ? 2 : 0) |
+      (style.textDecoration === "underline" ? 4 : 0) | (span.script === "subscript" ? 32 : span.script === "superscript" ? 64 : 0);
+    const attrs = [`font="${font.id}"`, `size="${formatNumber(cssPxToCdxml(style.fontSizePx))}"`, `face="${face}"`,
+      ...cdxmlColorAttribute(style.color, colors, "")];
+    runs.push(`<s ${attrs.join(" ")}>${escapeXmlText(span.text)}</s>`);
+  }
+  // The converter's editable frame can be wider than the ink bounds. Their aligned
+  // edges (or centers) coincide. Reuse the baseline offset inside those ink bounds.
+  if (!box) {
+    // With only p, the source supplies a baseline, not an ink rectangle.
+    const origin = pointMetadata(text.compatibility?.unknown.cdxmlTextFrameOrigin);
+    const ascent = Math.max(Number(text.style.fontSizePx) || 0,
+      ...text.spans.map(span => Number(span.style.fontSizePx) || 0));
+    const p = origin ? { x: baseline.x + text.x - origin.x, y: baseline.y + text.y - origin.y }
+      : { x: text.x, y: text.y + ascent };
+    return `<t ${xmlAttributes({ id, p: formatPoint(p), Justification: alignment })}>${runs.join("")}</t>`;
+  }
+  const factor = a.Justification === "Center" ? 0.5 : a.Justification === "Right" ? 1 : 0;
+  const saved = text.compatibility?.unknown.cdxmlTextFrameSize;
+  // A non-finite saved size (compatibility data is not schema-checked) is ignored, so BoundingBox never takes a NaN.
+  const savedSize = (key: "width" | "height") => isRecord(saved) && typeof saved[key] === "number" && Number.isFinite(saved[key]) ? saved[key] : undefined;
+  const unusable = saved === undefined ? [] : !isRecord(saved) ? ["width", "height"]
+    : (["width", "height"] as const).filter(key => saved[key] !== undefined && savedSize(key) === undefined);
+  if (unusable.length) {
+    warnings.push({ code: "cdxml.text_frame_size_invalid", sourceObjectId: text.id,
+      message: `${format} export: text ${text.id} has a saved caption frame ${unusable.join(" and ")} that is not a finite number; ` +
+        `it was ignored, and the caption's BoundingBox ${unusable.join(" and ")} was recomputed from its source frame and current size.` });
+  }
+  const resized = (source: number, current: number, before: number | undefined) =>
+    before !== undefined ? Math.max(0, source + current - before) : Math.min(source, current);
+  const width = resized(box.width, text.width, savedSize("width"));
+  const height = resized(box.height, text.height, savedSize("height"));
+  const x = text.x + factor * (text.width - width), y = text.y;
+  return `<t ${xmlAttributes({ id, p: formatPoint({ x: x + baseline.x - box.x, y: y + baseline.y - box.y }),
+    BoundingBox: [formatPoint({ x, y }), formatPoint({ x: x + width, y: y + height })].join(" "),
+    Justification: alignment })}>${runs.join("")}</t>`;
+}
+
+function exportTextObject(text: TextObject, context: VisibleExportContext, allocator: IdAllocator, warnings: CompatibilityConversionWarning[], fonts: CdxmlExportFonts): string {
   const { ids, colors, format } = context;
   const textId = idFor(ids, text.id, allocator);
   const source = text.compatibility?.unknown.cdxmlTextElement;
+  const framedCaption = () => {
+    if (!fonts.plainCaptionIds.has(text.id)) return exportFramedCaption(text, textId, fonts, colors, warnings, format);
+    if (!fonts.captionRunLimitWarned) {
+      fonts.captionRunLimitWarned = true;
+      warnings.push({ code: "cdxml.document_caption_runs_limited", sourceObjectId: text.id,
+        message: `${format} export: the captions in this document have more than ${cdxmlLimits.documentCaptionRuns} styled runs ` +
+          `in total; from text ${text.id} on, captions past that total were written as plain styled text, without their caption frame and run fonts.` });
+    }
+    return undefined;
+  };
+  const plainCaption = fonts.plainCaptionIds.has(text.id);
+  // Its source runs name a font that is not written (exportCdxmlFonts reports it once).
+  let fontNotWritten = text.compatibility?.unknown.cdxmlTextFontOmitted === true;
   if (typeof source === "string") {
-    if (text.compatibility?.unknown.cdxmlTextNativeState === textSourceState(text)) {
+    // A caption past the cap skips the unchanged-source copy too, which would write its frame and run fonts.
+    if (!plainCaption && !fontNotWritten && text.compatibility?.unknown.cdxmlTextNativeState === textSourceState(text)) {
       // Reparse our serialized source rather than injecting compatibility data as unchecked XML.
       try {
         const tree = parseCdxml(source);
         const node = tree.find(node => elementView(node)?.name === "t");
         const element = node && elementView(node);
-        if (node && element) {
+        const runFonts = element ? findElements([node!], "s").flatMap(run => run.attributes.font === undefined ? [] : [run.attributes.font]) : [];
+        fontNotWritten = runFonts.some(id => fonts.notWrittenIds.has(id));
+        // Not in the font warning: say once why such a text was not copied.
+        if (!fontNotWritten && runFonts.some(id => fonts.unwritableIds.has(id))) {
+          fontNotWritten = true;
+          if (!fonts.unwritableIdWarned) {
+            fonts.unwritableIdWarned = true;
+            const labels = [...new Set([...fonts.unwritableIds].map(cdxmlFontIdLabel))];
+            const named = labels.slice(0, 10).join(" or ") + (labels.length > 10 ? ` and ${labels.length - 10} more` : "");
+            warnings.push({ code: "cdxml.font_id_out_of_range", sourceObjectId: text.id,
+              message: `${format} export: from text ${text.id} on, unchanged text whose source runs name font ${named} ` +
+                `(font ids are numbers below ${cdxmlLimits.fontId}) was not copied from its source; it was written from its current ` +
+                "text and styles, its fonts under ids that can be written." });
+          }
+        }
+        // Older documents kept a malformed or non-finite p or BoundingBox verbatim; never copy one back out.
+        const malformedGeometry = node !== undefined && hasMalformedCaptionCoordinates([node]);
+        if (node && element && !fontNotWritten && !malformedGeometry) {
           node[":@"] = { ...element.attributes, id: textId };
-          const point = parseCdxmlPoint(element.attributes.p);
+          const point = pointMetadata(text.compatibility?.unknown.cdxmlTextFrameOrigin) ?? parseCdxmlPoint(element.attributes.p);
           const dx = cssPxToCdxml(text.x - point.x), dy = cssPxToCdxml(text.y - point.y);
           if (dx || dy) {
             visitVisibleCoordinates([node], (x, y) => ({ x: x + dx, y: y + dy }));
@@ -2217,8 +2635,15 @@ function exportTextObject(text: TextObject, context: VisibleExportContext, alloc
         // Invalid compatibility data must not prevent the current native text from being written.
       }
     }
-    warnings.push({ code: "cdxml.text_source_formatting_not_kept", sourceObjectId: text.id,
+    const edited = framedCaption();
+    if (edited) return edited;
+    // The document's one cap warning (or font warning) already says why this caption lost its source formatting.
+    if (!plainCaption && !fontNotWritten) warnings.push({ code: "cdxml.text_source_formatting_not_kept", sourceObjectId: text.id,
       message: `Text ${text.id} (source ${text.compatibility?.originalId ?? "<unnamed>"}) was edited or its source text is unavailable; source formatting was not kept. The current native text is written.` });
+  }
+  if (typeof source !== "string") {
+    const caption = framedCaption();
+    if (caption) return caption;
   }
   const unsupportedTextStyle = (style: Record<string, unknown>) =>
     Object.entries(style).some(([key, value]) => key === "fontWeight" ? value !== 400 && value !== 700
@@ -2303,16 +2728,28 @@ function exportReactionArrowObject(
 
 function exportGraphicObject(
   graphic: GraphicObject,
-  { ids, colors, pageBackgroundColor, format }: VisibleExportContext,
+  { ids, colors, pageBackgroundColor, format, embedNativePayload }: VisibleExportContext,
   allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[]
 ): string {
   if (graphic.graphicKind === "image") {
-    warnings.push({ code: "cdxml.picture_not_saved", message: `CDXML export: picture ${graphic.id} is not saved in CDXML`, sourceObjectId: graphic.id });
+    // CDXML/CDX have no picture element here. The native document carries it, so ChemDraft reopens it;
+    // the visible layer other programs read does not. Say which of the two this file is.
+    const label = format === "CDX" ? "CDX" : "CDXML";
+    const hasPicture = graphic.data.image !== undefined || graphic.data.imageHref !== undefined;
+    const message = !hasPicture ? `${label} export: picture ${graphic.id} has no picture data, so nothing of it is saved in ${label}`
+      : embedNativePayload ? `${label} export: picture ${graphic.id} is kept for ChemDraft in this file's embedded ChemDraft data; other programs that open this ${label} will not show it`
+        : `${label} export: picture ${graphic.id} is not saved in this ${label} (no ChemDraft data is embedded), so it is lost when the file is reopened`;
+    warnings.push({ code: "cdxml.picture_not_saved", message, sourceObjectId: graphic.id });
     return "";
   }
   const graphicId = idFor(ids, graphic.id, allocator);
   const sourceElementName = graphic.compatibility?.unknown.cdxmlElementName;
+  const exactArc = exportExplicitArc(graphic, graphicId, warnings, colors);
+  if (exactArc) {
+    warnForGraphicCdxmlLimitations(graphic, warnings, false, colors);
+    return exactArc;
+  }
   const curve = sourceElementName === "curve" ? graphic : sourceElementName === "arrow" ? undefined : nativeCurveGraphic(graphic);
   warnForGraphicCdxmlLimitations(graphic, warnings, Boolean(curve), colors);
   if ((graphic.graphicKind === "unknown" || graphic.graphicKind === "ellipse") && graphic.compatibility?.unknown.cdxmlElementName === "graphic") {
@@ -2661,11 +3098,18 @@ function exportGraphicAsCdxmlGraphic(
     return "";
   }
   const rectangle = type === "Rectangle" ? cdxmlRectangleStyle(graphic, pageBackgroundColor, warnings, format) : undefined;
+  // A CDXML reader takes a Graphic Arc's ellipse from its BoundingBox (center and inset half-size),
+  // so the box is the stored ellipse's frame. It is the object's own frame for an arc never edited.
+  const arcFrame = type === "Arc" ? cdxmlGraphicArcFrame(graphic) : undefined;
+  const boundingBox = arcFrame ? formatXyBoundingBox(objectCornerPoints(arcFrame))
+    : cdxmlBoundingBoxForGraphic(graphic, objectCornerPoints(graphic));
+  if (type === "Arc" && graphic.rotation) warnings.push({ code: "cdxml.arc_rotation_payload_only", sourceObjectId: graphic.id,
+    message: `${format} export: arc ${graphic.id} is written unrotated; a ${format} arc cannot carry its ${formatNumber(graphic.rotation)} degree rotation, which is kept only in the native document.` });
   const attrs = [
     `id="${graphicId}"`,
     ...(rectangle ? cdxmlColorAttribute(rectangle.color, colors) : cdxmlGraphicColorAttribute(graphic, warnings, colors)),
     `GraphicType="${type}"`,
-    `BoundingBox="${escapeXmlAttribute(cdxmlBoundingBoxForGraphic(graphic, objectCornerPoints(graphic)))}"`,
+    `BoundingBox="${escapeXmlAttribute(boundingBox)}"`,
     ...(type === "Line" || type === "Arc" ? cdxmlLineTypeAttributes(graphic) : []),
     ...(rectangle?.attributes ?? []),
     ...cdxmlShapeSubtypeAttributes(graphic)
@@ -2683,14 +3127,118 @@ function exportGraphicAsCdxmlGraphic(
   return `<graphic ${attrs.join(" ")}/>`;
 }
 
+// The enclosing SVG frame includes padding. Center and radii in the editable path are
+// the ellipse itself. A cubic spline or axes built from the chord change the drawing.
+function exportExplicitArc(graphic: GraphicObject, id: string, warnings: CompatibilityConversionWarning[], colors: ExportColorTable): string | undefined {
+  const d = graphic.data, center = d.arcCenter, rx = d.arcRadiusX, ry = d.arcRadiusY;
+  const start = d.arcStartRadians, sweep = d.arcSweepRadians;
+  const source = preservedCurveAttributes(graphic.compatibility?.unknown.sourceCdxmlAttributes);
+  const sourceSize = parseNumber(source.HeadSize);
+  if (d.artPathKind !== "arc" || !center || !rx || !ry || rx <= 0 || ry <= 0 || start === undefined ||
+      !sweep || Math.abs(sweep) > 2 * Math.PI || graphic.rotation || d.pathControlPoint || d.dualShaft || d.shaftMark ||
+      !sourceSize || sourceSize <= 0 || graphicHasVisibleFill(graphic)) return undefined;
+  const markers = [d.markerEnd, d.markerStart].filter((m): m is GraphicMarker => !!m && m.kind !== "none");
+  const marker = markers[0];
+  if (markers.some(m => !cdxmlArrowheadForMarker(m) || m.angleDegrees || m.sizePx !== marker.sizePx ||
+      cdxmlArrowheadForMarker(m)?.type !== cdxmlArrowheadForMarker(marker)?.type) || !marker?.sizePx) return undefined;
+  const headAttrs = cdxmlHeadDimensions(marker.sizePx, sourceSize, source);
+  const end = ellipsePointAtRadians(center, rx, ry, start + sweep);
+  const begin = ellipsePointAtRadians(center, rx, ry, start);
+  const geometry = { id, BoundingBox: formatXyBoundingBox([{ x: center.x - rx, y: center.y - ry },
+    { x: center.x + rx, y: center.y + ry }]), AngularSize: formatArcSweepDegrees(radiansToDegrees(sweep), graphic.id, warnings),
+    Center3D: formatXyPoint(center), MajorAxisEnd3D: formatXyPoint({ x: center.x + rx, y: center.y }),
+    MinorAxisEnd3D: formatXyPoint({ x: center.x, y: center.y + ry }), Tail3D: formatXyPoint(begin), Head3D: formatXyPoint(end) };
+  // Half-head handedness and hollow vs open are not distinguished by the native marker kind.
+  // Retain the original spelling only while that end still has the corresponding native kind.
+  const sourceMarkers = cdxmlArrowMarkers({ name: "arrow", attributes: source, children: [] });
+  const head = (m: GraphicMarker | undefined, original: GraphicMarker | undefined, spelling: string) =>
+    m?.kind && m.kind === original?.kind && spelling ? spelling : cdxmlArrowheadForMarker(m)?.head ?? "None";
+  const currentType = cdxmlArrowheadForMarker(marker)!.type;
+  const type = source.ArrowheadType === "Hollow" && currentType === "Angle" ? "Hollow" : currentType;
+  Object.assign(headAttrs, { ArrowheadHead: head(d.markerEnd, sourceMarkers.markerEnd, source.ArrowheadHead),
+    ArrowheadTail: head(d.markerStart, sourceMarkers.markerStart, source.ArrowheadTail), ArrowheadType: type });
+  const attrs = [xmlAttributes(geometry), xmlAttributes(headAttrs), ...cdxmlGraphicColorAttribute(graphic, warnings, colors),
+    ...cdxmlLineTypeAttributes(graphic), ...cdxmlArrowLineWidthAttributes(graphic)];
+  return `<arrow ${attrs.join(" ")}/>`;
+}
+
+/**
+ * A stored arc's AngularSize. Four decimals round a sweep under 0.00005 degrees to 0, which no
+ * reader takes as an arc (it reopened at the old 1 degree minimum), so a tiny sweep keeps as many
+ * decimals as its first four significant digits need. Past 100 decimals (a sweep no drawing can
+ * show) it is written as the smallest such value, with a warning.
+ */
+function formatArcSweepDegrees(degrees: number, graphicId: string, warnings: CompatibilityConversionWarning[]): string {
+  const text = formatNumber(degrees);
+  if (Number(text) !== 0 || degrees === 0) return text;
+  const decimals = 3 - Math.floor(Math.log10(Math.abs(degrees)));
+  if (decimals <= 100) return degrees.toFixed(decimals).replace(/0+$/, "");
+  warnings.push({ code: "cdxml.arc_sweep_rounded", sourceObjectId: graphicId,
+    message: `CDXML export: arc arrow ${graphicId} sweeps ${degrees} degrees, less than CDXML can write; it was written with the smallest sweep CDXML can hold (1e-100 degrees).` });
+  return `${degrees < 0 ? "-" : ""}0.${"0".repeat(99)}1`;
+}
+
+// Read genuine axis-aligned ellipse axes. Older files also used Center3D/axes for a
+// chord; require both stated endpoints to agree before treating these fields as an arc.
+function explicitArcFromCdxml(a: Record<string,string>): GraphicObject["data"] | undefined {
+  if (!(Number(a.HeadSize) > 0) || ["Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D", "Head3D", "Tail3D"].some(
+    key => Number(a[key]?.trim().split(/\s+/)[2] ?? 0) !== 0)) return undefined;
+  const center = parseCdxmlXyPoint(a.Center3D), major = parseCdxmlXyPoint(a.MajorAxisEnd3D), minor = parseCdxmlXyPoint(a.MinorAxisEnd3D);
+  const tail = parseCdxmlXyPoint(a.Tail3D), head = parseCdxmlXyPoint(a.Head3D), degrees = parseNumber(a.AngularSize);
+  if (!center || !major || !minor || !tail || !head || !degrees || Math.abs(degrees) > 360) return undefined;
+  const rx = major.x - center.x, ry = minor.y - center.y;
+  if (rx <= 0 || ry <= 0 || Math.abs(major.y - center.y) > 0.001 || Math.abs(minor.x - center.x) > 0.001) return undefined;
+  const start = Math.atan2((tail.y - center.y) / ry, (tail.x - center.x) / rx);
+  const sweep = degreesToRadians(degrees);
+  for (const [point, angle] of [[tail, start], [head, start + sweep]] as const) {
+    const expected = ellipsePointAtRadians(center, rx, ry, angle);
+    if (Math.hypot(expected.x - point.x, expected.y - point.y) > 0.002) return undefined;
+  }
+  return { artPathKind: "arc", arcCenter: center, arcRadiusX: rx, arcRadiusY: ry, arcStartRadians: start, arcSweepRadians: sweep };
+}
+
+function cdxmlHeadDimensions(sizePx: number, sourceSize: number, source: Record<string, string>): Record<string, string> {
+  const size = cssPxToCdxml(sizePx) * 100;
+  const scale = size / sourceSize;
+  const headAttrs: Record<string,string> = { HeadSize: formatNumber(size) };
+  for (const name of ["ArrowheadWidth", "ArrowheadCenterSize"]) {
+    const value = parseNumber(source[name]);
+    if (value !== undefined) headAttrs[name] = formatNumber(value * scale);
+  }
+  return headAttrs;
+}
+
+// One set of dimensions applies to both ends in CDXML. Use the current editable
+// marker length and scale the retained width and inset by the same factor. A stored arc
+// keeps its HeadSize even without heads: the reader recognizes an explicit arc by it.
+// Head dimensions do not depend on the shaft, so a wavy shaft keeps them as a straight one does.
+function cdxmlStraightHeadDimensions(graphic: GraphicObject, warnings: CompatibilityConversionWarning[], storedArc = false): string[] {
+  const kind = graphic.data.artPathKind;
+  if (kind !== "line" && kind !== "wavy" && !storedArc) return [];
+  const source = preservedCurveAttributes(graphic.compatibility?.unknown.sourceCdxmlAttributes);
+  const sourceSize = parseNumber(source.HeadSize);
+  if (!sourceSize || sourceSize <= 0) return [];
+  const markers = [graphic.data.markerEnd, graphic.data.markerStart].filter(
+    (marker): marker is GraphicMarker => !!cdxmlArrowheadForMarker(marker));
+  if (storedArc && !markers.length) return [`HeadSize="${formatNumber(sourceSize)}"`];
+  const size = markers[0]?.sizePx;
+  if (!size || size <= 0) return [];
+  if (markers.some(m => m.sizePx !== size)) warnings.push({
+    code: "cdxml.arrow_marker_payload_only", sourceObjectId: graphic.id,
+    message: "CDXML uses one head size for both ends. The two editable marker sizes are retained in the native document."
+  });
+  return [xmlAttributes(cdxmlHeadDimensions(size, sourceSize, source))];
+}
+
 function exportGraphicAsCdxmlArrow(
   graphic: GraphicObject,
   graphicId: string,
   warnings: CompatibilityConversionWarning[],
   colors: ExportColorTable
 ): string {
-  const line = graphicLineEndpointsForCdxml(graphic);
   const isArc = graphic.data.artPathKind === "arc" && !pointMetadata(graphic.data.pathControlPoint);
+  const stored = isArc ? storedArcForCdxml(graphic, warnings) : undefined;
+  const line = stored ?? graphicLineEndpointsForCdxml(graphic);
   const attrs = [
     `id="${graphicId}"`,
     `BoundingBox="${escapeXmlAttribute(cdxmlBoundingBoxForGraphic(graphic, objectCornerPoints(graphic)))}"`,
@@ -2700,12 +3248,40 @@ function exportGraphicAsCdxmlArrow(
     'FillType="None"',
     ...cdxmlArrowheadAttributes(graphic, warnings),
     ...cdxmlArrowShaftAttributes(graphic),
-    ...(isArc ? [`AngularSize="${escapeXmlAttribute(cdxmlAngularSizeForGraphic(graphic))}"`] : []),
+    ...cdxmlStraightHeadDimensions(graphic, warnings, Boolean(stored)),
+    ...(isArc ? [`AngularSize="${escapeXmlAttribute(stored ? formatArcSweepDegrees(radiansToDegrees(stored.sweep), graphic.id, warnings)
+      : cdxmlAngularSizeForGraphic(graphic))}"`] : []),
     `Head3D="${formatXyPoint(line.end)}"`,
     `Tail3D="${formatXyPoint(line.start)}"`,
-    ...cdxmlLineAxisAttributes(line.start, line.end)
+    ...(stored?.axes ?? cdxmlLineAxisAttributes(line.start, line.end))
   ];
   return `<arrow ${attrs.join(" ")}/>`;
+}
+
+// An arc that carries its own ellipse is written as drawn (the renderer's fallbacks for a missing
+// field included); axes from the chord or endpoints from the padded frame would move it.
+function storedArcForCdxml(graphic: GraphicObject, warnings: CompatibilityConversionWarning[]):
+  { start: Point; end: Point; sweep: number; axes: string[] } | undefined {
+  const d = graphic.data;
+  if (d.arcCenter === undefined && d.arcRadiusX === undefined && d.arcRadiusY === undefined) return undefined;
+  const finite = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  const center = pointMetadata(d.arcCenter) ?? objectCenter(graphic);
+  // A valid stored radius (the reader keeps any positive one) is written as stored, the same as the
+  // exact writer; only a missing or invalid radius takes the frame-based fallback and its minimum.
+  const radius = (v: unknown) => { const r = finite(v); return r !== undefined && r > 0 ? r : undefined; };
+  const rx = radius(d.arcRadiusX) ?? Math.max(graphic.width / 2 - 4, 1);
+  const ry = radius(d.arcRadiusY) ?? Math.max(graphic.height / 2 - 4, 1);
+  // A valid stored sweep (the reader accepts 0 < |sweep| <= 360 degrees) is written as stored, the
+  // same as the exact writer; only a missing or out-of-range sweep takes the legacy clamp.
+  const storedSweep = finite(d.arcSweepRadians);
+  const sweep = storedSweep && Math.abs(storedSweep) <= 2 * Math.PI ? storedSweep : nativeGraphicArcAngles(graphic).sweepRadians;
+  const startRadians = finite(d.arcStartRadians) ?? -Math.PI / 2 - sweep / 2;
+  const endRadians = startRadians + sweep;
+  if (graphic.rotation) warnings.push({ code: "cdxml.arc_rotation_payload_only", sourceObjectId: graphic.id,
+    message: `CDXML export: arc arrow ${graphic.id} is written unrotated; its ${formatNumber(graphic.rotation)} degree rotation is kept only in the native payload.` });
+  return { start: ellipsePointAtRadians(center, rx, ry, startRadians), end: ellipsePointAtRadians(center, rx, ry, endRadians), sweep,
+    axes: [`Center3D="${formatXyPoint(center)}"`, `MajorAxisEnd3D="${formatXyPoint({ x: center.x + rx, y: center.y })}"`,
+      `MinorAxisEnd3D="${formatXyPoint({ x: center.x, y: center.y + ry })}"`] };
 }
 
 /** Use real Arrow objects in both CDXML and binary CDX (0x8021), with directed endpoints.
@@ -2802,7 +3378,8 @@ function exportGraphicAsCdxmlCurve(
   if (colorIndex !== undefined) attributes.color = String(colorIndex);
   else {
     delete attributes.color;
-    warnings.push({ code: "cdxml.graphic_color_approximation",
+    // A valid color left out of a full table is reported once for the document (cdxml.color_table_full).
+    if (!color) warnings.push({ code: "cdxml.graphic_color_approximation",
       message: `Curve color "${graphic.style.strokeColor}" cannot be represented in the CDXML color table.`, sourceObjectId: graphic.id });
   }
   const sourceStyle = graphicStyleFromCdxmlCurve({ name: "curve", attributes, children: [] }, { colorByIndex: new Map(), warnings: [] });
@@ -3093,18 +3670,42 @@ function moleculePartColor(colors: unknown, id: string): unknown {
 function cdxmlColorAttribute(color: unknown, colors: ExportColorTable, inherited = defaultCdxmlStrokeColor): string[] {
   const normalized = normalizeHexColorValue(color);
   if (!normalized || normalized === inherited) return [];
-  return [`color="${cdxmlColorIndexForHex(normalized, colors)}"`];
+  const index = cdxmlColorIndexForHex(normalized, colors);
+  return index === undefined ? [] : [`color="${index}"`];
 }
 
+/**
+ * The color's index, adding it to the table if needed. Undefined when the color is invalid, or when
+ * the table is full (16-bit indices: no index past 65535): the color is then recorded as unplaced,
+ * and its object or run is written without a color attribute, so it shows the default (or its
+ * caption's) color, with the export's one cdxml.color_table_full warning. Not the nearest color in
+ * the table: finding it costs a scan of up to 65,534 entries per color, and a crafted palette's
+ * "nearest" entry can still be far off, where the default is predictable and the warning names
+ * every color that was not written.
+ */
 function cdxmlColorIndexForHex(color: string, colors: ExportColorTable): number | undefined {
   const normalized = normalizeHexColor(color);
   if (!normalized) return undefined;
   let index = colors.indexOf(normalized);
   if (index < 0) {
+    if (colors.length >= cdxmlLimits.colorTable) {
+      (colors.unplaced ??= new Set()).add(normalized);
+      return undefined;
+    }
     index = colors.length;
     colors.push(normalized);
   }
   return index + 2;
+}
+
+function cdxmlColorTableFullWarning(unplaced: ReadonlySet<string>, format: "cdxml" | "cdx", embedded: boolean): CompatibilityConversionWarning {
+  const list = [...unplaced];
+  const named = list.slice(0, 10).join(", ") + (list.length > 10 ? ` and ${list.length - 10} more` : "");
+  const one = list.length === 1;
+  return warning("cdxml.color_table_full", `${format.toUpperCase()} export: the color table is full ` +
+    `(${cdxmlLimits.colorTable} colors, the most its 16-bit color indices allow); ${one ? "color" : "colors"} ${named} ` +
+    `could not be added, so text and objects in ${one ? "it are" : "them are"} written without their own color and show the default or inherited color` +
+    `${embedded ? " in other apps (the embedded ChemDraft document keeps them)" : ""}.`);
 }
 
 function normalizeHexColor(color: string): string | undefined {
@@ -3160,7 +3761,7 @@ function cdxmlAngularSizeForGraphic(graphic: GraphicObject): string {
   if (graphic.data.arcSweepRadians === undefined && typeof imported === "string" && imported.trim().length > 0) {
     return imported;
   }
-  return formatNumber(radiansToDegrees(clampArcSweepRadians(graphic.data.arcSweepRadians ?? Math.PI)));
+  return formatNumber(radiansToDegrees(clampArcSweepRadians(finiteArcSweepRadians(graphic) ?? Math.PI)));
 }
 
 function cdxmlLineAxisAttributes(start: Point, end: Point): string[] {
@@ -3193,17 +3794,49 @@ function graphicLineEndpointsForCdxml(graphic: GraphicObject): { start: Point; e
 
 function circularGraphicArcEndpoints(graphic: GraphicObject): { start: Point; end: Point } {
   const angles = nativeGraphicArcAngles(graphic);
-  const center = objectCenter(graphic);
-  const rx = Math.max(graphic.width / 2 - 4, 1);
-  const ry = Math.max(graphic.height / 2 - 4, 1);
+  const { center, rx, ry } = nativeGraphicArcEllipse(graphic);
   return {
     start: ellipsePointAtRadians(center, rx, ry, angles.startRadians),
     end: ellipsePointAtRadians(center, rx, ry, angles.endRadians)
   };
 }
 
+/**
+ * The ellipse a native arc is drawn on, with the renderer's own fallbacks (art-engine
+ * circularGraphicArcGeometry): the stored center and radii when they are valid, else the frame's
+ * center and its inset half-size, every radius at least 1. A handle-edited arc stores its ellipse and
+ * shrinks its frame to the drawn arc, so the frame alone no longer describes it.
+ */
+function nativeGraphicArcEllipse(graphic: GraphicObject): { center: Point; rx: number; ry: number } {
+  const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  return {
+    center: pointMetadata(graphic.data.arcCenter) ?? objectCenter(graphic),
+    rx: Math.max(finite(graphic.data.arcRadiusX) ?? graphic.width / 2 - 4, 1),
+    ry: Math.max(finite(graphic.data.arcRadiusY) ?? graphic.height / 2 - 4, 1)
+  };
+}
+
+/**
+ * The frame to write for a Graphic Arc. A reader takes the ellipse from it (its center, and its
+ * half-size less a 4 px inset, at least 1), so it is the stored ellipse plus that inset; an arc whose
+ * own frame already gives that ellipse (one never handle-edited) keeps its frame.
+ */
+function cdxmlGraphicArcFrame(graphic: GraphicObject): { x: number; y: number; width: number; height: number } | undefined {
+  const { center, rx, ry } = nativeGraphicArcEllipse(graphic);
+  const frameCenter = objectCenter(graphic), tolerance = 0.005;
+  if (Math.abs(frameCenter.x - center.x) <= tolerance && Math.abs(frameCenter.y - center.y) <= tolerance &&
+      Math.abs(Math.max(graphic.width / 2 - 4, 1) - rx) <= tolerance &&
+      Math.abs(Math.max(graphic.height / 2 - 4, 1) - ry) <= tolerance) return undefined;
+  return { x: center.x - rx - 4, y: center.y - ry - 4, width: 2 * rx + 8, height: 2 * ry + 8 };
+}
+
+function finiteArcSweepRadians(graphic: GraphicObject): number | undefined {
+  const sweep = graphic.data.arcSweepRadians;
+  return typeof sweep === "number" && Number.isFinite(sweep) ? sweep : undefined;
+}
+
 function nativeGraphicArcAngles(graphic: GraphicObject): { startRadians: number; sweepRadians: number; endRadians: number } {
-  const sweepRadians = clampArcSweepRadians(graphic.data.arcSweepRadians ?? Math.PI);
+  const sweepRadians = clampArcSweepRadians(finiteArcSweepRadians(graphic) ?? Math.PI);
   const startRadians = typeof graphic.data.arcStartRadians === "number" && Number.isFinite(graphic.data.arcStartRadians)
     ? graphic.data.arcStartRadians
     : -Math.PI / 2 - sweepRadians / 2;
@@ -3315,16 +3948,18 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   }
 
   const importTransform = importTransformForTree(tree);
-  const colorTable = importCdxmlColorTable(tree, warnings);
-  const fonts = findElements(tree, "fonttable").flatMap(table => childElements(table, "font").map(font => font.attributes));
+  const colorTable = importCdxmlColorTable(tree, sourceFormat, warnings);
+  const fonts = importCdxmlFonts(tree, sourceFormat, warnings);
   const root = tree.map(elementView).find(element => element?.name.toLowerCase() === "cdxml");
   const isChemDraftSource = root?.attributes.CreationProgram === chemDraftCreationProgram;
   const curveLineDefaults = cdxmlCurveLineDefaults(root?.attributes ?? {});
   const base = createEmptyDocument({ title: `Imported ${sourceFormat}.chemdraft`, now: nativeImportTimestamp });
   let importedPages: DocumentPage[];
+  // One budget for the root page setup every page stores (cdxmlLimits.rootPageAttributeCopyChars).
+  const rootPageBudget = { chars: 0 };
   try {
     importedPages = pageElements.map((pageElement, pageIndex) => {
-      const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {});
+      const pageTemplate = importPageSetup(base.pages[0], pageElement.attributes, root?.attributes ?? {}, rootPageBudget);
       restorePageOffset(pageElement, warnings, sourceFormat);
       const importedPage = applyImportTransformToPageObjects(
         importPageObjects(pageElement, pageIndex, warnings, colorTable, fonts, curveLineDefaults, sourceFormat, isChemDraftSource),
@@ -3344,7 +3979,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
         objects: importedPage.objects,
         crossings: importedPage.crossings
       };
-      addImportedRadicalMarks(page);
+      addImportedRadicalMarks(page, warnings);
       return page;
     });
   } catch (error) {
@@ -3352,6 +3987,7 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
       warnings: [warning("cdxml.values_out_of_range", `${sourceFormat} import failed: ${errorMessage(error)}`)]
     };
   }
+  attachDocumentColorTable(importedPages, colorTable);
   const objectCount = importedPages.reduce((count, page) => count + page.objects.length, 0);
   if (objectCount === 0) {
     return {
@@ -3389,42 +4025,28 @@ function importVisibleCdxmlFromTree(tree: OrderedXmlTree, sourceFormat: "CDXML" 
   return { document: withBracketChemistryWarnings(parsed.data), warnings };
 }
 
-/** `markRadicals` is a mark contribution, never an intrinsic atom radical. Supply the same
- * editable handle the atom tool creates, or the desktop commit normalizer must remove it.
- * Run after source coordinate transforms so placement sees the final page and atom positions. */
-function addImportedRadicalMarks(page: DocumentPage): void {
-  const marks = page.objects.filter((object): object is ElectronMarkObject => object.type === "electron-mark");
-  const ids = new Set(page.objects.map(object => object.id));
-  for (const molecule of page.objects.filter((object): object is MoleculeObject => object.type === "molecule")) {
-    for (const atom of molecule.atoms) {
-      const carried = marks.filter(mark => mark.anchor.kind === "atom" && mark.anchor.objectId === molecule.id && mark.anchor.atomId === atom.id)
-        .reduce((sum, mark) => sum + (mark.markKind === "radical-dot" || mark.markKind === "charge" && mark.radical ? 1 : 0), 0);
-      const missing = (atom.markRadicals ?? 0) - carried;
-      for (let index = 0; index < missing; index++) {
-        const point = nativeRadicalPlacementPointForAtom(molecule, atom.id, page.objects, page.width, page.height)!;
-        const size = nativeChargeMarkSizePx;
-        const baseId = `${molecule.id}_${atom.id}_radical_${index + 1}`;
-        let id = baseId;
-        while (ids.has(id)) id += "_";
-        ids.add(id);
-        const mark: ElectronMarkObject = {
-          id, type: "electron-mark", markKind: "radical-dot",
-          x: Math.max(0, Math.min(point.x - size / 2, page.width - size)),
-          y: Math.max(0, Math.min(point.y - size / 2, page.height - size)),
-          width: size, height: size, rotation: 0, style: { source: "chemdraft-native-charge" },
-          anchor: { kind: "atom", objectId: molecule.id, atomId: atom.id },
-          atomAssociation: "explicit"
-        };
-        const atomPoint = transformPointForObject(molecule, atom);
-        mark.compatibility = { warnings: [], unknown: { cdxmlRadicalMarkPlacement: {
-          x: mark.x, y: mark.y, offsetX: mark.x - atomPoint.x, offsetY: mark.y - atomPoint.y,
-          objectId: molecule.id, atomId: atom.id
-        } } };
-        page.objects.push(mark);
-        marks.push(mark);
-      }
-    }
-  }
+// Symbol endpoints are directional, unlike the normalized corners used for ordinary graphics.
+function importLonePair(
+  element: XmlElementView, id: string, colorTable: CdxmlColorTable
+): ElectronMarkObject | undefined {
+  const a = element.attributes;
+  if (a.GraphicType !== "Symbol" || a.SymbolType !== "LonePair" ||
+      Object.keys(a).some(key => !["id", "GraphicType", "SymbolType", "BoundingBox", "color"].includes(key))) return undefined;
+  const refs = childElements(element, "represent");
+  if (refs.length > 1 || element.children.some(child => {
+    const view = elementView(child);
+    return view ? view.name !== "represent" : String(child["#text"] ?? "").trim().length > 0;
+  }) || refs.some(ref => ref.attributes.attribute !== "Radical" || !ref.attributes.object)) return undefined;
+  const points = a.BoundingBox?.trim().split(/\s+/).map(Number);
+  if (points?.length !== 4 || !points.every(Number.isFinite)) return undefined;
+  const [cx, cy, hx, hy] = points.map(cdxmlToCssPx);
+  const radius = Math.hypot(cx - hx, cy - hy);
+  if (!radius || !Number.isFinite(radius * 2)) return undefined;
+  const color = colorForCdxmlIndex(a.color, colorTable);
+  return { id, type: "electron-mark", markKind: "lone-pair", width: 2 * radius, height: 2 * radius,
+    x: cx - radius, y: cy - radius, rotation: Math.atan2(cy - hy, cx - hx) * 180 / Math.PI,
+    style: color ? { color } : {}, anchor: { kind: "point", point: { x: cx, y: cy } }, atomAssociation: "explicit",
+    compatibility: { sourceFormat: "cdxml", originalId: a.id, warnings: [], unknown: { cdxmlCoordinateSpace: "xy" } } };
 }
 
 function importPageObjects(
@@ -3432,13 +4054,14 @@ function importPageObjects(
   pageIndex: number,
   warnings: CompatibilityConversionWarning[],
   colorTable: CdxmlColorTable,
-  fonts: readonly CdxmlFont[],
+  fonts: CdxmlImportFonts,
   curveLineDefaults: Record<string, string>,
   sourceFormat: "CDXML" | "CDX",
   isChemDraftSource: boolean
 ): { objects: DocumentObject[]; crossings: CrossingOverride[] } {
   const objects: DocumentObject[] = [];
   const bracketGroups: XmlElementView[] = [];
+  const lonePairRefs = new Map<ElectronMarkObject, string>();
   const context: ImportPageContext = {
     sourceFormat,
     isChemDraftSource,
@@ -3450,7 +4073,9 @@ function importPageObjects(
     colorTable,
     fonts,
     curveLineDefaults: { ...curveLineDefaults, ...cdxmlCurveLineDefaults(pageElement.attributes) },
-    preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0
+    preserveReactionIds: findElements(pageElement.children, "scheme").length > 0 || findElements(pageElement.children, "step").length > 0,
+    atomAnchorsBySourceId: new Map(),
+    nodeCountBySourceId: new Map()
   };
   const schemes: XmlElementView[] = [];
   // A step need not have a scheme wrapper. Collect these even inside containers whose
@@ -3466,7 +4091,19 @@ function importPageObjects(
   collectStandaloneSteps(pageElement);
   const rootsBySourceId = new Map<string, string[]>();
   const supersededBySourceId = new Map<string, string>();
-  context.preserveReactionIds ||= findElements(pageElement.children, "bracketedgroup").length > 0;
+  // A caption lifted out of a fragment, keyed by its element: that fragment's frame places a caption
+  // whose own position and BoundingBox are both missing or malformed.
+  const fragmentFrameForCaption = new Map<XmlElementView, { x: number; y: number; width: number; height: number }>();
+  context.preserveReactionIds ||= findElements(pageElement.children, "bracketedgroup").length > 0 ||
+    findElements(pageElement.children, "represent").some(ref => ref.attributes.attribute === "Radical");
+  if (context.preserveReactionIds) {
+    // Lone-pair references are decided over the whole page before any of them resolves: an id
+    // carried by two nodes anywhere (another fragment, a skipped one, an abbreviation node) is ambiguous.
+    for (const node of findElements(pageElement.children, "n")) {
+      const sourceId = node.attributes.id;
+      if (sourceId !== undefined) context.nodeCountBySourceId.set(sourceId, (context.nodeCountBySourceId.get(sourceId) ?? 0) + 1);
+    }
+  }
   const stepReferencedIds = new Set(findElements(pageElement.children, "step").flatMap(step =>
     reactionListAttributes.flatMap(attribute => splitCdxmlIdList(step.attributes[attribute]))));
   let objectIndex = 1;
@@ -3507,7 +4144,9 @@ function importPageObjects(
         })
       });
       const molecule = single(importFragment(separateDisplayChildren(element), pageIndex, objectIndex, warnings, context));
+      const fragmentFrame = parseCdxmlXyBoundingBox(element.attributes.BoundingBox) ?? finiteFrame(molecule.objects[0]);
       for (const child of displayChildren) {
+        if (child.name === "t" && fragmentFrame) fragmentFrameForCaption.set(child, fragmentFrame);
         const imported = importElement(child);
         molecule.objects.push(...imported.objects);
         molecule.rootIds.push(...imported.rootIds);
@@ -3515,9 +4154,15 @@ function importPageObjects(
       return molecule;
     }
     if (element.name === "t") {
-      return single(importText(element, pageIndex, objectIndex, context));
+      return single(importText(element, pageIndex, objectIndex, context, fragmentFrameForCaption.get(element)));
     }
     if (element.name === "graphic") {
+      const mark = importLonePair(element, `cdxml_lone_pair_${pageIndex + 1}_${objectIndex}`, colorTable);
+      if (mark) {
+        const ref = childElements(element, "represent")[0]?.attributes.object;
+        if (ref) lonePairRefs.set(mark, ref);
+        return single(mark);
+      }
       return single(importGraphic(element, pageIndex, objectIndex, context));
     }
     if (element.name === "bracketedgroup") {
@@ -3617,6 +4262,14 @@ function importPageObjects(
       continue;
     }
     objects.push(...importElement(element).objects);
+  }
+  if (lonePairRefs.size) {
+    for (const [mark, ref] of lonePairRefs) {
+      const anchor = context.atomAnchorsBySourceId.get(ref);
+      if (anchor) mark.anchor = anchor;
+      else warnings.push({ code: "cdxml.lone_pair_anchor_unresolved", sourceObjectId: mark.id,
+        message: `Lone-pair symbol has no unique atom with id "${ref}"; imported at its drawn position without an atom attachment.` });
+    }
   }
   const objectsById = new Map(objects.map(object => [object.id, object]));
   // Visible export puts standalone steps in standard scheme containers. This supplies no
@@ -3887,13 +4540,20 @@ function transposePoint(point: Point): Point {
 interface ExpandedCdxmlNodes {
   atomElements: XmlElementView[];
   bondElements: XmlElementView[];
-  /** Abbreviation node id -> the nested atom id its outer bonds should attach to. */
-  attachmentByCdxmlId: Map<string, string>;
-  /** Abbreviation node id -> the label to keep when the nested fragment could not be expanded. */
-  literalLabelByCdxmlId: Map<string, string>;
+  /**
+   * Every expanded abbreviation (an alias), inner ones before the abbreviation holding them, with
+   * the id its connection point names in its nested fragment, if it has one. A list, never a map
+   * keyed by id: two aliases carrying one id are both kept, so `resolveCdxmlFragmentSourceIds` sees
+   * the clash. An abbreviation without an attachment is listed too: it still carries its id.
+   */
+  aliases: { aliasCdxmlId: string; attachmentCdxmlId?: string }[];
+  /** Node -> the label it keeps as a literal one. Keyed by the node itself, never by its id. */
+  literalLabelByNode: Map<XmlElementView, string>;
   abbreviations: {
     source: XmlElementView;
-    atomCdxmlIds: string[];
+    /** The expanded nodes this abbreviation stands for, by element: membership never resolves an id. */
+    atomNodes: XmlElementView[];
+    /** The id its connection point names; resolved, like every id, by `resolveCdxmlFragmentSourceIds`. */
     attachmentCdxmlId?: string;
     expanded: boolean;
     depth: number;
@@ -3908,8 +4568,8 @@ function expandCdxmlAbbreviationNodes(
 ): ExpandedCdxmlNodes {
   const expandedAtoms: XmlElementView[] = [];
   const expandedBonds: XmlElementView[] = [...bondElements];
-  const attachmentByCdxmlId = new Map<string, string>();
-  const literalLabelByCdxmlId = new Map<string, string>();
+  const aliases: ExpandedCdxmlNodes["aliases"] = [];
+  const literalLabelByNode = new Map<XmlElementView, string>();
   const abbreviations: ExpandedCdxmlNodes["abbreviations"] = [];
 
   for (const atomElement of atomElements) {
@@ -3925,9 +4585,9 @@ function expandCdxmlAbbreviationNodes(
         (statedElement === undefined || atomicNumberForElementSymbol(statedElement) === undefined) && cdxmlAtomLabelText(atomElement);
       if (["Nickname", "Fragment", "Formula", "GenericNickname", "Monomer", "4", "5", "6", "7", "14"].includes(atomElement.attributes.NodeType) || unspecifiedLabel) {
         const label = cdxmlAtomLabelText(atomElement);
-        literalLabelByCdxmlId.set(nodeId, label ?? "*");
+        literalLabelByNode.set(atomElement, label ?? "*");
         // Keep the source kind, charge, annotations and label runs for visible interchange.
-        abbreviations.push({ source: atomElement, atomCdxmlIds: [nodeId], expanded: false, depth });
+        abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
         warnings.push({
           code: "cdxml.abbreviation_not_expanded",
           sourceObjectId: nodeId,
@@ -3937,7 +4597,7 @@ function expandCdxmlAbbreviationNodes(
         });
       } else if (depth > 0) {
         // Live atoms inside rebuilt superatoms need the same attribute merge as literal nodes.
-        abbreviations.push({ source: atomElement, atomCdxmlIds: [nodeId], expanded: false, depth });
+        abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
       }
       continue;
     }
@@ -3973,9 +4633,9 @@ function expandCdxmlAbbreviationNodes(
         message: `Kept abbreviation node ${nodeId}${label ? ` ("${label}")` : ""} as ${keptAs}: ${notExpandableReason}`
       });
       expandedAtoms.push(atomElement);
-      abbreviations.push({ source: atomElement, atomCdxmlIds: [nodeId], expanded: false, depth });
+      abbreviations.push({ source: atomElement, atomNodes: [atomElement], expanded: false, depth });
       if (label) {
-        literalLabelByCdxmlId.set(nodeId, label);
+        literalLabelByNode.set(atomElement, label);
       }
       continue;
     }
@@ -3989,24 +4649,26 @@ function expandCdxmlAbbreviationNodes(
     );
     expandedAtoms.push(...inner.atomElements);
     expandedBonds.push(...inner.bondElements);
-    inner.attachmentByCdxmlId.forEach((value, key) => attachmentByCdxmlId.set(key, value));
-    inner.literalLabelByCdxmlId.forEach((value, key) => literalLabelByCdxmlId.set(key, value));
-    const attachmentCdxmlId = attachment === undefined ? undefined : inner.attachmentByCdxmlId.get(attachment) ?? attachment;
+    aliases.push(...inner.aliases);
+    inner.literalLabelByNode.forEach((value, node) => literalLabelByNode.set(node, value));
     if (!label) warnings.push({ code: "cdxml.abbreviation_label_missing",
       message: `Expanded abbreviation node ${nodeId} has no label text; its source node is retained as compatibility data.` });
     abbreviations.push({ source: atomElement, expanded: true, depth,
-      atomCdxmlIds: inner.atomElements.map(atom => atom.attributes.id ?? ""), attachmentCdxmlId });
+      atomNodes: inner.atomElements, attachmentCdxmlId: attachment });
     abbreviations.push(...inner.abbreviations);
-    if (attachment !== undefined) {
-      attachmentByCdxmlId.set(nodeId, inner.attachmentByCdxmlId.get(attachment) ?? attachment);
+    // Every expanded wrapper carries its own id, attached or not, so a clash with it is always seen.
+    // The attachment may name a nested abbreviation; the chain is followed when ids are resolved.
+    // A wrapper with neither an id nor an attachment carries nothing and names nothing.
+    if (nodeId !== "" || attachment !== undefined) {
+      aliases.push({ aliasCdxmlId: nodeId, ...(attachment === undefined ? {} : { attachmentCdxmlId: attachment }) });
     }
   }
 
   return {
     atomElements: expandedAtoms,
     bondElements: expandedBonds,
-    attachmentByCdxmlId,
-    literalLabelByCdxmlId,
+    aliases,
+    literalLabelByNode,
     abbreviations
   };
 }
@@ -4016,6 +4678,85 @@ function cdxmlAtomLabelText(atomElement: XmlElementView): string | undefined {
   const labelElement = childElements(atomElement, "t")[0];
   const text = labelElement ? textContent(labelElement.children).trim() : "";
   return text || atomElement.attributes.GenericNickname?.trim() || undefined;
+}
+
+/**
+ * A fragment's one resolution of source ids (AGENTS.md §7), decided before anything reads an id and
+ * independent of node order. Phase A counts, in a single pass, every carrier of an id: each node of
+ * the expanded fragment (plain atoms, expanded abbreviation internals, kept abbreviations) and each
+ * expanded abbreviation (an alias), with or without an attachment. Attachment ids are references, not carriers. Phase B reads only
+ * those counts: an id names a node only when exactly one carrier holds it and that carrier is a node;
+ * an alias names an atom only when its own id and its attachment id (followed through nested
+ * aliases) both resolve. Nothing is decided while the counts are still incomplete, so the order in
+ * which nodes or aliases appear cannot change the result.
+ */
+interface CdxmlSourceIdResolution {
+  /** Source id -> index of the one node it names. Node ids in node order, then aliases in expansion order. */
+  nodeIndexBySourceId: Map<string, number>;
+  /** How many nodes and aliases of the fragment carry each id. */
+  carrierCountBySourceId: Map<string, number>;
+  /** Alias id -> why a reference to it names no atom, when the reason is a shared id. */
+  aliasProblemById: Map<string, string>;
+  /** The literal label each node keeps: its own, never one looked up through an id. */
+  literalLabels: readonly (string | undefined)[];
+}
+
+function resolveCdxmlFragmentSourceIds(
+  nodes: readonly { sourceId: string; literalLabel?: string }[],
+  aliases: readonly { aliasCdxmlId: string; attachmentCdxmlId?: string }[]
+): CdxmlSourceIdResolution {
+  // Phase A: every carrier of every id, counted once over the whole fragment.
+  const carrierCountBySourceId = new Map<string, number>();
+  const count = (id: string) => carrierCountBySourceId.get(id) ?? 0;
+  for (const node of nodes) carrierCountBySourceId.set(node.sourceId, count(node.sourceId) + 1);
+  for (const alias of aliases) carrierCountBySourceId.set(alias.aliasCdxmlId, count(alias.aliasCdxmlId) + 1);
+
+  // Phase B: resolution from the finished counts only.
+  const nodeIndexBySourceId = new Map<string, number>();
+  nodes.forEach((node, index) => {
+    if (count(node.sourceId) === 1) nodeIndexBySourceId.set(node.sourceId, index);
+  });
+  const uniqueAliasById = new Map(aliases.filter(alias => count(alias.aliasCdxmlId) === 1)
+    .map(alias => [alias.aliasCdxmlId, alias]));
+  const aliasProblemById = new Map<string, string>();
+  for (const alias of aliases) {
+    if (count(alias.aliasCdxmlId) > 1) {
+      aliasProblemById.set(alias.aliasCdxmlId, "an id carried by an expanded abbreviation and by another node; " +
+        "it was not joined to either and was skipped.");
+    }
+  }
+  const aliasOutcome = new Map<string, { nodeIndex?: number; problem?: string }>();
+  const resolveAlias = (alias: { aliasCdxmlId: string; attachmentCdxmlId?: string }, visiting: Set<string>): { nodeIndex?: number; problem?: string } => {
+    const known = aliasOutcome.get(alias.aliasCdxmlId);
+    if (known) return known;
+    // A cycle of abbreviations naming each other resolves to nothing; no shared id caused it.
+    if (visiting.has(alias.aliasCdxmlId)) return {};
+    visiting.add(alias.aliasCdxmlId);
+    const attachment = alias.attachmentCdxmlId;
+    let outcome: { nodeIndex?: number; problem?: string } = {};
+    if (attachment === undefined) {
+      // An abbreviation with no attachment names no atom; it only carries its id.
+    } else if (count(attachment) > 1) {
+      outcome = { problem: `an expanded abbreviation whose attachment atom id ${attachment} is carried by ` +
+        `${count(attachment)} nodes of its fragment; it was not joined to any of them and was skipped.` };
+    } else if (nodeIndexBySourceId.has(attachment)) {
+      outcome = { nodeIndex: nodeIndexBySourceId.get(attachment) };
+    } else {
+      const nested = uniqueAliasById.get(attachment);
+      const inner = nested ? resolveAlias(nested, visiting) : {};
+      outcome = inner.problem ? { problem: `an expanded abbreviation attached through node ${attachment}, ${inner.problem}` } : inner;
+    }
+    visiting.delete(alias.aliasCdxmlId);
+    aliasOutcome.set(alias.aliasCdxmlId, outcome);
+    return outcome;
+  };
+  for (const alias of aliases) {
+    if (count(alias.aliasCdxmlId) !== 1) continue;
+    const outcome = resolveAlias(alias, new Set());
+    if (outcome.nodeIndex !== undefined) nodeIndexBySourceId.set(alias.aliasCdxmlId, outcome.nodeIndex);
+    else if (outcome.problem !== undefined) aliasProblemById.set(alias.aliasCdxmlId, outcome.problem);
+  }
+  return { nodeIndexBySourceId, carrierCountBySourceId, aliasProblemById, literalLabels: nodes.map(node => node.literalLabel) };
 }
 
 function importFragment(
@@ -4046,26 +4787,58 @@ function importFragment(
   }
 
   const objectId = `cdxml_molecule_${pageIndex + 1}_${objectIndex}`;
-  const atomIdByCdxmlId = new Map<string, string>();
+  const atomIdAt = (atomIndex: number) => `atom_${String(atomIndex + 1).padStart(3, "0")}`;
+  // One resolution of source ids per fragment, decided before any reference is read and before any
+  // atom is built (`resolveCdxmlFragmentSourceIds`). Every consumer below (literal labels, bond
+  // endpoints, abbreviation aliases, double-bond sides, superatom attachments, the retained id map and
+  // lone-pair anchors) reads `atomIdBySourceId` or this resolution and nothing else, so no reference
+  // resolves to the last of several nodes. A node without an id is keyed by its generated atom id.
+  const nodeSourceIds = atomElements.map((atomElement, atomIndex) => atomElement.attributes.id ?? atomIdAt(atomIndex));
+  const resolution = resolveCdxmlFragmentSourceIds(
+    atomElements.map((atomElement, atomIndex) => ({ sourceId: nodeSourceIds[atomIndex],
+      literalLabel: expansion.literalLabelByNode.get(atomElement) })),
+    expansion.aliases);
+  const carrierCount = (cdxmlId: string) => resolution.carrierCountBySourceId.get(cdxmlId) ?? 0;
+  const duplicatedNodeId = (cdxmlId: string | undefined) => cdxmlId !== undefined && carrierCount(cdxmlId) > 1;
+  const atomIdBySourceId = new Map([...resolution.nodeIndexBySourceId].map(([sourceId, atomIndex]) => [sourceId, atomIdAt(atomIndex)]));
   const cdxmlAtomStereochemistryByAtomId: Record<string, { assignment: "R" | "S"; cdxmlAtomId: string; geometry?: string }> = {};
   const statedHydrogensByAtomId = new Map<string, number>();
   const atomLabelColors: Record<string, string> = {};
   const bondColors: Record<string, string> = {};
   const atoms: MoleculeAtom[] = atomElements.map((atomElement, atomIndex) => {
-    const atomId = `atom_${String(atomIndex + 1).padStart(3, "0")}`;
+    const atomId = atomIdAt(atomIndex);
     const cdxmlId = atomElement.attributes.id ?? atomId;
     const label = childElements(atomElement, "t")[0];
     const labelRun = label ? childElements(label, "s")[0] : undefined;
     const color = colorForCdxmlIndex(labelRun?.attributes.color ?? label?.attributes.color ?? atomElement.attributes.color ?? fragment.attributes.color, context.colorTable);
     if (color) atomLabelColors[atomId] = color;
-    atomIdByCdxmlId.set(cdxmlId, atomId);
-    const statedHydrogens = parseInteger(atomElement.attributes.NumHydrogens);
+    const statedHydrogensText = atomElement.attributes.NumHydrogens;
+    const statedHydrogens = statedHydrogensText?.trim() ? parseInteger(statedHydrogensText) : undefined;
     if (statedHydrogens !== undefined && statedHydrogens >= 0) {
       statedHydrogensByAtomId.set(atomId, statedHydrogens);
+    } else if (statedHydrogensText !== undefined) {
+      // Never dropped silently (AGENTS.md §7): a value that is no count cannot be kept, so say so.
+      warnings.push({ code: "cdxml.atom_hydrogen_count_invalid", sourceObjectId: objectId, atomIds: [atomId],
+        message: `${context.sourceFormat} atom ${cdxmlId} has NumHydrogens="${statedHydrogensText}", which is not a hydrogen count; it was not imported.` });
     }
-    const point = parseCdxmlPoint(atomElement.attributes.p);
+    const xyz = atomElement.attributes.xyz?.trim().split(/\s+/).map(Number);
+    const spatial = xyz?.length === 3 && xyz.every(Number.isFinite) ? xyz : undefined;
+    if (xyz && !spatial) warnings.push({ code: "cdxml.atom_xyz_malformed", sourceObjectId: objectId, atomIds: [atomId],
+      message: `${context.sourceFormat} atom ${cdxmlId} has xyz="${atomElement.attributes.xyz}", which is not three finite numbers; its depth is not imported` +
+        (atomElement.attributes.p === undefined ? " and, with no page position (p), it is placed at the origin." : ".") });
+    const point = parseCdxmlPoint(atomElement.attributes.p ?? (spatial ? atomElement.attributes.xyz : undefined));
+    // A native atom shares x/y between its page and spatial coordinates. Restore
+    // depth when both projections agree, including projections without a separate p.
+    const z = spatial && Math.abs(cdxmlToCssPx(spatial[0]) - point.x) < 0.0001 &&
+      Math.abs(cdxmlToCssPx(spatial[1]) - point.y) < 0.0001 ? cdxmlToCssPx(spatial[2]) : undefined;
     const labelPoint = cdxmlAtomLabelPoint(atomElement);
-    const literalLabel = expansion.literalLabelByCdxmlId.get(cdxmlId);
+    const literalLabel = resolution.literalLabels[atomIndex];
+    if (literalLabel !== undefined && duplicatedNodeId(cdxmlId)) {
+      // The label is this node's own; a node sharing its id keeps its own element (AGENTS.md §7).
+      warnings.push({ code: "cdxml.atom_label_id_duplicated", sourceObjectId: objectId, atomIds: [atomId],
+        message: `${context.sourceFormat} node ${cdxmlId} ("${literalLabel}") shares its id with ${carrierCount(cdxmlId) - 1} other ` +
+          `node${carrierCount(cdxmlId) === 2 ? "" : "s"} of its fragment; the label was kept on that node only, and no node sharing the id took it.` });
+    }
     let element = elementFromCdxmlAtom(atomElement.attributes.Element);
     if (element === undefined) {
       // Kept as an unknown atom with its bonds, never carbon: the file names no element here, and
@@ -4093,25 +4866,42 @@ function importFragment(
     return {
       id: atomId,
       ...cdxmlAtomChemistry(atomElement.attributes, literalLabel),
+      ...(z === undefined ? {} : { z }),
       x: point.x,
       y: point.y,
       ...(labelPoint ? { labelOffset: { x: labelPoint.x - point.x, y: labelPoint.y - point.y } } : {})
     };
   });
-  // A bond drawn to an abbreviation now lands on the atom its connection point marked — the sulfur
-  // of an expanded SO3, not the vanished node.
-  expansion.attachmentByCdxmlId.forEach((attachmentCdxmlId, abbreviationCdxmlId) => {
-    const atomId = atomIdByCdxmlId.get(attachmentCdxmlId);
-    if (atomId) {
-      atomIdByCdxmlId.set(abbreviationCdxmlId, atomId);
-    }
+  // How warnings name an atom: its own source id, or the abbreviation id that stands for it.
+  const cdxmlIdByAtomId = new Map(atoms.map((atom, atomIndex) => [atom.id, nodeSourceIds[atomIndex]]));
+  // A bond drawn to an expanded abbreviation lands on the atom its connection point marked: the
+  // sulfur of an expanded SO3, not the vanished node. Where the resolution found the alias ambiguous,
+  // a bond naming it is skipped with a warning saying why (`ambiguousAliasIds`).
+  for (const alias of expansion.aliases) {
+    const atomId = atomIdBySourceId.get(alias.aliasCdxmlId);
+    // Resolved only when no node carries its id, so this never renames a node's own atom.
+    if (atomId !== undefined) cdxmlIdByAtomId.set(atomId, alias.aliasCdxmlId);
+  }
+  /** Alias id -> why a bond naming it was skipped. */
+  const ambiguousAliasIds = resolution.aliasProblemById;
+  const resolvedAtomId = (cdxmlId: string | undefined) => cdxmlId === undefined ? undefined : atomIdBySourceId.get(cdxmlId);
+  const atomById = new Map(atoms.map((atom) => [atom.id, atom]));
+  const atomForSourceId = (cdxmlId: string | undefined) => {
+    const atomId = resolvedAtomId(cdxmlId);
+    return atomId === undefined ? undefined : atomById.get(atomId);
+  };
+  // A bond whose end resolves to no atom, or to none of several, joins nothing (skipped below, with
+  // a warning). Circular-ordering sides read only the bonds kept: two ends resolving to two atoms.
+  const bondEndpoint = (cdxmlId: string | undefined) => resolvedAtomId(cdxmlId) ?? "";
+  const retainedBondElements = bondElements.filter((bondElement) => {
+    const fromAtomId = resolvedAtomId(bondElement.attributes.B);
+    const toAtomId = resolvedAtomId(bondElement.attributes.E);
+    return fromAtomId !== undefined && toAtomId !== undefined && fromAtomId !== toAtomId;
   });
-  const atomByCdxmlId = new Map<string, MoleculeAtom>(
-    atomElements.map((atomElement, atomIndex) => [atomElement.attributes.id ?? atoms[atomIndex].id, atoms[atomIndex]])
-  );
   const cdxmlIdByBondId = new Map<string, string>();
   const cdxmlUnknownBondOrdersByBondId: Record<string, string> = {};
   const dashedSingleBondIds: string[] = [];
+  const explicitPositionIds = new Set<string>();
   const bonds: MoleculeBond[] = bondElements.map((bondElement, bondIndex) => {
     const bondId = `bond_${String(bondIndex + 1).padStart(3, "0")}`;
     const color = colorForCdxmlIndex(bondElement.attributes.color ?? fragment.attributes.color, context.colorTable);
@@ -4122,10 +4912,18 @@ function importFragment(
     }
     const bond: MoleculeBond = {
       id: bondId,
-      fromAtomId: atomIdByCdxmlId.get(bondElement.attributes.B ?? "") ?? bondElement.attributes.B ?? "",
-      toAtomId: atomIdByCdxmlId.get(bondElement.attributes.E ?? "") ?? bondElement.attributes.E ?? "",
+      fromAtomId: bondEndpoint(bondElement.attributes.B),
+      toAtomId: bondEndpoint(bondElement.attributes.E),
       order
     };
+    const ambiguousEnd = [bondElement.attributes.B, bondElement.attributes.E].find(id => id !== undefined && ambiguousAliasIds.has(id));
+    if (ambiguousEnd !== undefined) warnings.push({ code: "cdxml.bond_alias_id_ambiguous", sourceObjectId: objectId,
+      message: `${context.sourceFormat} bond ${bondElement.attributes.id ?? bondId} names node ${ambiguousEnd}, ${ambiguousAliasIds.get(ambiguousEnd)}` });
+    const duplicatedEnd = ambiguousEnd === undefined
+      ? [bondElement.attributes.B, bondElement.attributes.E].find(duplicatedNodeId) : undefined;
+    if (duplicatedEnd !== undefined) warnings.push({ code: "cdxml.bond_node_id_duplicated", sourceObjectId: objectId,
+      message: `${context.sourceFormat} bond ${bondElement.attributes.id ?? bondId} names node ${duplicatedEnd}, an id carried by ` +
+        `${carrierCount(duplicatedEnd)} nodes of its fragment; it was not joined to any of them and was skipped.` });
     const cdxmlBondId = bondElement.attributes.id ?? bondId;
     const ref = { objectId, bondId };
     context.bondRefsByCdxmlId.set(cdxmlBondId, ref);
@@ -4141,9 +4939,10 @@ function importFragment(
     if (crossingPartnerIds.length > 0) {
       context.crossingHints.push({ sourceBondId: cdxmlBondId, partnerBondIds: crossingPartnerIds });
     }
-    const doubleBondSide =
-      doubleBondSideFromCdxmlDoublePosition(bondElement.attributes.DoublePosition)
-      ?? (order === "double" ? doubleBondSideFromCircularOrdering(bondElement, bondElements, atomByCdxmlId) : undefined);
+    const explicitSide = doubleBondSideFromCdxmlDoublePosition(bondElement.attributes.DoublePosition);
+    if (order === "double" && explicitSide) explicitPositionIds.add(bondId);
+    const doubleBondSide = explicitSide
+      ?? (order === "double" ? doubleBondSideFromCircularOrdering(bondElement, retainedBondElements, atomForSourceId) : undefined);
     if (doubleBondSide) {
       bond.display = { ...(bond.display ?? {}), doubleBondSide };
     }
@@ -4251,22 +5050,30 @@ function importFragment(
       sourceObjectId: objectId
     });
   }
-  const normalizedBonds = refreshImportedCyclicDoubleBondSides(atoms, joinedBonds);
+  const normalizedBonds = refreshImportedCyclicDoubleBondSides(atoms, joinedBonds, explicitPositionIds);
   // Order=1.5 bonds cannot say whether a ring N is pyridine-type or an N–H; the file's NumHydrogens
   // can, so it is kept for the Kekulé resolution to honour. Literal labels also retain an explicit
   // count: their text supplies no implicit hydrogens and cannot replace the source constraint.
   // Snapshot atoms use the same policy even when nonliteral: only a source-fixed count becomes
-  // a constraint. An absent attribute never freezes an ordinary atom's engine-derived H count.
+  // a constraint. An absent attribute never freezes an ordinary atom's engine-derived H count; an
+  // ordinary atom's stated count is decided by `keepStatedHydrogens` once those are in place.
   const aromaticAtomIds = new Set(normalizedBonds.flatMap((bond) =>
     bond.order === "aromatic" ? [bond.fromAtomId, bond.toAtomId] : []));
+  const atomIdByNode = new Map(atomElements.map((atomElement, atomIndex) => [atomElement, atoms[atomIndex].id]));
   const snapshotAtomIds = new Set(expansion.abbreviations.filter(item => !item.expanded)
-    .flatMap(item => item.atomCdxmlIds.map(id => atomIdByCdxmlId.get(id))));
+    .flatMap(item => item.atomNodes.map(node => atomIdByNode.get(node))));
+  const ordinaryStatedAtoms: MoleculeAtom[] = [];
   for (const atom of atoms) {
     const stated = statedHydrogensByAtomId.get(atom.id);
     if (stated !== undefined && (atom.labelLiteral || aromaticAtomIds.has(atom.id) || snapshotAtomIds.has(atom.id))) {
       atom.hydrogenCount = stated;
+    } else if (stated !== undefined) {
+      ordinaryStatedAtoms.push(atom);
     }
   }
+  warnings.push(...keepStatedHydrogens(ordinaryStatedAtoms, atoms, normalizedBonds,
+    statedHydrogensByAtomId, cdxmlIdByAtomId, context.sourceFormat, objectId));
+  warnings.push(...notCountedStatedHydrogens(atoms, normalizedBonds, cdxmlIdByAtomId, context.sourceFormat, objectId));
   const atomStereochemistry = Object.entries(cdxmlAtomStereochemistryByAtomId).map(
     ([atomId, stereo]) => `${atomId}:${stereo.assignment}`
   );
@@ -4296,11 +5103,11 @@ function importFragment(
   // take only atoms/bonds. Superatoms identify a labelled subset of that graph, never extra atoms.
   let superatomIndex = 0;
   const abbreviationRecords = expansion.abbreviations.map(item => ({
-    atomIds: item.atomCdxmlIds.flatMap(id => atomIdByCdxmlId.get(id) ?? []),
+    atomIds: item.atomNodes.flatMap(node => atomIdByNode.get(node) ?? []),
     expanded: item.expanded,
     depth: item.depth,
     ...(!item.expanded ? { nativeState: cdxmlAtomNativeState(
-      atoms.find(atom => atom.id === atomIdByCdxmlId.get(item.atomCdxmlIds[0]))!, atomStereochemistry) } : {}),
+      atoms.find(atom => atom.id === atomIdByNode.get(item.atomNodes[0]))!, atomStereochemistry) } : {}),
     // Superatom metadata has no ID. Retain its original array index as the source association,
     // independently of membership (nested groups can contain exactly the same live atoms).
     ...(item.expanded && cdxmlAtomLabelText(item.source) ? { superatomIndex: superatomIndex++ } : {}),
@@ -4319,7 +5126,7 @@ function importFragment(
     if (!item.expanded || !label) return [];
     const atomIds = abbreviationRecords[index].atomIds;
     const members = new Set(atomIds);
-    const attachmentAtomId = item.attachmentCdxmlId && atomIdByCdxmlId.get(item.attachmentCdxmlId);
+    const attachmentAtomId = resolvedAtomId(item.attachmentCdxmlId);
     const body: MoleculeObject = { id: objectId, type: "molecule", ...bounds, rotation: 0, style: {},
       structure: "", structureFormat: "unknown", superatoms: [], rGroups: [],
       atoms: atoms.filter(atom => members.has(atom.id)),
@@ -4328,6 +5135,35 @@ function importFragment(
       expandedStructure: moleculeToMolfileV3000(body, { kekuleBondOrders: new Map() }).contents,
       attachmentPoints: attachmentAtomId ? [{ kind: "atom" as const, objectId, atomId: attachmentAtomId }] : [], warnings: [] }];
   });
+
+  // Only ids that resolve to one atom (`atomIdBySourceId`, decided above) are kept as source ids.
+  const uniqueSourceIds = [...atomIdBySourceId];
+  if (context.preserveReactionIds) {
+    // Lone pairs resolve through every id, so an expanded abbreviation node (an alias) and its nested
+    // attachment atom both name that atom; the reversed map below keeps only one of them. Every
+    // occurrence is recorded, and an id resolves only when exactly one <n> on the page carries it and
+    // every occurrence names the same atom; otherwise it stays ambiguous (undefined) for good.
+    const pageUnique = (sourceId: string) => context.nodeCountBySourceId.get(sourceId) === 1;
+    const record = (sourceId: string, atomId: string | undefined) => {
+      const anchors = context.atomAnchorsBySourceId;
+      const existing = anchors.get(sourceId);
+      const sameAtom = existing?.kind === "atom" && existing.objectId === objectId && existing.atomId === atomId;
+      anchors.set(sourceId, atomId === undefined || !pageUnique(sourceId) || (anchors.has(sourceId) && !sameAtom)
+        ? undefined : { kind: "atom", objectId, atomId });
+    };
+    atomElements.forEach((atomElement, index) => {
+      if (atomElement.attributes.id !== undefined) record(atomElement.attributes.id, atoms[index].id);
+    });
+    for (const item of expansion.abbreviations) {
+      const aliasId = item.source.attributes.id;
+      if (!item.expanded || aliasId === undefined || item.attachmentCdxmlId === undefined) continue;
+      // The alias was resolved through ids inside the abbreviation (nested aliases included); trust it
+      // only when none of them is shared, or it may name a guessed atom.
+      const resolvedUniquely = findElements(item.source.children, "n").every(node =>
+        node.attributes.id === undefined || pageUnique(node.attributes.id));
+      record(aliasId, resolvedUniquely ? atomIdBySourceId.get(aliasId) : undefined);
+    }
+  }
 
   return {
     id: objectId,
@@ -4363,7 +5199,7 @@ function importFragment(
         ...(abbreviationRecords.length ? { cdxmlAbbreviations: abbreviationRecords } : {}),
         ...(Object.keys(cdxmlAbbreviationAttachmentsByBondId).length ? { cdxmlAbbreviationAttachmentsByBondId } : {}),
         ...(context.preserveReactionIds ? {
-          cdxmlAtomIdsByAtomId: Object.fromEntries([...atomIdByCdxmlId].map(([sourceId, atomId]) => [atomId, sourceId])),
+          cdxmlAtomIdsByAtomId: Object.fromEntries(uniqueSourceIds.map(([sourceId, atomId]) => [atomId, sourceId])),
           cdxmlBondIdsByBondId: Object.fromEntries(cdxmlIdByBondId)
         } : {}),
         ...(Object.keys(cdxmlAtomStereochemistryByAtomId).length > 0 ? { cdxmlAtomStereochemistryByAtomId } : {}),
@@ -4373,160 +5209,23 @@ function importFragment(
   };
 }
 
-interface ImportedRingCycle {
-  atomIds: string[];
-  bondIds: string[];
-  center: Point;
-}
-
 function refreshImportedCyclicDoubleBondSides(
-  atoms: readonly MoleculeAtom[],
-  bonds: readonly MoleculeBond[]
+  atoms: MoleculeAtom[],
+  bonds: MoleculeBond[],
+  explicitPositionIds: ReadonlySet<string>
 ): MoleculeBond[] {
-  const cycles = findImportedRingCycles(atoms, bonds, new Set([5, 6]));
-  if (cycles.length === 0) {
-    return [...bonds];
-  }
-
-  const atomById = new Map(atoms.map((atom) => [atom.id, atom]));
-  const cyclesByBondId = new Map<string, ImportedRingCycle[]>();
-  cycles.forEach((cycle) => {
-    cycle.bondIds.forEach((bondId) => {
-      cyclesByBondId.set(bondId, [...(cyclesByBondId.get(bondId) ?? []), cycle]);
-    });
-  });
-
-  return bonds.map((bond) => {
-    if (bond.order !== "double") {
-      return bond;
-    }
-
-    const owningCycles = cyclesByBondId.get(bond.id) ?? [];
-    const fromAtom = atomById.get(bond.fromAtomId);
-    const toAtom = atomById.get(bond.toAtomId);
-    if (owningCycles.length === 0 || !fromAtom || !toAtom) {
-      return bond;
-    }
-
-    const currentSide = bond.display?.doubleBondSide;
-    // An explicit centered position is a display choice, not a ring-interior hint.
-    if (currentSide === "center") {
-      return bond;
-    }
-    // Prefer the ring whose centroid already matches the current side; otherwise place the
-    // secondary line in the smallest owning ring (the conventional choice for fused systems),
-    // with a stable secondary key so the result is deterministic regardless of traversal order.
-    const cycle =
-      owningCycles.find((candidate) => sideForPointRelativeToBond(fromAtom, toAtom, candidate.center) === currentSide)
-      ?? [...owningCycles].sort(
-        (left, right) =>
-          left.atomIds.length - right.atomIds.length ||
-          canonicalImportedRingCycleKey(left.bondIds).localeCompare(canonicalImportedRingCycleKey(right.bondIds))
-      )[0];
-    const side = cycle ? sideForPointRelativeToBond(fromAtom, toAtom, cycle.center) : undefined;
-    if (!side || currentSide === side) {
-      return bond;
-    }
-
-    return {
-      ...bond,
-      display: { ...(bond.display ?? {}), doubleBondSide: side }
-    };
+  const { ringBondIds, interiorSides } = importedRingDoubleBondPlacements({ atoms, bonds });
+  if (!ringBondIds.size) return bonds;
+  return bonds.map(bond => {
+    if (!ringBondIds.has(bond.id)) return bond;
+    const inside = interiorSides.get(bond.id);
+    const display = { ...bond.display };
+    if (display.doubleBondSide !== "center" && inside) display.doubleBondSide = inside;
+    if (explicitPositionIds.has(bond.id)) display.doubleBondSideSource = "imported";
+    return Object.keys(display).length ? { ...bond, display } : bond;
   });
 }
 
-const IMPORTED_RING_CYCLE_VISIT_LIMIT = 250_000;
-
-function findImportedRingCycles(
-  atoms: readonly MoleculeAtom[],
-  bonds: readonly MoleculeBond[],
-  ringSizes: ReadonlySet<number>
-): ImportedRingCycle[] {
-  const targetSizes = [...ringSizes].filter((size) => Number.isInteger(size) && size >= 3).sort((a, b) => a - b);
-  const maxRingSize = targetSizes[targetSizes.length - 1];
-  if (maxRingSize === undefined) {
-    return [];
-  }
-
-  const atomById = new Map(atoms.map((atom) => [atom.id, atom]));
-  const adjacency = new Map<string, { atomId: string; bondId: string }[]>();
-  bonds.forEach((bond) => {
-    if (!atomById.has(bond.fromAtomId) || !atomById.has(bond.toAtomId)) {
-      return;
-    }
-
-    adjacency.set(bond.fromAtomId, [
-      ...(adjacency.get(bond.fromAtomId) ?? []),
-      { atomId: bond.toAtomId, bondId: bond.id }
-    ]);
-    adjacency.set(bond.toAtomId, [
-      ...(adjacency.get(bond.toAtomId) ?? []),
-      { atomId: bond.fromAtomId, bondId: bond.id }
-    ]);
-  });
-
-  const cycles = new Map<string, ImportedRingCycle>();
-  // Bound the path enumeration: dense polycyclic graphs (e.g. metal-organic cages) can make
-  // the DFS combinatorial. Normal organic structures never approach this budget; pathological
-  // inputs degrade gracefully (some cyclic double-bond sides left un-normalized) instead of hanging.
-  let visitBudget = IMPORTED_RING_CYCLE_VISIT_LIMIT;
-  const visit = (startAtomId: string, atomId: string, atomIds: string[], bondIds: string[]) => {
-    if (visitBudget <= 0) {
-      return;
-    }
-    visitBudget -= 1;
-    if (ringSizes.has(atomIds.length)) {
-      const closingBond = (adjacency.get(atomId) ?? []).find((edge) => edge.atomId === startAtomId);
-      if (closingBond) {
-        const cycleBondIds = [...bondIds, closingBond.bondId];
-        const key = canonicalImportedRingCycleKey(cycleBondIds);
-        if (!cycles.has(key)) {
-          const cycleAtomIds = [...atomIds];
-          cycles.set(key, {
-            atomIds: cycleAtomIds,
-            bondIds: cycleBondIds,
-            center: centroidOfImportedAtoms(cycleAtomIds.map((id) => atomById.get(id)).filter((atom): atom is MoleculeAtom => Boolean(atom)))
-          });
-        }
-      }
-    }
-
-    if (atomIds.length >= maxRingSize) {
-      return;
-    }
-
-    (adjacency.get(atomId) ?? []).forEach((edge) => {
-      if (edge.atomId === startAtomId || atomIds.includes(edge.atomId)) {
-        return;
-      }
-
-      visit(startAtomId, edge.atomId, [...atomIds, edge.atomId], [...bondIds, edge.bondId]);
-    });
-  };
-
-  atoms.forEach((atom) => {
-    visit(atom.id, atom.id, [atom.id], []);
-  });
-
-  return [...cycles.values()];
-}
-
-function canonicalImportedRingCycleKey(bondIds: readonly string[]): string {
-  return [...bondIds].sort().join("|");
-}
-
-function centroidOfImportedAtoms(atoms: readonly MoleculeAtom[]): Point {
-  if (atoms.length === 0) {
-    return { x: 0, y: 0 };
-  }
-
-  return atoms.reduce<Point>(
-    (sum, atom) => ({ x: sum.x + atom.x / atoms.length, y: sum.y + atom.y / atoms.length }),
-    { x: 0, y: 0 }
-  );
-}
-
-/** Keep source runs and the baseline-to-bounds relationship, while following the live label anchor. */
 function positionRetainedAtomLabel(source: CdxElement, atom: MoleculeAtom): void {
   const text = source.kids.find(child => child.name === "t");
   if (!text) return;
@@ -4576,13 +5275,20 @@ function doubleBondSideFromCdxmlDoublePosition(value: string | undefined): Doubl
   return undefined;
 }
 
+/** The fragment's one source-id resolution (`atomIdBySourceId` in `importFragment`): an atom, or none. */
+type CdxmlAtomResolver = (cdxmlId: string | undefined) => MoleculeAtom | undefined;
+
+/**
+ * `bondElements` are the bonds the import keeps; ends are compared as the atoms they resolve to, so a
+ * bond the import dropped, or an id several nodes carry, never places a kept double bond.
+ */
 function doubleBondSideFromCircularOrdering(
   bondElement: XmlElementView,
   bondElements: readonly XmlElementView[],
-  atomByCdxmlId: ReadonlyMap<string, MoleculeAtom>
+  atomForSourceId: CdxmlAtomResolver
 ): DoubleBondSide | undefined {
   const ordering = bondElement.attributes.BondCircularOrdering?.trim().split(/\s+/) ?? [];
-  if (ordering.length === 0 || !cdxmlBondIsInCycle(bondElement, bondElements)) {
+  if (ordering.length === 0 || !cdxmlBondIsInCycle(bondElement, bondElements, atomForSourceId)) {
     return undefined;
   }
 
@@ -4596,8 +5302,8 @@ function doubleBondSideFromCircularOrdering(
   // ChemDraw's circular-order slots 0/3 and 1/2 are the same-side pairs for
   // ring double bonds; prefer the first resolvable pair to mimic its auto side.
   return (
-    consistentSideForCircularOrderingGroup([ordering[0], ordering[3]], bondElement, bondElementById, atomByCdxmlId)
-    ?? consistentSideForCircularOrderingGroup([ordering[1], ordering[2]], bondElement, bondElementById, atomByCdxmlId)
+    consistentSideForCircularOrderingGroup([ordering[0], ordering[3]], bondElement, bondElementById, atomForSourceId)
+    ?? consistentSideForCircularOrderingGroup([ordering[1], ordering[2]], bondElement, bondElementById, atomForSourceId)
   );
 }
 
@@ -4605,11 +5311,11 @@ function consistentSideForCircularOrderingGroup(
   ids: readonly (string | undefined)[],
   bondElement: XmlElementView,
   bondElementById: ReadonlyMap<string, XmlElementView>,
-  atomByCdxmlId: ReadonlyMap<string, MoleculeAtom>
+  atomForSourceId: CdxmlAtomResolver
 ): DoubleBondSide | undefined {
   const sides = ids
     .filter((id): id is string => id !== undefined && id !== "0")
-    .map((id) => sideForAttachedCdxmlBond(id, bondElement, bondElementById, atomByCdxmlId))
+    .map((id) => sideForAttachedCdxmlBond(id, bondElement, bondElementById, atomForSourceId))
     .filter((side): side is DoubleBondSide => side !== undefined);
   if (sides.length === 0) {
     return undefined;
@@ -4621,31 +5327,32 @@ function sideForAttachedCdxmlBond(
   attachedBondId: string,
   bondElement: XmlElementView,
   bondElementById: ReadonlyMap<string, XmlElementView>,
-  atomByCdxmlId: ReadonlyMap<string, MoleculeAtom>
+  atomForSourceId: CdxmlAtomResolver
 ): DoubleBondSide | undefined {
   const attachedBond = bondElementById.get(attachedBondId);
-  const beginId = bondElement.attributes.B;
-  const endId = bondElement.attributes.E;
-  const fromAtom = beginId ? atomByCdxmlId.get(beginId) : undefined;
-  const toAtom = endId ? atomByCdxmlId.get(endId) : undefined;
-  if (!attachedBond || !beginId || !endId || !fromAtom || !toAtom) {
+  const fromAtom = atomForSourceId(bondElement.attributes.B);
+  const toAtom = atomForSourceId(bondElement.attributes.E);
+  if (!attachedBond || !fromAtom || !toAtom) {
     return undefined;
   }
 
-  const attachedBeginId = attachedBond.attributes.B;
-  const attachedEndId = attachedBond.attributes.E;
-  const otherAtomId = attachedBeginId === beginId || attachedBeginId === endId
-    ? attachedEndId
-    : attachedEndId === beginId || attachedEndId === endId
-      ? attachedBeginId
+  const attachedBegin = atomForSourceId(attachedBond.attributes.B);
+  const attachedEnd = atomForSourceId(attachedBond.attributes.E);
+  const otherAtom = attachedBegin === fromAtom || attachedBegin === toAtom
+    ? attachedEnd
+    : attachedEnd === fromAtom || attachedEnd === toAtom
+      ? attachedBegin
       : undefined;
-  const otherAtom = otherAtomId ? atomByCdxmlId.get(otherAtomId) : undefined;
-  return otherAtom ? sideForPointRelativeToBond(fromAtom, toAtom, otherAtom) : undefined;
+  return otherAtom ? offsetDoubleBondSideTowardPoint(fromAtom, toAtom, otherAtom) : undefined;
 }
 
-function cdxmlBondIsInCycle(bondElement: XmlElementView, bondElements: readonly XmlElementView[]): boolean {
-  const beginId = bondElement.attributes.B;
-  const endId = bondElement.attributes.E;
+function cdxmlBondIsInCycle(
+  bondElement: XmlElementView,
+  bondElements: readonly XmlElementView[],
+  atomForSourceId: CdxmlAtomResolver
+): boolean {
+  const beginId = atomForSourceId(bondElement.attributes.B)?.id;
+  const endId = atomForSourceId(bondElement.attributes.E)?.id;
   if (!beginId || !endId) {
     return false;
   }
@@ -4655,8 +5362,8 @@ function cdxmlBondIsInCycle(bondElement: XmlElementView, bondElements: readonly 
     if (candidate === bondElement) {
       return;
     }
-    const candidateBeginId = candidate.attributes.B;
-    const candidateEndId = candidate.attributes.E;
+    const candidateBeginId = atomForSourceId(candidate.attributes.B)?.id;
+    const candidateEndId = atomForSourceId(candidate.attributes.E)?.id;
     if (!candidateBeginId || !candidateEndId) {
       return;
     }
@@ -4685,19 +5392,6 @@ function appendAdjacency(map: Map<string, Set<string>>, fromId: string, toId: st
   const neighbors = map.get(fromId) ?? new Set<string>();
   neighbors.add(toId);
   map.set(fromId, neighbors);
-}
-
-function sideForPointRelativeToBond(fromAtom: MoleculeAtom, toAtom: MoleculeAtom, point: Point): DoubleBondSide | undefined {
-  const dx = toAtom.x - fromAtom.x;
-  const dy = toAtom.y - fromAtom.y;
-  const length = Math.hypot(dx, dy);
-  if (length === 0) {
-    return undefined;
-  }
-  const normal = { x: -dy / length, y: dx / length };
-  const midpoint = { x: (fromAtom.x + toAtom.x) / 2, y: (fromAtom.y + toAtom.y) / 2 };
-  const score = (point.x - midpoint.x) * normal.x + (point.y - midpoint.y) * normal.y;
-  return score >= 0 ? "left" : "right";
 }
 
 function cdxmlDoublePositionName(side: DoubleBondSide): "Left" | "Right" | "Center" {
@@ -4773,7 +5467,78 @@ function frontBondRefFromCdxmlDepth(left: BondRef, right: BondRef, context: Impo
   return bondRefKey(left).localeCompare(bondRefKey(right)) >= 0 ? left : right;
 }
 
-function importText(textElement: XmlElementView, pageIndex: number, objectIndex: number, context: ImportPageContext): TextObject {
+function finiteFrame(object: { x: number; y: number; width: number; height: number } | undefined):
+  { x: number; y: number; width: number; height: number } | undefined {
+  return object && [object.x, object.y, object.width, object.height].every(Number.isFinite)
+    ? { x: object.x, y: object.y, width: object.width, height: object.height } : undefined;
+}
+
+/**
+ * A caption's p and BoundingBox, made usable before anything reads or keeps them. A malformed or
+ * non-finite value (`p="40 NaN"`) is treated as missing, so it is never copied back out on export
+ * and a later move shifts p and BoundingBox together. A missing or malformed p is derived from the
+ * valid BoundingBox (the alignment edge, one ascent below its top), else from the fragment the
+ * caption belongs to (below its frame), else the page origin; any finite coordinate of a malformed
+ * p is kept. One warning names what was ignored or where an unplaceable caption went. An element
+ * with neither problem is returned as is.
+ */
+function sanitizeCaptionGeometry(
+  element: XmlElementView,
+  objectId: string,
+  context: ImportPageContext,
+  fragmentFrame: { x: number; y: number; width: number; height: number } | undefined
+): XmlElementView {
+  const a = element.attributes;
+  const point = parseCaptionPoint(a.p);
+  const box = parseCaptionBoundingBox(a.BoundingBox);
+  const badPoint = a.p !== undefined && !point, badBox = a.BoundingBox !== undefined && !box;
+  if (point && !badBox) return element;
+  const attributes = { ...a };
+  if (badBox) delete attributes.BoundingBox;
+  let placedBy = "it was placed by its p";
+  if (!point) {
+    const size = parseNumber(childElements(element, "s")[0]?.attributes.size);
+    const ascent = cdxmlToCssPx(size !== undefined && size > 0 && Number.isFinite(size) ? size : 10) * 0.8;
+    let derived: Point, keptCoordinate = false;
+    if (box) {
+      const factor = a.Justification === "Center" ? 0.5 : a.Justification === "Right" ? 1 : 0;
+      derived = { x: box.x + factor * box.width, y: box.y + Math.min(box.height, ascent) };
+    } else if (fragmentFrame) {
+      derived = { x: fragmentFrame.x, y: fragmentFrame.y + fragmentFrame.height + ascent };
+    } else {
+      derived = { x: 0, y: 0 };
+    }
+    // A malformed p may still state one coordinate; keep it.
+    const [x, y] = (a.p?.trim().split(/\s+/) ?? []).map(token => token ? Number(token) : Number.NaN);
+    if (Number.isFinite(x)) { derived.x = cdxmlToCssPx(x); keptCoordinate = true; }
+    if (Number.isFinite(y)) { derived.y = cdxmlToCssPx(y); keptCoordinate = true; }
+    attributes.p = formatPoint(derived);
+    placedBy = (box ? "it was placed from its BoundingBox" : fragmentFrame ? "it was placed below the fragment it belongs to"
+      : "it was placed at the page origin") + (keptCoordinate ? ", keeping the finite coordinate of its p" : "");
+  }
+  // A missing p placed from a valid BoundingBox is an ordinary file, not a defect.
+  if (badPoint || badBox) {
+    const quote = (value: string) => JSON.stringify(value.length > 40 ? `${value.slice(0, 40)}…` : value);
+    const ignored = [badPoint ? `p=${quote(a.p!)}` : "", badBox ? `BoundingBox=${quote(a.BoundingBox!)}` : ""].filter(Boolean);
+    context.warnings.push({ code: "cdxml.text_position_invalid", sourceObjectId: objectId,
+      message: `${context.sourceFormat} import: text ${a.id ?? objectId} has a malformed ${ignored.join(" and ")} ` +
+        `(p takes exactly 2 finite numbers, BoundingBox exactly 4), which was ignored; ${placedBy}.` });
+  } else if (a.p === undefined && a.BoundingBox === undefined) {
+    // Neither attribute is present: its position is a guess, even below its own fragment.
+    context.warnings.push({ code: "cdxml.text_position_missing", sourceObjectId: objectId,
+      message: `${context.sourceFormat} import: text ${a.id ?? objectId} has neither a p nor a BoundingBox; ${placedBy}.` });
+  }
+  return { ...element, attributes };
+}
+
+function importText(
+  sourceElement: XmlElementView,
+  pageIndex: number,
+  objectIndex: number,
+  context: ImportPageContext,
+  fragmentFrame?: { x: number; y: number; width: number; height: number }
+): TextObject {
+  const textElement = sanitizeCaptionGeometry(sourceElement, `cdxml_text_${pageIndex + 1}_${objectIndex}`, context, fragmentFrame);
   const point = parseCdxmlPoint(textElement.attributes.p);
   const text = textContent(textElement.children);
   const color = colorForCdxmlIndex(textElement.attributes.color, context.colorTable);
@@ -4814,13 +5579,90 @@ function importText(textElement: XmlElementView, pageIndex: number, objectIndex:
       warnings: [],
       unknown: {
         cdxmlTextElement: serializeVisibleTree([{ t: textElement.children, ":@": textElement.attributes }]),
-        cdxmlTextFontTable: context.fonts,
-        cdxmlTextColorTable: Object.fromEntries(context.colorTable.colorByIndex)
+        cdxmlTextFontTable: textFontTable(textElement, context),
+        cdxmlTextColorTable: objectCdxmlColorTable(textElement, context.colorTable),
+        // A run names a font left out for its size: an unchanged save must not copy that id back out.
+        ...(context.fonts.omittedIds.size && findElements(textElement.children, "s").some(run =>
+          run.attributes.font !== undefined && context.fonts.omittedIds.has(run.attributes.font)) ? { cdxmlTextFontOmitted: true } : {})
       }
     }
   };
+  restoreFramedCaption(object, textElement, context);
   object.compatibility!.unknown.cdxmlTextNativeState = textSourceState(object);
   return object;
+}
+
+// The whole table for the first text and while the document's budget lasts (shared, as before),
+// then only the fonts this text's own runs name: export needs no more to write every font the
+// source runs refer to, and the first text still lists the rest.
+function textFontTable(element: XmlElementView, context: ImportPageContext): readonly CdxmlFont[] {
+  const { table, byId, usage, tableChars } = context.fonts;
+  if (!usage.fontTableEntries || (usage.fontTableEntries + table.length <= cdxmlLimits.textFontTableCopies &&
+      usage.fontTableChars + tableChars <= cdxmlLimits.textFontTableCopyChars)) {
+    usage.fontTableEntries += table.length;
+    usage.fontTableChars += tableChars;
+    return table;
+  }
+  const own = new Map<string, CdxmlFont>();
+  for (const run of findElements(element.children, "s")) {
+    const id = run.attributes.font;
+    if (id === undefined || own.has(id)) continue;
+    const font = lookupCdxmlFont(byId, id);
+    if (font) own.set(id, font);
+  }
+  usage.fontTableEntries += own.size;
+  return trackCdxmlFontTable([...own.values()]);
+}
+
+// Only adopt the single-line layout when every visible run has an exact mapping.
+function restoreFramedCaption(object: TextObject, element: XmlElementView, context: ImportPageContext): void {
+  const a = element.attributes;
+  const box = parseCaptionBoundingBox(a.BoundingBox);
+  const alignments: Record<string, string> = { Center: "center", Right: "right", Left: "left", Full: "justify" };
+  const align = alignments[a.Justification ?? "Left"];
+  const runs = childElements(element, "s");
+  if (runs.length > cdxmlLimits.captionRuns) {
+    context.warnings.push({ code: "cdxml.text_runs_truncated", sourceObjectId: object.id,
+      message: `${context.sourceFormat} import: text ${a.id ?? object.id} has ${runs.length} styled runs, more than the ` +
+        `${cdxmlLimits.captionRuns} supported; its caption frame and run fonts were not restored, and it was imported as plain styled text.` });
+    return;
+  }
+  if ((!box && a.BoundingBox !== undefined) || !parseCaptionPoint(a.p) || !align || !runs.length || runs.length !== object.spans.length ||
+      Object.keys(a).some(k => !["id", "p", "BoundingBox", "Justification", "color"].includes(k))) return;
+  const usage = context.fonts.usage;
+  if (usage.captionRunLimitReached || usage.captionRuns + runs.length > cdxmlLimits.documentCaptionRuns) {
+    if (!usage.captionRunLimitReached) {
+      usage.captionRunLimitReached = true;
+      context.warnings.push({ code: "cdxml.document_caption_runs_limited", sourceObjectId: object.id,
+        message: `${context.sourceFormat} import: the captions in this document have more than ${cdxmlLimits.documentCaptionRuns} styled runs ` +
+          `in total; from text ${a.id ?? object.id} on, captions past that total were imported as plain styled text, without their caption frame and run fonts.` });
+    }
+    // Saving writes it as plain styled text too, not its unchanged source frame and fonts.
+    object.compatibility!.unknown.cdxmlCaptionRunsLimited = true;
+    return;
+  }
+  usage.captionRuns += runs.length;
+  // The caption's own style takes its first run's font and size. A run states only what differs
+  // from that (another font or size, or bold, italic, underline: importText already set the bold
+  // and italic), never a value equal to the caption's, so whole-caption formatting still reaches
+  // every run instead of being overridden by an explicit regular run.
+  const spans: TextObject["spans"] = [];
+  let captionFont = "", captionSizePx = 0;
+  for (const [i, run] of runs.entries()) {
+    const font = lookupCdxmlFont(context.fonts.byId, run.attributes.font)?.name;
+    const size = parseNumber(run.attributes.size), face = parseInteger(run.attributes.face ?? "0");
+    if (!font || !size || size <= 0 || face === undefined || (face & ~103) || (face & 96) === 96 ||
+        Object.keys(run.attributes).some(k => !["font", "size", "face", "color"].includes(k))) return;
+    const sizePx = cdxmlToCssPx(size);
+    if (i === 0) { captionFont = font; captionSizePx = sizePx; }
+    spans.push({ ...object.spans[i], style: { ...object.spans[i].style,
+      ...(font !== captionFont ? { fontFamily: font } : {}), ...(sizePx !== captionSizePx ? { fontSizePx: sizePx } : {}),
+      ...(face & 4 ? { textDecoration: "underline" } : {}) } });
+  }
+  Object.assign(object, box ?? {}, { spans, style: { ...object.style, fontFamily: captionFont,
+    fontSizePx: captionSizePx, textAlign: align } });
+  Object.assign(object.compatibility!.unknown, { sourceCdxmlAttributes: { ...a },
+    cdxmlTextFrameOrigin: { x: object.x, y: object.y }, cdxmlTextFrameSize: { width: object.width, height: object.height } });
 }
 
 function importGraphic(
@@ -5041,6 +5883,15 @@ function importArrowGraphic(
     normalizedCdxmlToken(element.attributes.ArrowheadType) === "angle";
   // Shaft spacing retains the two-shaft identity even when either or both heads were removed.
   const equilibrium = spaced && !retro;
+  const arc = !spaced && explicitArcFromCdxml(element.attributes);
+  if (arc) Object.assign(graphic.data, arc);
+  if (arc || (!Number(element.attributes.AngularSize ?? 0) && Number(element.attributes.HeadSize) > 0)) {
+    graphic.compatibility!.unknown.sourceCdxmlAttributes = { ...element.attributes };
+    const size = parseNumber(element.attributes.HeadSize);
+    if (size !== undefined && size > 0) {
+      for (const m of [markers.markerStart, markers.markerEnd]) if (m) m.sizePx = cdxmlToCssPx(size / 100);
+    }
+  }
   const artToolId = equilibrium ? "equilibriumArrow" : retro ? "retroArrow" : artToolIdForImportedArrowMarkers(markers);
   const lineType = element.attributes.LineType;
   if (element.name === "arrow" && lineType !== undefined && !["solid", "dashed", "bold", "wavy"].includes(normalizedCdxmlToken(lineType))) {
@@ -5277,7 +6128,7 @@ function importShapeGraphic(
         ...(elementName === "graphic" && type === "Line" && element.attributes.ArrowType !== undefined && isCdxmlNoHead(element.attributes.ArrowType)
           ? { cdxmlArrowType: element.attributes.ArrowType } : {}),
         ...((graphicKind === "unknown" || graphicKind === "ellipse") && elementName === "graphic" ? { cdxmlGraphicAttributes: { ...element.attributes },
-          cdxmlGraphicColorTable: Object.fromEntries(context.colorTable.colorByIndex),
+          cdxmlGraphicColorTable: objectCdxmlColorTable(element, context.colorTable),
           ...(graphicKind === "ellipse" ? { cdxmlGraphicStyle: { ...style } } : {}) } : {}),
         ...(element.attributes.OvalType ? { cdxmlOvalType: element.attributes.OvalType } : {}),
         ...(element.attributes.RectangleType ? { cdxmlRectangleType: element.attributes.RectangleType } : {}),
@@ -6061,6 +6912,125 @@ function cdxmlBondDisplayForBondStyle(display: MoleculeBond["display"]): string 
   return cdxmlBeginDisplayByBondStyle[bondStyle];
 }
 
+/**
+ * An ordinary atom's NumHydrogens, by the owner's ruling for 1.2.3: where it disagrees with the
+ * count ChemDraft derives from the atom's bonds, charge and radicals — layout-engine's
+ * `atomDerivedHydrogenCount`, the one copy of that calculation, which the drawn label, the formula
+ * and `nativeAtomValidationState` share (AGENTS.md §9) — it is kept exactly as written
+ * (`hydrogenCount`), counted as a typed label spelling it would be (chem-core's
+ * `atomStatedHydrogenCount`), the atom is badged, and one warning per fragment names each such atom
+ * and both counts (AGENTS.md §7). A count that agrees is not stored: the atom already counts it.
+ *
+ * A carbon bonded only datively is no exception: its label draws no H, but its formula counts the
+ * derived ones, so a count that differs is kept and shown as a typed "C" … "CH4" would be. A
+ * hydrogen atom (H, D or T) keeps a stated 0, which is what a typed H, D or T label means (it agrees:
+ * a hydrogen atom derives no hydrogen, a lone one being one atom, a radical, owner decision
+ * 2026-11-23). Any other count on a hydrogen atom cannot be kept, since no typed label draws a
+ * hydrogen atom carrying hydrogens of its own: it is not stored, and a second warning says so. An atom whose label is not an element (an unknown atom, a generic label)
+ * keeps what the file states, for the file's sake; on a label naming no element (the unknown atom
+ * "*", a generic label such as A or R1) or an abbreviation (OMe, Ph) nothing counts it, so a count
+ * other than 0 is reported and badged (`notCountedStatedHydrogens`).
+ * Mutates `candidates`; returns the warnings.
+ */
+function keepStatedHydrogens(
+  candidates: readonly MoleculeAtom[],
+  atoms: readonly MoleculeAtom[],
+  bonds: readonly MoleculeBond[],
+  statedHydrogensByAtomId: ReadonlyMap<string, number>,
+  cdxmlIdByAtomId: ReadonlyMap<string, string>,
+  sourceFormat: string,
+  objectId: string
+): CompatibilityConversionWarning[] {
+  if (candidates.length === 0) return [];
+  const resolution = nativeBondOrderResolution(atoms, bonds);
+  // Every count is derived before any is stored: a stored count is part of the resolution's key.
+  const decisions = candidates.map((atom) => {
+    const stated = statedHydrogensByAtomId.get(atom.id)!;
+    const element = nativeElementFromAtomLabel(atom.element);
+    const derived = element ? atomDerivedHydrogenCount(atom, bonds, atoms, resolution) : undefined;
+    return { atom, element, stated, derived };
+  });
+  type Named = { atomId: string; label: string; stated: number };
+  const mismatches: (Named & { derived: number })[] = [];
+  const notKept: Named[] = [];
+  for (const { atom, element, stated, derived } of decisions) {
+    const hydrogenAtom = atom.element === "H" || atom.element === "D" || atom.element === "T";
+    const label = `atom ${cdxmlIdByAtomId.get(atom.id) ?? atom.id} (${element ?? atom.element})`;
+    if (derived === stated && !(hydrogenAtom && stated === 0)) continue;
+    if (hydrogenAtom && stated !== 0) {
+      notKept.push({ atomId: atom.id, label, stated });
+      continue;
+    }
+    atom.hydrogenCount = stated;
+    if (!element || derived === undefined || derived === stated) continue;
+    mismatches.push({ atomId: atom.id, label, stated, derived });
+  }
+  const hydrogens = (count: number) => `${count} hydrogen${count === 1 ? "" : "s"}`;
+  const warnings: CompatibilityConversionWarning[] = [];
+  if (mismatches.length > 0) {
+    const [only] = mismatches;
+    warnings.push({
+      code: "cdxml.atom_hydrogen_count_kept",
+      message: mismatches.length === 1
+        ? `${sourceFormat} import: ${only!.label} states ${hydrogens(only!.stated)}; ChemDraft derives ${only!.derived}. The stated count is kept, and the atom is flagged.`
+        : `${sourceFormat} import: ${mismatches.length} atoms state hydrogen counts ChemDraft derives differently: ` +
+          `${mismatches.map((item) => `${item.label} states ${item.stated}, derives ${item.derived}`).join("; ")}. ` +
+          "The stated counts are kept, and the atoms are flagged.",
+      sourceObjectId: objectId,
+      atomIds: mismatches.map((item) => item.atomId)
+    });
+  }
+  if (notKept.length > 0) {
+    const [only] = notKept;
+    warnings.push({
+      code: "cdxml.atom_hydrogen_count_not_kept",
+      message: notKept.length === 1
+        ? `${sourceFormat} import: ${only!.label} states ${hydrogens(only!.stated)}, which a hydrogen atom cannot carry: ` +
+          "only 0 can be kept, as a typed H, D or T label means. The stated count was not kept."
+        : `${sourceFormat} import: ${notKept.length} hydrogen atoms state hydrogen counts a hydrogen atom cannot carry: ` +
+          `${notKept.map((item) => `${item.label} states ${item.stated}`).join("; ")}. ` +
+          "Only 0 can be kept, as a typed H, D or T label means. The stated counts were not kept.",
+      sourceObjectId: objectId,
+      atomIds: notKept.map((item) => item.atomId)
+    });
+  }
+  return warnings;
+}
+
+/**
+ * One warning per fragment naming each atom that now stores a hydrogen count nothing counts
+ * (chem-core `atomIgnoresStatedHydrogenCount`, the rule the atom validator, the native open report
+ * and the plugin host share). In practice that is a label naming no element stating a count other
+ * than 0: an unknown atom "*" (an Element naming nothing, an unlabeled nickname node, a "*" generic
+ * label) or another generic label (A, Q, M, X, an R-group such as R1). Its label draws none, the
+ * formula counts none, the molfile writes a placeholder with no valence and RDKit gives a
+ * placeholder no hydrogens, so its SMILES is the same whatever the file states. An abbreviation
+ * (OMe, Ph, CF3, as the label grammar reads it) is reported too: its hydrogens come from what it
+ * stands for, never from a count stated on the atom. The count is kept for the
+ * file's round trip (CDXML and CDX write it back), the atom is badged, and this says it is not
+ * counted, in chem-core's `statedHydrogenCountNotCountedText` wording (AGENTS.md §7). A stated 0 is
+ * what such an atom counts anyway, and is not reported. A hydrogen atom's count other than 0 is not
+ * kept on an ordinary atom (`keepStatedHydrogens` reports it); one a literal label kept is named here.
+ * `bonds` are the fragment's kept bonds: a typed "Ac", "Pr" or "Ts" on a bond is the group the label
+ * grammar reads (acetyl, n-propyl, tosyl), an abbreviation, so a count it states is named too.
+ */
+function notCountedStatedHydrogens(
+  atoms: readonly MoleculeAtom[],
+  bonds: readonly MoleculeBond[],
+  cdxmlIdByAtomId: ReadonlyMap<string, string>,
+  sourceFormat: string,
+  objectId: string
+): CompatibilityConversionWarning[] {
+  const notCounted = atoms.filter((atom) => atomIgnoresStatedHydrogenCount(atom, bonds));
+  if (notCounted.length === 0) return [];
+  return [{
+    code: "cdxml.atom_hydrogen_count_not_counted",
+    message: `${sourceFormat} import: ${statedHydrogenCountNotCountedText(notCounted, (atom) => cdxmlIdByAtomId.get(atom.id) ?? atom.id, bonds)}`,
+    sourceObjectId: objectId,
+    atomIds: notCounted.map((atom) => atom.id)
+  }];
+}
+
 function cdxmlAtomStereoAssignment(value: string | undefined): "R" | "S" | undefined {
   const normalized = value?.trim().toUpperCase();
   return normalized === "R" || normalized === "S" ? normalized : undefined;
@@ -6080,14 +7050,19 @@ function importTransformForTree(tree: OrderedXmlTree): CdxmlImportTransform {
     : "none";
 }
 
-function importCdxmlColorTable(tree: OrderedXmlTree, warnings: CompatibilityConversionWarning[]): CdxmlColorTable {
+function importCdxmlColorTable(tree: OrderedXmlTree, sourceFormat: string, warnings: CompatibilityConversionWarning[]): CdxmlColorTable {
   const colorByIndex = new Map<number, string>([
     [0, "#000000"],
     [1, "#ffffff"]
   ]);
   const colorElements = childElements(findElements(tree, "colortable")[0] ?? { name: "colortable", attributes: {}, children: [] }, "color");
+  if (colorElements.length > cdxmlLimits.colorTable) {
+    warnings.push(warning("cdxml.color_table_truncated", `${sourceFormat} import: the color table lists ${colorElements.length} colors, ` +
+      `more than the ${cdxmlLimits.colorTable} supported (color indices are 16-bit); only the first ${cdxmlLimits.colorTable} were imported, ` +
+      "and an object colored by a later index takes the default or inherited color."));
+  }
   const colors = colorElements.length > 0
-    ? colorElements.map((element) => rgbToHexColor(
+    ? colorElements.slice(0, cdxmlLimits.colorTable).map((element) => rgbToHexColor(
         colorComponentFromCdxml(element.attributes.r),
         colorComponentFromCdxml(element.attributes.g),
         colorComponentFromCdxml(element.attributes.b)
@@ -6096,7 +7071,58 @@ function importCdxmlColorTable(tree: OrderedXmlTree, warnings: CompatibilityConv
   colors.forEach((color, index) => {
     colorByIndex.set(index + 2, color);
   });
-  return { colorByIndex, warnings };
+  return { colorByIndex, warnings, copies: { entries: 0 } };
+}
+
+// The color table an imported text or graphic stores: the whole table (one shared record) for the
+// first object and while the document's copy budget lasts, then only the colors this element's own
+// attributes (and its runs' attributes) refer to. See cdxmlLimits.objectColorTableCopies.
+function objectCdxmlColorTable(element: XmlElementView, colorTable: CdxmlColorTable): Readonly<Record<string, string>> {
+  const copies = colorTable.copies ??= { entries: 0 };
+  const size = colorTable.colorByIndex.size;
+  if (!copies.entries || copies.entries + size <= cdxmlLimits.objectColorTableCopies) {
+    copies.entries += size;
+    return copies.shared ??= Object.fromEntries(colorTable.colorByIndex);
+  }
+  const own: Record<string, string> = {};
+  const visit = (view: XmlElementView) => {
+    for (const [name, value] of Object.entries(view.attributes)) {
+      if (!/color$/i.test(name) || !/^\d+$/.test(value.trim())) continue;
+      const index = Number(value);
+      const color = colorTable.colorByIndex.get(index);
+      if (color !== undefined) own[index] = color;
+    }
+    for (const child of view.children) {
+      const childView = elementView(child);
+      if (childView) visit(childView);
+    }
+  };
+  visit(element);
+  copies.entries += Object.keys(own).length;
+  copies.partial = true;
+  return own;
+}
+
+/**
+ * Past the copy budget, later objects store only the colors they use, so deleting the objects that
+ * hold whole copies would drop the palette's unused entries on the next save. Then (and only then:
+ * an ordinary document's state is unchanged) the first page stores ONE whole copy of the source
+ * table (cdxmlColorTable, at most 65,536 entries, ~1.2 MB of JSON once), which export merges before
+ * the objects' tables, and every page records the source table's size (cdxmlColorTableSize), so a
+ * save after that page is deleted can name the entries it no longer has instead of dropping them
+ * silently.
+ */
+function attachDocumentColorTable(pages: DocumentPage[], colorTable: CdxmlColorTable): void {
+  const copies = colorTable.copies;
+  if (!copies?.partial || !pages.length) return;
+  const whole = copies.shared ??= Object.fromEntries(colorTable.colorByIndex);
+  const size = [...colorTable.colorByIndex.keys()].filter(index => index >= 2).length;
+  pages.forEach((page, pageIndex) => {
+    const unknown = page.compatibility?.unknown;
+    if (!unknown) return;
+    unknown.cdxmlColorTableSize = size;
+    if (pageIndex === 0) unknown.cdxmlColorTable = whole;
+  });
 }
 
 function colorForCdxmlIndex(value: string | undefined, colorTable: CdxmlColorTable): string | undefined {
@@ -6151,6 +7177,40 @@ function parseCdxmlXyPoint(point: string | undefined): Point | undefined {
     x: cdxmlToCssPx(x),
     y: cdxmlToCssPx(y)
   };
+}
+
+/** Exactly `count` finite numbers, else undefined: a trailing token (`"40 38 80 52 NaN"`) makes the value malformed. */
+function exactFiniteNumbers(value: string | undefined, count: number): number[] | undefined {
+  const tokens = value?.trim().split(/\s+/);
+  const numbers = tokens?.length === count ? tokens.map(Number) : undefined;
+  return numbers?.every(Number.isFinite) ? numbers : undefined;
+}
+
+/** A caption's p: exactly "x y", both finite. The lenient reader also serves Point3D attributes. */
+function parseCaptionPoint(point: string | undefined): Point | undefined {
+  return exactFiniteNumbers(point, 2) ? parseCdxmlXyPoint(point) : undefined;
+}
+
+/** A caption's BoundingBox: exactly "left top right bottom", all finite. */
+function parseCaptionBoundingBox(box: string | undefined): { x: number; y: number; width: number; height: number } | undefined {
+  return exactFiniteNumbers(box, 4) ? parseCdxmlXyBoundingBox(box) : undefined;
+}
+
+/** A coordinate attribute anywhere in the tree that is not a whole number of finite pairs (or triples),
+ *  or a caption p or BoundingBox without exactly its 2 or 4 finite numbers. */
+function hasMalformedCaptionCoordinates(tree: OrderedXmlTree): boolean {
+  return tree.some(node => {
+    const element = elementView(node);
+    if (!element) return false;
+    return Object.entries(element.attributes).some(([name, text]) => {
+      if (element.name === "t" && name === "p") return !parseCaptionPoint(text);
+      if (element.name === "t" && name === "BoundingBox") return !parseCaptionBoundingBox(text);
+      const stride = visibleCoordinatePairs.has(name) ? 2 : visibleCoordinateTriples.has(name) ? 3 : 0;
+      if (!stride) return false;
+      const values = text.trim().split(/\s+/).map(Number);
+      return values.length % stride !== 0 || values.some(value => !Number.isFinite(value));
+    }) || hasMalformedCaptionCoordinates(element.children);
+  });
 }
 
 /** Spec-order 2D position: "x y", falling back to the origin when absent or malformed. */

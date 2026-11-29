@@ -22,6 +22,8 @@ import {
   PALETTE_CLICK_TIMEOUT_MS, type PaletteClickPendingEvent
 } from "./palettePendingKeys";
 import { forceDocumentHistoryCommandId, installSecondaryWindowEditHistory } from "./editHistoryRouting";
+import { saveKeybindingSettings } from "./keybindingSettings";
+import { MemoryStorage } from "./testSupport/memoryStorage";
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -130,6 +132,14 @@ it("keeps native and page pending editing-key lists in agreement", () => {
   expect([...new Set(nativeDeletes)].sort()).toEqual(pageDeletes.sort());
 });
 
+/** jsdom has no layout: report content overflowing `element` vertically. */
+function overflowVertically(element: HTMLElement): void {
+  Object.defineProperties(element, {
+    clientHeight: { configurable: true, value: 100 },
+    scrollHeight: { configurable: true, value: 300 }
+  });
+}
+
 describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platform) => {
   let container: HTMLDivElement;
   let root: Root;
@@ -140,6 +150,9 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     windowListeners = vi.spyOn(window, "addEventListener");
     native.platform = platform;
     native.failPointerSubscription = false;
+    // The chords and tool hotkeys below are the built-in shortcut set's.
+    vi.stubGlobal("localStorage", new MemoryStorage());
+    saveKeybindingSettings({ scheme: "chemdraw" });
     native.invoke.mockReset().mockImplementation(async (command: string, args?: { editing: boolean }) =>
       command === "register_plugin_panel_input_focus" ? "palette-page" : args?.editing);
     vi.mocked(sendPaletteCommand).mockClear();
@@ -462,11 +475,12 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
       expect(sendPaletteCommand, key).not.toHaveBeenCalled();
       expect(sendPaletteCommandCommit, key).not.toHaveBeenCalled();
     }
-    for (const [key, shiftKey, command] of [
+    // Export is Ctrl+Cmd+E on macOS, which collapses to Ctrl+E elsewhere.
+    for (const [key, shiftKey, command, ctrlKey] of [
       ["s", false, "document.save"], ["s", true, "document.saveAs"], ["o", false, "document.open"],
       ["n", false, "document.new"], ["w", false, "document.closeTab"],
-      ["e", true, "export.open"], [",", false, "view.togglePreferences"],
-      ["-", false, "view.zoomOut"], ["r", false, "view.toggleRulers"]
+      ["e", false, "export.open", true], [",", false, "view.togglePreferences"],
+      ["<", true, "view.zoomOut"], [";", false, "view.toggleRulers"]
     ] as const) {
       // A new draft for each command; an acknowledged prior value must not mask this edit.
       await snapshot(31);
@@ -474,7 +488,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
       await type(input, "31");
       vi.mocked(sendPaletteCommand).mockClear();
       vi.mocked(sendPaletteCommandCommit).mockClear();
-      const event = await press(input, key, { ...modifier, shiftKey });
+      const event = await press(input, key, { ...modifier, shiftKey, ...(ctrlKey ? { ctrlKey } : {}) });
       expect(event.defaultPrevented, command).toBe(true);
       expect(sendPaletteCommandCommit).toHaveBeenCalledExactlyOnceWith(moleculeStructureBondLengthCommandId(31), { settleBeforeForward: true });
       expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith(command, { preserveInputFocus: true });
@@ -513,7 +527,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     const control = await nonTextControl(kind);
     await clickControl(control);
     for (const [key, modifiers, command] of [
-      ["=", { metaKey: platform === "macos", ctrlKey: platform === "windows" }, "view.zoomIn"],
+      [">", { metaKey: platform === "macos", ctrlKey: platform === "windows", shiftKey: true }, "view.zoomIn"],
       ["Tab", { ctrlKey: true }, "document.nextTab"],
       ["Tab", { ctrlKey: true, shiftKey: true }, "document.previousTab"],
       ["w", { metaKey: platform === "macos", ctrlKey: platform === "windows" }, "document.closeTab"]
@@ -532,7 +546,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
 
   it("forwards without preserveInputFocus when no lease exists", async () => {
     await mountSettings();
-    const event = await press(document.body, "=", { metaKey: platform === "macos", ctrlKey: platform === "windows" });
+    const event = await press(document.body, ">", { metaKey: platform === "macos", ctrlKey: platform === "windows", shiftKey: true });
     expect(event.defaultPrevented).toBe(true);
     expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("view.zoomIn");
   });
@@ -558,6 +572,55 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     expect(leases()).toHaveLength(1);
     // macOS has no end-of-drag hand-back, even when the palette has no input lease.
     expect(leases()[0]![1]).toMatchObject({ editing: false, returnFocus: platform === "macos" });
+  });
+
+  it("ends a lease on a nested scrollbar press without dragging, handing the keyboard back at pointerdown", async () => {
+    // jsdom computes overflow only from loaded rules; the drag handler reads scroll ownership from them.
+    const styles = document.createElement("style");
+    styles.textContent = readFileSync(resolve("apps/desktop/src/App.css"), "utf8");
+    document.head.append(styles);
+    try {
+      const input = await mountSettings();
+      await clickControl(input);
+      // A native scrollbar press targets its scroll owner, here the Object Settings panel body.
+      const scroller = container.querySelector<HTMLElement>(".molecule-inspector-panel-body")!;
+      expect(scroller.contains(input)).toBe(true);
+      overflowVertically(scroller);
+      await act(async () => pointer(scroller, "pointerdown"));
+      await flush();
+      expect(leases().map(([, args]) => args.editing)).toEqual([true, false]);
+      // A scrollbar press is not a drag press, so Windows hands the keyboard back now, as macOS does.
+      expect(leases().at(-1)![1]).toMatchObject({ editing: false, returnFocus: true });
+      expect(document.activeElement).not.toBe(input);
+      expect(startPaletteWindowDrag).not.toHaveBeenCalled();
+      await act(async () => pointer(scroller, "pointerup"));
+      await flush();
+      // No drag means no WM_EXITSIZEMOVE: by release, both platforms have handed the keyboard back.
+      expect(leases().at(-1)![1]).toMatchObject({ editing: false, returnFocus: true });
+      expect(startPaletteWindowDrag).not.toHaveBeenCalled();
+    } finally {
+      styles.remove();
+    }
+  });
+
+  it("drags from the blank background of a floating tool palette whose scrollbars App.css hides", async () => {
+    const styles = document.createElement("style");
+    styles.textContent = readFileSync(resolve("apps/desktop/src/App.css"), "utf8");
+    document.head.append(styles);
+    try {
+      await mountSettings("core.structure");
+      const palette = container.querySelector<HTMLElement>(".tool-palette.floating.vertical")!;
+      expect(getComputedStyle(palette).overflowY).toBe("auto");
+      // It really scrolls, but with no visible scrollbar its own box is all background.
+      overflowVertically(palette);
+      await act(async () => pointer(palette, "pointerdown"));
+      await flush();
+      expect(leases()).toHaveLength(1);
+      expect(leases()[0]![1]).toMatchObject({ editing: false, returnFocus: platform === "macos" });
+      expect(startPaletteWindowDrag).toHaveBeenCalledExactlyOnceWith(expect.any(Number), expect.any(Number));
+    } finally {
+      styles.remove();
+    }
   });
 
   it("uses the document capture guard during a pending palette click, allowing Save and keyup", async () => {
@@ -705,7 +768,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     await clickControl(button);
     expect(leases().filter(([, args]) => args.editing)).toHaveLength(0);
     const shell = container.querySelector<HTMLElement>(".palette-window-shell")!;
-    const hotkey = await press(shell, "m");
+    const hotkey = await press(shell, "x");
     expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("tool.bond");
     expect(hotkey.defaultPrevented).toBe(true);
     // jsdom does not hit-test CSS: assert the pass-through rule excludes buttons.
@@ -1041,7 +1104,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
     expect(document.activeElement).toBe(control);
     vi.mocked(sendPaletteCommand).mockClear();
     native.resolved.mockClear();
-    const event = new KeyboardEvent("keydown", { key: "m", bubbles: true, cancelable: true });
+    const event = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true });
     await act(async () => control.dispatchEvent(event));
     expect(native.resolved).toHaveBeenCalledTimes(kind === "select" ? 0 : 1);
     if (kind === "select") expect(sendPaletteCommand).not.toHaveBeenCalled();
@@ -1081,7 +1144,7 @@ describe.each(["macos", "windows"] as const)("palette input focus (%s)", (platfo
       expect(event.defaultPrevented, key).toBe(false);
       expect(document.activeElement, key).toBe(control);
     }
-    const hotkey = new KeyboardEvent("keydown", { key: "m", bubbles: true, cancelable: true });
+    const hotkey = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true });
     await act(async () => control.dispatchEvent(hotkey));
     expect(native.resolved).toHaveBeenCalledTimes(kind === "select" ? 0 : 1);
     if (kind === "select") expect(sendPaletteCommand).not.toHaveBeenCalled();

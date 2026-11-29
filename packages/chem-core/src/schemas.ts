@@ -3,7 +3,7 @@ import { NativeFieldPatternSchema } from "./nativeFieldPatterns";
 import { isNativeRecord, NativeExtensionsSchema, NativeVersionSchema, ownNativeValue } from "./nativeCompatibilityState";
 import { normalizeAtomIsotope } from "./isotopes";
 import { atomicNumberForElementSymbol } from "./elements";
-import { decodeImageBase64, imageBase64Error } from "./imageBytes";
+import { decodeBase64Bytes, imageBase64Error } from "./imageBytes";
 import { imagePixelLimitError, validatePngImage } from "./imageInfo";
 import { compileObjectReferenceCheck, objectReferenceField, type ObjectLink } from "./objectReferenceFields";
 import {
@@ -393,13 +393,14 @@ export const MoleculeAtomSchema = z
      */
     labelLiteral: z.boolean().optional(),
     /**
-     * The hydrogen count the source file stated for this atom (CDXML `NumHydrogens`), kept only for
-     * atoms on aromatic bonds. Aromatic bonds alone cannot say whether a ring N is pyridine-type
-     * (no H) or pyrrole-type (N–H); this settles it when the bonds are resolved into a Kekulé
-     * pattern. The drawn label and formula still follow the valence model, which agrees with it
-     * whenever the ring honours it. This is an import-time hint: editing the atom's element,
-     * charge or incident bonds (including dative bonds) drops it before revalidation, and adding
-     * or updating a molecule drops it from any atom left with no aromatic bond in a ring.
+     * The hydrogen count the source file stated for this atom (CDXML `NumHydrogens`). On an atom of
+     * an aromatic ring it settles whether a ring N is pyridine-type (no H) or pyrrole-type (N–H)
+     * when the bonds are resolved into a Kekulé pattern. On any other atom it is kept only where it
+     * disagrees with the derived count (owner ruling 1.2.3): it is then the atom's count everywhere
+     * (`atomStatedHydrogenCount`) and the atom is badged. This is an import-time hint: a chemical edit
+     * of the atom (element, charge, isotope, radicals, its label retyped, a bond added, removed or
+     * changed at it) drops it before revalidation (`clearChangedAtomHydrogenHints`), and adding or
+     * updating a molecule drops it from an atom whose aromatic bonds no longer sit in a ring.
      */
     hydrogenCount: z.number().int().nonnegative().optional(),
     /**
@@ -435,6 +436,8 @@ export const MoleculeAtomSchema = z
 export const MoleculeBondDisplaySchema = z
   .object({
     doubleBondSide: z.enum(["left", "right", "center", "automatic"]).optional(),
+    /** Provenance of an explicit ring-double-bond position, used when the ring is redrawn. */
+    doubleBondSideSource: z.enum(["imported", "user"]).optional(),
     /** Wavy explicitly leaves the stereocentre at fromAtomId unknown; single bonds only. */
     bondStyle: z.enum(["bold", "wedge", "hashed", "dashed", "wavy"]).optional(),
     /** Perspective depth cue baked by the 3D flatten: 0 = farthest bond, 1 = nearest.
@@ -724,8 +727,40 @@ const GraphicObjectShapeSchema = BaseObjectSchema.extend({
   data: GraphicObjectDataSchema.default({})
 }).strict();
 
+/**
+ * Picture data already checked by `validateGraphicImage` (it is in a document) or by its builder,
+ * while `parseWithValidatedImage` runs. A parse of an object carrying this very data skips the
+ * decode and the scan: a move or resize leaves a picture's data alone, and decoding a large picture
+ * on every nudge kept the app busy for most of a second.
+ */
+let validatedImage: ImageObjectData | undefined;
+
+/** Whether `image` is `validatedImage`'s data: the same text (the same string, normally), type and pixel size. */
+function isValidatedImage(image: ImageObjectData): boolean {
+  const trusted = validatedImage;
+  return trusted !== undefined && (image === trusted || (image.dataBase64 === trusted.dataBase64 &&
+    image.mimeType === trusted.mimeType && image.pixelWidth === trusted.pixelWidth && image.pixelHeight === trusted.pixelHeight));
+}
+
+/**
+ * Run `parse` (synchronous) with `image` trusted: `image` must already have passed this module's
+ * picture checks, as the data of an object in a validated document has. Everything else, the
+ * image's own fields included, is still validated.
+ */
+export function parseWithValidatedImage<T>(image: ImageObjectData | undefined, parse: () => T): T {
+  if (!image) return parse();
+  const previous = validatedImage;
+  validatedImage = image;
+  try {
+    return parse();
+  } finally {
+    validatedImage = previous;
+  }
+}
+
 function validateGraphicImage(object: z.infer<typeof GraphicObjectShapeSchema>, context: z.RefinementCtx) {
   if (object.data.image) {
+    if (isValidatedImage(object.data.image)) return;
     const message = imageBase64Error(object.data.image.dataBase64, object.id);
     if (message) {
       context.addIssue({ code: z.ZodIssueCode.custom, path: ["data", "image", "dataBase64"], message });
@@ -734,7 +769,7 @@ function validateGraphicImage(object: z.infer<typeof GraphicObjectShapeSchema>, 
     const image = object.data.image;
     // Existing SVG payloads are preserved on load; completeness is checked when pasting.
     if (image.mimeType !== "image/png") return;
-    const bytes = decodeImageBase64(image.dataBase64, object.id);
+    const bytes = decodeBase64Bytes(image.dataBase64);
     const result = validatePngImage(bytes);
     const error = result.error ?? imagePixelLimitError(image.pixelWidth, image.pixelHeight);
     if (error) context.addIssue({ code: z.ZodIssueCode.custom,

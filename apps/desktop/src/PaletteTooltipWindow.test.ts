@@ -1,5 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { placePaletteTooltip } from "./PaletteTooltipWindow";
+import { paletteTooltipShowArgs, placePaletteTooltip } from "./PaletteTooltipWindow";
+
+describe("paletteTooltipShowArgs", () => {
+  const position = { x: 147, y: 100 };
+  const size = { width: 105, height: 22 };
+
+  it("passes the measured size with the position on Linux", () => {
+    expect(paletteTooltipShowArgs(position, size, "linux")).toEqual({ x: 147, y: 100, width: 105, height: 22 });
+  });
+
+  it("passes only the position on macOS and Windows, which resize from the webview first", () => {
+    for (const platform of ["macos", "windows"] as const) {
+      expect(paletteTooltipShowArgs(position, size, platform)).toEqual({ x: 147, y: 100 });
+    }
+  });
+
+  it("names the palette that asked, so Rust can refuse a reveal for a palette that closed", () => {
+    expect(paletteTooltipShowArgs(position, size, "macos", "core.art"))
+      .toEqual({ x: 147, y: 100, sourceToolsetId: "core.art" });
+    expect(paletteTooltipShowArgs(position, size, "linux", "core.art"))
+      .toEqual({ x: 147, y: 100, width: 105, height: 22, sourceToolsetId: "core.art" });
+    expect(paletteTooltipShowArgs(position, size, "windows")).not.toHaveProperty("sourceToolsetId");
+  });
+});
 
 // The palette tooltip window positions itself in GLOBAL logical coordinates. The clamp
 // must use the bounds of the monitor the anchor lives on — the old implementation
