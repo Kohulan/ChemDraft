@@ -2,7 +2,8 @@ import { atomicNumberForElementSymbol, isDativeBond, moleculeToMolfileV2000, rGr
   type DocumentPage, type MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
-import { nativeBondOrderResolution, planNativeNewBondForAtom } from "@chemdraft/layout-engine";
+import { inverseTransformPointForObject, nativeBondOrderResolution, planNativeNewBondForAtom, transformPointForObject }
+  from "@chemdraft/layout-engine";
 import type { PluginHandoffGraphRequest, PluginHandoffGraphResult, PluginSuggestConnectionPointsRequest,
   PluginSuggestConnectionPointsResult } from "@chemdraft/plugin-api";
 import type { HandoffGraphWork } from "../chemistry3d/handoffAudit";
@@ -123,16 +124,20 @@ export function suggestConnectionPointsForPlugin(request: PluginSuggestConnectio
 export function planConnectionPoints(molecule: MoleculeObject, page: DocumentPage,
   anchors: readonly string[]): PluginSuggestConnectionPointsResult["points"] {
   const pageBounds = { x: 0, y: 0, width: page.width, height: page.height };
+  // Plan where the user sees the molecule: a rotated molecule is drawn turned about its frame
+  // centre. The edit keeps that centre (normalizeNativeMoleculeGeometry preserves it for a rotated
+  // molecule), so mapping each displayed endpoint back to the stored frame keeps it where planned.
+  // Both transforms are the identity for an unrotated molecule.
   // Reserve each suggested endpoint while planning the next one in this same patch.
-  const atoms = [...molecule.atoms];
+  const atoms = molecule.atoms.map(atom => ({ ...atom, ...transformPointForObject(molecule, atom) }));
   return anchors.map((anchorAtomId, index) => {
     const anchor = molecule.atoms.find(atom => atom.id === anchorAtomId);
     if (!anchor) throw new Error(`Molecule "${molecule.id}" has no drawn anchor atom "${anchorAtomId}".`);
-    const plan = planNativeNewBondForAtom({ ...molecule, atoms }, anchorAtomId, pageBounds);
+    const plan = planNativeNewBondForAtom({ ...molecule, rotation: 0, atoms }, anchorAtomId, pageBounds);
     if (!plan) throw new Error(`No open bond position on the page for "${anchor.element}" atom "${anchorAtomId}".`);
-    const { x, y } = plan.newAtomPoint;
     const reservedId = uniqueReservedId(atoms, index);
-    atoms.push({ id: reservedId, element: "X", formalCharge: 0, x, y });
+    atoms.push({ id: reservedId, element: "X", formalCharge: 0, ...plan.newAtomPoint });
+    const { x, y } = inverseTransformPointForObject(molecule, plan.newAtomPoint);
     return { anchorAtomId, x, y };
   });
 }

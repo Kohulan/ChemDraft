@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { createEmptyDocument, nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeObject, type ReactionObject } from "@chemdraft/chem-core";
 import { chemicalIdentityMolfile, createSmilesMolecule, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
-import { planBondExtension } from "@chemdraft/layout-engine";
+import { planBondExtension, transformPointForObject } from "@chemdraft/layout-engine";
 import { ensureRdkit, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import { PluginApiVersion, PluginHandoffGraphResultSchema, ProposedDocumentPatchSchema, type PluginCommandContext } from "@chemdraft/plugin-api";
@@ -329,6 +329,45 @@ describe("connection point patch preparation", () => {
       changes: { atoms: [...mol.atoms, ...suggestions.points.map(({ x, y }, i) => ({ id: atomIds[i], element: "X", x, y, formalCharge: 0 }))],
         bonds: [...mol.bonds, ...input.anchors.map((fromAtomId, i) =>
           ({ fromAtomId, toAtomId: atomIds[i], order: "single" }))] } } });
+  });
+
+  it.each([180, 37])("keeps every new X on the page as displayed for a molecule rotated %d degrees", rotation => {
+    // A hexagon whose leftmost stored atom a0 is displayed near a page edge once turned: the right
+    // edge for a half turn, the top edge for 37 degrees. A bond planned straight out of a0 in the
+    // stored frame stays on the page there but is displayed past that edge.
+    const bond = nativeDrawingStyleFromObjectStyle({}).bondLengthPx;
+    const center = rotation === 180 ? { x: 60, y: 200 } : { x: 60, y: bond };
+    const ring = Array.from({ length: 6 }, (_, i) => ({ id: `a${i}`, element: "C", formalCharge: 0,
+      x: center.x + bond * Math.cos(Math.PI - i * Math.PI / 3), y: center.y + bond * Math.sin(Math.PI - i * Math.PI / 3) }));
+    const mol: MoleculeObject = { ...frame, id: request.objectId, type: "molecule", structure: "C1CCCCC1", structureFormat: "smiles",
+      x: center.x - bond - 10, y: center.y - bond - 10, width: 2 * bond + 20, height: 2 * bond + 20, rotation,
+      atoms: ring, bonds: ring.map((atom, i) => ({ id: `b${i}`, fromAtomId: atom.id, toAtomId: `a${(i + 1) % 6}`, order: "single" })),
+      superatoms: [], rGroups: [] };
+    const doc = selected(mol);
+    const page = doc.pages[0]!;
+    if (rotation === 180) page.width = center.x + 1.6 * bond;
+    const onPage = ({ x, y }: { x: number; y: number }) =>
+      x >= -1e-9 && x <= page.width + 1e-9 && y >= -1e-9 && y <= page.height + 1e-9;
+    // At 37 degrees a5 is displayed against the top edge with no room for a bond, so mark a3 instead.
+    const input = { ...request, anchors: ["a0", "a1", rotation === 180 ? "a5" : "a3"] };
+    const before = structuredClone(mol);
+    const suggestions = suggestConnectionPointsForPlugin(input, doc);
+    for (const point of suggestions.points) expect(onPage(transformPointForObject(mol, point)), JSON.stringify(point)).toBe(true);
+
+    const { patch, atomIds } = buildConnectionPointsPatch(input, mol, page);
+    expect(mol).toEqual(before);
+    const changes = (patch.patch as { changes: Partial<MoleculeObject> }).changes;
+    const after = { ...mol, ...changes } as MoleculeObject;
+    expect(after.atoms.slice(0, 6)).toEqual(before.atoms);
+    expect(after.bonds.slice(0, 6)).toEqual(before.bonds);
+    expect(after.atoms.slice(6).map(({ id, x, y }) => ({ id, x, y })))
+      .toEqual(suggestions.points.map(({ x, y }, i) => ({ id: atomIds[i], x, y })));
+    for (const atom of before.atoms) {
+      const shown = transformPointForObject(before, atom), still = transformPointForObject(after, atom);
+      expect(still.x).toBeCloseTo(shown.x, 9);
+      expect(still.y).toBeCloseTo(shown.y, 9);
+    }
+    for (const atom of after.atoms.slice(6)) expect(onPage(transformPointForObject(after, atom)), atom.id).toBe(true);
   });
 
   it.each([

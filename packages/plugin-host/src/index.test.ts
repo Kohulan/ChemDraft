@@ -1369,6 +1369,30 @@ describe("PluginHost captured command selection", () => {
     expect(readDocument).toHaveBeenCalledTimes(switchTime === "before" ? 1 : 2);
     expect(readSelection).not.toHaveBeenCalled();
   });
+
+  it("refuses selected handoff chemistry before reading when another document is active", async () => {
+    const first = createEmptyDocument({ id: "first", pageId: "page" });
+    const second = createEmptyDocument({ id: "second", pageId: "page" });
+    let active = first;
+    const readDocument = vi.fn(() => active);
+    const suggestConnectionPoints = vi.fn(() => ({ points: [] }));
+    const host = new PluginHost({ getActiveDocument: readDocument, getActiveDocumentKey: () => active.id, suggestConnectionPoints });
+    const commandId = "plugin.handoff.suggest";
+    const manifest = minimalManifest("org.test.handoff-key");
+    manifest.apiVersion = `^${PluginApiVersion}`;
+    manifest.permissions = ["chemistry.compute", "selection.read"];
+    manifest.contributes.commands = [{ id: commandId, title: "Suggest", enabled: true, requiredPermissions: [] }];
+    let readsBefore = -1;
+    host.registerPlugin(manifest, { commandHandlers: { [commandId]: async context => {
+      active = second;
+      readsBefore = readDocument.mock.calls.length;
+      return context.chemistry!.suggestConnectionPoints!({ objectId: "m1", anchors: ["a1"] });
+    } } });
+    await expect(host.invokeCommand(commandId)).rejects.toThrow(
+      "chemistry.suggestConnectionPoints refused because the active document changed during the command.");
+    expect(readDocument).toHaveBeenCalledTimes(readsBefore);
+    expect(suggestConnectionPoints).not.toHaveBeenCalled();
+  });
 });
 
 describe("PluginHost request tool document capabilities", () => {

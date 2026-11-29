@@ -2094,11 +2094,16 @@ export class PluginHost {
       };
       checkInvocation();
       const binding = boundDocument();
+      const requireActiveDocument = () => {
+        if (!binding && this.getActiveDocumentKey?.() !== (contextInvocation || undefined)?.documentKey) {
+          throw new PluginHostError(`chemistry.${method} refused because the active document changed during the command.`);
+        }
+      };
+      // Check the key before the read too, so a document read while another tab is active never reaches the planner.
+      requireActiveDocument();
       const document = binding ? binding.read() : await this.getActiveDocument?.();
       checkInvocation();
-      if (!binding && this.getActiveDocumentKey?.() !== (contextInvocation || undefined)?.documentKey) {
-        throw new PluginHostError(`chemistry.${method} refused because the active document changed during the command.`);
-      }
+      requireActiveDocument();
       const start = !binding && contextInvocation && contextInvocation.startingSelectionPins;
       const pageId = start && document ? currentSelectionPages(document, start).get(objectId) : undefined;
       if (!document || !(start ? pageId : document.selection.objectIds.includes(objectId))) {
