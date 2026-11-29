@@ -50,6 +50,16 @@ ChemDraft 1.2.3 lets you drop pictures onto the canvas, shows R/S and E/Z in the
 - **Panels** can no longer send window or tab commands.
 - **CLI and MCP.** A plugin listed in the trust file may declare `model.load` to read model files inside its own directory. `model.download` stays refused.
 
+## Thanks
+
+Thank you to the people who sent in changes for this release:
+
+- @miguelagaspar: Rotate molecule by a typed angle in the right-click menu, centred zoom controls on the Main toolbar, text boxes that rewrap when you resize them, and several palette fixes.
+- @Ziqi1107: TIFF exports that keep a transparent background.
+- @menega: CDXML Save As keeping arrowhead sizes, caption layout and attached lone pairs.
+- @nithishag20: the close button on Windows palettes.
+- @Kohulan: ending a Spin 3D session cleanly when it can no longer flatten.
+
 ## Known limitations
 
 - Typing a label with hydrogens and a charge, such as NH3+, over a charged atom such as O- keeps the old charge, so the atom shows "NH3 +-". Retype the label in two steps, or set the charge with the charge tool. A fix is planned for 1.2.4.
