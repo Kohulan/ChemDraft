@@ -31,12 +31,14 @@ import { structureSearchCommands, structureSearchDocument } from "./structureSea
 import { loadStructureSearchEnabled } from "./structureSearchSettings";
 import type { CommandDefinition } from "@chemdraft/plugin-host";
 import { withStandaloneDrawingToolCommands } from "./drawingTools";
+import { documentZoomActions } from "./documentZoom";
 import {
   nativeHotkeyElements,
   selectedTextToAtomLabelDisabledReason,
   selectedGroupObjectIds,
   selectedArrangementObjectIds,
   selectedArtBooleanEligibleObjectIds,
+  singleMoleculeTransformSelection,
   type NativeHotkeyElement
 } from "./documentWorkflow";
 import {
@@ -84,6 +86,11 @@ export interface ShellCommandOptions {
   registry?: DesktopToolsetRegistry;
   /** The uncustomized command catalog. The live registry still supplies toolbar launchers. */
   paletteCommands?: readonly CommandSpec[];
+  /**
+   * Commands this build cannot run for the whole session (`sessionUnavailableCommandIds`, e.g.
+   * Interactive 3D without a runnable 3D sidecar). They are left out, never listed disabled.
+   */
+  unavailableCommandIds?: ReadonlySet<string>;
 }
 
 export interface CommandSpec extends CommandDefinition {
@@ -171,6 +178,7 @@ export function createQuickActions(
     { id: "clipboard.paste", title: "Paste", icon: "paste", shortcut: "Cmd+V", source: "core" },
     { id: "view.zoomOut", title: "Zoom Out", icon: "zoomOut", shortcut: "Cmd+-", source: "core" },
     { id: "view.zoomIn", title: "Zoom In", icon: "zoomIn", shortcut: "Cmd++", source: "core" },
+    ...documentZoomActions,
     { id: "view.toggleToolPalette", title: "Toggle Tool Palette", icon: "palette", source: "core" },
     { id: "export.open", title: "Export...", icon: "export", shortcut: "Shift+Cmd+E", source: "core" },
     templateDialogAction,
@@ -326,7 +334,7 @@ export const editActions: CommandSpec[] = [
     source: "core",
     shortcut: "2",
     category: "edit",
-    description: "Set the hovered native bond to a double bond"
+    description: "Set the hovered native bond to a double bond; on a double bond, step its second line left, center, right"
   },
   {
     id: "bond.setHoveredBondOrder.triple",
@@ -2145,6 +2153,12 @@ export function createLayerActions(document: ChemDraftDocument, layoutsEnabled =
     ? arrowPage.objects.find(object => object.id === arrow.arrowAttachment!.parentObjectId) : arrow;
   const hasArrow = !!parent && !!arrowAttachmentFrame(arrowPage, parent);
   const hasSelection = document.selection.objectIds.length > 0;
+  // A molecule selected with only the marks its rotation carries is that one molecule: the rotation
+  // turns each of them with its atom (`singleMoleculeTransformSelection`, the cascade's own owner rule).
+  const rotationIds = singleMoleculeTransformSelection(document).objectIds;
+  const selectedForRotation = rotationIds.length === 1
+    ? document.pages.flatMap(page => page.objects).find(object => object.id === rotationIds[0]) : undefined;
+  const hasRotatableMolecule = selectedForRotation?.type === "molecule" && selectedForRotation.atoms.length > 0;
   const hasMultiSelection = document.selection.objectIds.length >= 2;
   const hasDistributableSelection = document.selection.objectIds.length >= 3;
   const hasSelectedGroup = selectedGroupObjectIds(document).length > 0;
@@ -2381,6 +2395,17 @@ export function createLayerActions(document: ChemDraftDocument, layoutsEnabled =
       description: "Mirror the selected document objects top to bottom"
     },
     {
+      id: "layout.rotateMolecule",
+      title: "Rotate Molecule…",
+      icon: "align",
+      assetName: "Custom_Rotation",
+      source: "core",
+      category: "layout",
+      enabled: hasRotatableMolecule,
+      disabledReason: hasRotatableMolecule ? undefined : "Select one whole molecule with editable atoms",
+      description: "Enter an in-plane angle while preserving molecular geometry"
+    },
+    {
       id: "layout.rotate90",
       title: "Rotate 90° Clockwise",
       icon: "align",
@@ -2476,6 +2501,8 @@ export function allShellCommands(
   options: ShellCommandOptions = {}
 ): CommandSpec[] {
   const registry = options.registry ?? desktopToolsetRegistry;
+  const paletteCommands = options.paletteCommands ?? allPaletteCommands();
+  const unavailable = options.unavailableCommandIds;
   return dedupeCommands([
     ...createSelectionNudgeActions(document.selection.objectIds.length > 0 || options.availability?.hasMoleculeFragmentSelection === true),
     ...atomProblemCommands(document).map(command => command.spec),
@@ -2491,7 +2518,7 @@ export function allShellCommands(
       options.structureSearchEnabled ?? loadStructureSearchEnabled(),
       options.hasSearchableStructure ?? structureSearchDocument(document) !== undefined
     ),
-    ...(options.paletteCommands ?? allPaletteCommands()),
+    ...paletteCommands,
     ...copyAsActions,
     ...editActions,
     ...atomElementActions,
@@ -2507,7 +2534,7 @@ export function allShellCommands(
     ...nativeStylePresetActions,
     ...toolbarCustomizationActions,
     vibeCodeStarterCommand
-  ]);
+  ]).filter(command => !unavailable?.has(command.id));
 }
 
 /** Finite value-encoded family. Only the two-slot widgets are offered by the toolbar gallery. */

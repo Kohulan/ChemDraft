@@ -14,6 +14,7 @@ import {
   unresolvableAromaticRing
 } from "@chemdraft/layout-engine/testing";
 import { longestNativePathWorkForTesting } from "@chemdraft/document-workflow-core/testing";
+import { createEmptyDocument as emptyPictureDocument, createImageGraphicObject } from "@chemdraft/chem-core";
 import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import * as workflowCore from "@chemdraft/document-workflow-core";
 import { nativeSingleBondGraphMetadata } from "@chemdraft/document-workflow-core";
@@ -16628,6 +16629,8 @@ describe("dative donors and their hydrogens", () => {
 });
 
 describe("clipboard and chemistry review regressions", () => {
+  // A lone neutral D or T is one atom, a radical (D•, T•; owner decision 2026-11-23): the bare
+  // isotope, as RDKit reads the molfile's zero-valence D/T; a charged one is the bare ion.
   it.each([["D", 0, "[2H]"], ["T", 0, "[3H]"], ["D", 1, "[2H+]"], ["T", -1, "[3H-]"]] as const)(
     "spells isotope label %s with charge %s as %s", (element, formalCharge, expected) => {
       const molecule = createNativeSingleBondMolecule(createPhase4Document("Isotope"), { x: 200, y: 200 });
@@ -17103,12 +17106,18 @@ describe("aromatic bond orders: one count for the formula, the label and the val
     }
   });
 
-  it("the stated-count check ignores a hint left on an atom with no aromatic bond", () => {
+  it("the stated-count check badges a disagreeing count on an atom with no aromatic bond", () => {
+    // Owner ruling (1.2.3): such a count is the source's count for the atom, kept and badged.
     const graph = testMoleculeFromSmiles("CN");
-    // Bypasses every patch: a stale count on a molecule read straight from storage.
     const atoms = graph.atoms.map((atom) => (atom.element === "N" ? { ...atom, hydrogenCount: 1 } : atom));
-    const molecule = { ...fixtureMolecule(graph, graph.bonds, "mol_stale_hint"), atoms };
-    expect(nativeMoleculeInvalidAtomStates(molecule)).toEqual([]);
+    const molecule = { ...fixtureMolecule(graph, graph.bonds, "mol_stated_hint"), atoms };
+    const nitrogen = atoms.find((atom) => atom.element === "N")!;
+    expect(nativeMoleculeInvalidAtomStates(molecule)).toEqual([expect.objectContaining({
+      atomId: nitrogen.id, statedHydrogens: { stated: 1, derived: 2 }, invalidReason: "N states 1 H, but its bonds and charge give 2."
+    })]);
+    // An agreeing count is no problem at all.
+    const agreeing = { ...molecule, atoms: graph.atoms.map((atom) => (atom.element === "N" ? { ...atom, hydrogenCount: 2 } : atom)) };
+    expect(nativeMoleculeInvalidAtomStates(agreeing)).toEqual([]);
   });
 
   it("relabeling an atom to another element drops a hydrogen count stated for the old one", () => {
@@ -17122,9 +17131,22 @@ describe("aromatic bond orders: one count for the formula, the label and the val
       (next.pages[0]!.objects.find((object) => object.id === molecule.id) as MoleculeObject).atoms
         .find((atom) => atom.id === "a2")!;
     expect(atomAfter(applyNativeAtomElementTarget(document, target, "C")).hydrogenCount).toBeUndefined();
-    // Same element under the typed rule: still the atom the count was stated for.
-    expect(atomAfter(applyNativeAtomElementTarget(document, target, "N", { literal: true })))
-      .toMatchObject({ element: "N", labelLiteral: true, hydrogenCount: 1 });
+    // Typing the label drawn for it ("NH", its stated H included) says nothing new: still the atom
+    // the count was stated for, so the commit changes nothing (master decision 2026-11-22, refined).
+    expect(atomDisplayLabel(molecule.atoms[2]!, molecule.bonds, undefined, molecule.atoms)).toBe("NH");
+    const same = commitNativeAtomLabelTarget(document, target, "NH", { literal: true, replaceElement: true });
+    expect(same.document).toBe(document);
+    expect(atomAfter(same.document)).toMatchObject({ element: "N", hydrogenCount: 1 });
+    expect(atomAfter(same.document).labelLiteral).toBeUndefined();
+    // Typed text that differs from the drawn label wins, even as the same element: a literal "N" drops
+    // the count. The ring then kekulizes only with the H guessed onto the other N, which is badged.
+    const typedN = applyNativeAtomElementTarget(document, target, "N", { literal: true });
+    const retyped = atomAfter(typedN);
+    expect(retyped).toMatchObject({ element: "N", labelLiteral: true });
+    expect(retyped.hydrogenCount).toBeUndefined();
+    const typedMolecule = typedN.pages[0]!.objects.find((object) => object.id === molecule.id) as MoleculeObject;
+    const otherNitrogen = typedMolecule.atoms.find((atom) => atom.element === "N" && atom.id !== "a2")!;
+    expect(nativeMoleculeInvalidAtomStates(typedMolecule)).toEqual([expect.objectContaining({ atomId: otherNitrogen.id, tautomerGuessed: true })]);
   });
 
   it("allows a bond-order edit on an imported CH3 and validates the new H count", () => {
@@ -18875,5 +18897,40 @@ describe("stored text frame preservation", () => {
     const normalized = normalizeCommittedDocument(loaded);
     expect(widths(normalized)).toEqual(widths(drawing));
     expect(widths(normalizeCommittedDocument(normalized))).toEqual(widths(drawing));
+  });
+});
+
+describe("picture aspect ratio under resize", () => {
+  // A real 1 × 1 PNG, drawn at 120 × 60 page units and rotated.
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+  function pictureDocument() {
+    const document = emptyPictureDocument({ title: "Pictures" });
+    const picture = { ...createImageGraphicObject({ id: "image-1", mimeType: "image/png", dataBase64: png, center: { x: 200, y: 200 } }),
+      x: 140, y: 170, width: 120, height: 60, rotation: 30 };
+    const rect = { ...picture, id: "rect-1", graphicKind: "rect" as const, data: {}, x: 300, y: 300, rotation: 0 };
+    return applyPatches(document, [
+      { op: "addObject", pageId: document.pages[0]!.id, object: picture },
+      { op: "addObject", pageId: document.pages[0]!.id, object: rect }
+    ]);
+  }
+  const frame = (document: ChemDraftDocument, id: string) => {
+    const object = document.pages[0]!.objects.find(candidate => candidate.id === id)!;
+    return { x: object.x, y: object.y, width: object.width, height: object.height, rotation: object.rotation };
+  };
+
+  it("scales a stretched picture uniformly by the mean factor, keeping rotation, while other graphics stretch", () => {
+    const stretched = scaleDocumentObjectsAroundPoint(pictureDocument(), ["image-1", "rect-1"], { x: 0, y: 0 }, 2, 0.5);
+    const picture = frame(stretched, "image-1");
+    expect(picture.width / picture.height).toBeCloseTo(2, 10);
+    expect(picture.width).toBeCloseTo(120, 10);
+    expect(picture.rotation).toBe(30);
+    // The centre still follows the stretch, so a picture keeps its place inside a stretched group.
+    expect({ x: picture.x + picture.width / 2, y: picture.y + picture.height / 2 }).toEqual({ x: 400, y: 100 });
+    expect(frame(stretched, "rect-1")).toMatchObject({ width: 240, height: 30 });
+  });
+
+  it("scales a picture exactly under a uniform resize", () => {
+    const scaled = scaleDocumentObjectsAroundPoint(pictureDocument(), ["image-1"], { x: 200, y: 200 }, 1.5, 1.5);
+    expect(frame(scaled, "image-1")).toEqual({ x: 110, y: 155, width: 180, height: 90, rotation: 30 });
   });
 });
