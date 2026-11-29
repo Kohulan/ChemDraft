@@ -217,6 +217,8 @@ Bug reports, feature requests and pull requests are all welcome.
 
 If ChemDraft helps your work, you can [support its development](https://buymeacoffee.com/gassensmith).
 
+Read the [code signing policy](https://chemdraft.ai/code-signing) and the [privacy policy](https://chemdraft.ai/privacy).
+
 ## License
 
 - The ChemDraft core is licensed under [Apache-2.0](LICENSE).
