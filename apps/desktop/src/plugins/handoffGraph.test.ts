@@ -280,33 +280,44 @@ describe("connection point patch preparation", () => {
     });
     const writeSelection = condition.endsWith("override") ? { pageId: condition === "wrong page override" ? "p2" : "p1",
       objectIds: condition === "empty override" ? [] : [mol.id], molecules: [] } : undefined;
-    await expect(host.invokeCommand(commandId, { writeSelection })).rejects.toThrow(/changed|write scope/);
+    await expect(host.invokeCommand(commandId, { writeSelection })).rejects.toThrow(
+      // A replacement is a different object: the pin no longer resolves, so the refusal names the selected page.
+      condition === "replacement" ? /selected on page 1 is no longer there/ : /changed|write scope/);
     expect(build).toHaveBeenCalledTimes(condition === "late replacement" ? 1 : 0);
     expect(apply).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["accepts the selected molecule under a matching explicit page scope", false],
-    ["refuses an identical copy that replaced the selected molecule", true]
-  ] as const)("%s", async (_name, replaced) => {
+    ["accepts the selected molecule under a matching explicit page scope", "kept"],
+    ["refuses an identical copy that replaced the selected molecule", "replaced"],
+    ["marks a selected molecule that moved to a second page mid-command, on its new page", "moved"],
+    ["refuses a selected molecule removed mid-command", "removed"]
+  ] as const)("%s", async (_name, change) => {
     const mol = molecule(["C", "C"], [[0, 1]]);
     const doc = selected(mol);
+    doc.pages.push({ ...structuredClone(doc.pages[0]!), id: "p2", objects: [] });
     const receipt = { applied: true as const, objectIds: [mol.id] };
-    const apply = vi.fn(() => receipt);
+    const apply = vi.fn((_request: { connectionPointEdit?: { pageId: string } }) => receipt);
     const host = new PluginHost({ getActiveDocument: () => doc, buildConnectionPointsPatch, applyDocumentPatch: apply });
     const commandId = "plugin.mark.scope";
     host.registerPlugin({ id: "org.test.mark", name: "Mark", version: "1", entry: "main.js", apiVersion: PluginApiVersion,
       permissions: ["document.write"], contributes: { commands: [{ id: commandId, title: "Mark" }] } }, {
       commandHandlers: { [commandId]: context => {
         // Equal content under the same id is still a different object: scope is granted by identity.
-        if (replaced) doc.pages[0]!.objects[0] = structuredClone(mol);
+        if (change === "replaced") doc.pages[0]!.objects[0] = structuredClone(mol);
+        // The same object moves to the second page; the pin follows it.
+        if (change === "moved") doc.pages[1]!.objects.push(...doc.pages[0]!.objects.splice(0, 1));
+        if (change === "removed") doc.pages[0]!.objects.splice(0, 1);
         return context.documents.addConnectionPoints!({ ...request, anchors: ["a0"] });
       } }
     });
     const run = host.invokeCommand(commandId, { writeSelection: { pageId: "p1", objectIds: [mol.id], molecules: [] } });
-    if (replaced) await expect(run).rejects.toThrow(/is no longer there; reselect it/);
+    const refused = change === "replaced" || change === "removed";
+    if (refused) await expect(run).rejects.toThrow(/The object you selected on page 1 is no longer there; reselect it/);
     else await expect(run).resolves.toEqual(receipt);
-    expect(apply).toHaveBeenCalledTimes(replaced ? 0 : 1);
+    expect(apply).toHaveBeenCalledTimes(refused ? 0 : 1);
+    if (change === "moved") expect(apply.mock.calls[0]![0].connectionPointEdit?.pageId).toBe("p2");
+    if (change === "kept") expect(apply.mock.calls[0]![0].connectionPointEdit?.pageId).toBe("p1");
   });
   it("uses the suggestion coordinates for every new X and preserves the existing graph", () => {
     const doc = selected(molecule(["C", "C"], [[0, 1]]));

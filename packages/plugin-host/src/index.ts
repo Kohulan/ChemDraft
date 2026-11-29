@@ -2453,15 +2453,22 @@ export class PluginHost {
     const active = checkInvocation();
     const parsed = PluginAddConnectionPointsRequestSchema.parse(request);
     const { objectId, anchors } = parsed;
-    const pageId = active.startingSelectionPins?.get(objectId)?.pageId;
-    if (!pageId) throw new PluginHostError(`Molecule "${objectId}" was not selected when the command started.`);
-    if (active.explicitWriteScope && active.explicitWriteScope.get(objectId)?.pageId !== pageId) {
+    const pin = active.startingSelectionPins?.get(objectId);
+    if (!pin) throw new PluginHostError(`Molecule "${objectId}" was not selected when the command started.`);
+    // Both pins were taken when the command started, so this compares the pages the molecule was selected on.
+    if (active.explicitWriteScope && active.explicitWriteScope.get(objectId)?.pageId !== pin.pageId) {
       throw new PluginHostError(`Molecule "${objectId}" is outside the command's write scope.`);
     }
     const source = active.startingConnectionPointSources?.get(objectId);
     const document = await this.getActiveDocument?.();
     checkInvocation();
     if (!source || !document) throw new PluginHostError(`Molecule "${objectId}" was not editable when the command started.`);
+    // The pin names the selected object itself, so it follows a genuine move to another page. Resolved to
+    // nothing (deleted, or replaced by another object reusing the id), the write is refused: never fall
+    // back to the page id plus the object id.
+    const pinned = resolvePinnedObject(document, objectId, pin);
+    if (!pinned) throw new PluginHostError(pinnedObjectMissingMessage(document, pin.pageId));
+    const pageId = pinned.page.id;
     const target = requireUnchangedConnectionPointSource(document, pageId, source);
     const { patch, atomIds } = this.buildConnectionPointsPatch!(parsed, target.object, target.page);
     return this.applyPatchForPlugin(pluginId, token, patch, undefined, "Mark connection points",
