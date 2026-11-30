@@ -2507,9 +2507,11 @@ textarea:focus-visible,
 }
 
 /* Hover on a toggle must not look like "on": the pointer often rests on x2 after a click, so a
-   hover drawn as the lit state hid whether the script was really on (RC7, Windows). */
-.toolbar-align-button:hover:not(.active),
-.toolbar-text-button:hover:not(.active) {
+   hover drawn as the lit state hid whether the script was really on (RC7, Windows).
+   The :where() scope switches native :hover off in macOS palettes, where the pointer feed drives
+   .palette-synthetic-hover instead and a click can leave native :hover stuck. */
+:where(body:not(.palette-hover-synthetic)) .toolbar-align-button:hover:not(.active),
+:where(body:not(.palette-hover-synthetic)) .toolbar-text-button:hover:not(.active) {
   border-color: var(--cd-accent-border);
   background-color: var(--cd-bg-hover);
 }
@@ -3382,7 +3384,7 @@ textarea:focus-visible,
   height: 27px;
 }
 
-.icon-button:hover:not(:disabled):not([data-disabled="true"]) {
+:where(body:not(.palette-hover-synthetic)) .icon-button:hover:not(:disabled):not([data-disabled="true"]) {
   border-color: var(--cd-border-control);
   background: var(--cd-bg-hover);
 }

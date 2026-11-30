@@ -368,6 +368,19 @@ export function PaletteWindow({
     };
   }, []);
 
+  // On macOS the pointer feed is the only hover source, so native :hover, which a click can leave
+  // stuck on the clicked button in a panel that never becomes the key window, is switched off by
+  // this body class (see the scoped hover rules in App.css). Windows and Linux keep native hover.
+  useEffect(() => {
+    if (platform !== "macos") {
+      return undefined;
+    }
+    document.body.classList.add("palette-hover-synthetic");
+    return () => {
+      document.body.classList.remove("palette-hover-synthetic");
+    };
+  }, [platform]);
+
   useEffect(() => {
     let active = true;
     void loadToolsetLayoutState()
@@ -791,6 +804,9 @@ export function PaletteWindow({
     let unlistenMove: (() => void) | undefined;
     let unlistenLeave: (() => void) | undefined;
     let lastElement: Element | null = null;
+    // The hovered button itself: its contents can be re-rendered away under the pointer, after
+    // which closest() on the detached node no longer finds it.
+    let lastHoverable: Element | null = null;
     const HOVER_CLASS = "palette-synthetic-hover";
 
     const syntheticPointer = (type: string, target: Element, relatedTarget: Element | null, x?: number, y?: number) => {
@@ -805,12 +821,12 @@ export function PaletteWindow({
         })
       );
     };
-    const swapHoverClass = (previous: Element | null, next: Element | null) => {
-      const previousHoverable = previous?.closest(".icon-button, .toolbar-text-button, .toolbar-align-button");
-      const nextHoverable = next?.closest(".icon-button, .toolbar-text-button, .toolbar-align-button");
-      if (previousHoverable !== nextHoverable) {
-        previousHoverable?.classList.remove(HOVER_CLASS);
+    const swapHoverClass = (next: Element | null) => {
+      const nextHoverable = next?.closest(".icon-button, .toolbar-text-button, .toolbar-align-button") ?? null;
+      if (nextHoverable !== lastHoverable) {
+        lastHoverable?.classList.remove(HOVER_CLASS);
         nextHoverable?.classList.add(HOVER_CLASS);
+        lastHoverable = nextHoverable;
       }
     };
     const handleLeave = () => {
@@ -818,7 +834,7 @@ export function PaletteWindow({
         return;
       }
       syntheticPointer("pointerout", lastElement, null);
-      swapHoverClass(lastElement, null);
+      swapHoverClass(null);
       lastElement = null;
     };
     const handleMove = (x: number, y: number) => {
@@ -846,7 +862,7 @@ export function PaletteWindow({
       if (element) {
         syntheticPointer("pointerover", element, previous, x, y);
       }
-      swapHoverClass(previous, element);
+      swapHoverClass(element);
     };
 
     void listenForPalettePointer(toolset.id, (payload) => handleMove(payload.x, payload.y))
