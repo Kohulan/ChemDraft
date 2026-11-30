@@ -1071,6 +1071,7 @@ import {
   buildRuntimeBuildStatus,
   writeRuntimeBuildStatus
 } from "./runtimeBuildStatus";
+import { CURRENT_BUILD_STAMP } from "./buildStamp";
 import { attachSpin3dTraceConsole } from "./conformerTraceConsole";
 import {
   conformerOptionsForSpin3d,
@@ -1960,8 +1961,6 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   if (refusal) return { kind: "refused", message: refusal };
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
-
-const CURRENT_BUILD_STAMP = "11.29.02.55-opus";
 
 /** A connection-point mark's history entry and the native part selections on either side of it. */
 interface ConnectionPointMarkHistory {
