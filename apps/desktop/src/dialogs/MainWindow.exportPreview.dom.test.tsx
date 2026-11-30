@@ -287,6 +287,10 @@ it("publishes a new preview frame for a committed picture drop, drops a stale pr
   // A preview is requested and is still rendering when the drop commits.
   const render = workflow.exportPhase4Svg;
   const svg = vi.spyOn(workflow, "exportPhase4Svg");
+  const isDeliveryFor = (value: unknown, id: string): value is DialogDelivery =>
+    typeof value === "object" && value !== null && "message" in value
+    && typeof value.message === "object" && value.message !== null && "requestId" in value.message
+    && value.message.requestId === id;
   const receive = vi.spyOn(DialogCoordinator.prototype, "receive");
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -301,7 +305,7 @@ it("publishes a new preview frame for a committed picture drop, drops a stale pr
       message: { ...snapshot, requestId, type: "action", data: { action: "preview", options } } });
   });
   await rendering;
-  const callIndex = receive.mock.calls.findIndex(([delivery]) => delivery.message.requestId === requestId);
+  const callIndex = receive.mock.calls.findIndex(([delivery]) => isDeliveryFor(delivery, requestId));
   expect(callIndex).toBeGreaterThanOrEqual(0);
   const heldReceive = receive.mock.results[callIndex]!.value;
 
