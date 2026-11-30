@@ -179,7 +179,106 @@ describe("a counts line declaring no atoms never hides atom records", () => {
       [zero, ...loose, "M  END"]
     ].map((rows) => rows.join("\n"));
     for (const text of texts.slice(0, 2)) expect(() => parseMolfileGraph(text)).toThrow(/declares no atoms/);
-    expect(() => parseMolfileGraph(texts[2]!)).toThrow();
+    expect(() => parseMolfileGraph(texts[2]!)).toThrow(/declares no atoms/);
+  });
+});
+
+describe("an atom record is never the counts line", () => {
+  const fullCounts = (atoms: number, bonds: number, tagged: boolean) =>
+    `${String(atoms).padStart(3)}${String(bonds).padStart(3)}  0  0  0  0  0  0  0  0999${tagged ? " V2000" : ""}`;
+  // Atom records whose coordinates are whole numbers: the first two fields of each have the shape
+  // of a counts line ("2 0 0 N 0 0 0" reads as 2 atoms and 0 bonds).
+  const recordKinds = {
+    loose: (x: number, y: number, symbol: string) => `${x} ${y} 0 ${symbol} 0 0 0`,
+    "fixed-width": (x: number, y: number, symbol: string) =>
+      `${String(x).padStart(10)}${String(y).padStart(10)}${"0".padStart(10)} ${symbol.padEnd(3)} 0  0  0  0  0  0  0  0  0  0  0  0`
+  } as const;
+  const symbols = ["C", "O", "N", "C", "C"];
+  const records = (kind: keyof typeof recordKinds, nitrogenY = 0) =>
+    symbols.map((symbol, x) => recordKinds[kind](x, x === 2 ? nitrogenY : 0, symbol));
+  const blank = (count: number) => Array.from({ length: count }, () => "");
+
+  const cases = (["loose", "fixed-width"] as const).flatMap((kind) =>
+    [0, 1, 2].flatMap((blanks) => (["LF", "CRLF"] as const).map((ending) => ({ kind, blanks, ending }))));
+
+  it.each(cases)("reads all five $kind atom records without header lines ($blanks leading blank lines, $ending)", ({ kind, blanks, ending }) => {
+    const text = [...blank(blanks), fullCounts(5, 0, false), ...records(kind), "M  END"].join(ending === "LF" ? "\n" : "\r\n");
+    expect(detectMolfileFormat(text)).toBe("molfile-v2000");
+    expectGraph(parseMolfileGraph(text), symbols, 0);
+  });
+
+  it.each(["loose", "fixed-width"] as const)("reads five %s atom records and their bond without header lines", (kind) => {
+    const text = [fullCounts(5, 1, false), ...records(kind, 1), bondLine(4, 5), "M  END"].join("\n");
+    expect(detectMolfileFormat(text)).toBe("molfile-v2000");
+    const graph = parseMolfileGraph(text);
+    expectGraph(graph, symbols, 1);
+    const ids = graph.atoms.map((atom) => atom.id);
+    expect(graph.bonds.map((bond) => [ids.indexOf(bond.fromAtomId), ids.indexOf(bond.toAtomId)])).toEqual([[3, 4]]);
+  });
+
+  it("keeps a short tagged counts line, which has the loose atom-record shape, as the counts line (guard)", () => {
+    const text = ["methanol", "  Other", "", "  2  1  0 V2000", ...methanol.atoms, ...methanol.bonds, "M  END"].join("\n");
+    expectGraph(parseMolfileGraph(text), ["C", "O"], 1);
+  });
+
+  describe("a short untagged counts line without header lines", () => {
+    const tables = {
+      "one-atom": { counts: "  1  0", atoms: [atomLine(0, 0, "C")], bonds: [] as string[], elements: ["C"], ends: [] as number[][] },
+      "two-atom": { counts: "  2  1", atoms: methanol.atoms, bonds: methanol.bonds, elements: ["C", "O"], ends: [[0, 1]] },
+      "three-atom": {
+        counts: "  3  2", atoms: [atomLine(0, 0, "C"), atomLine(1, 0, "O"), atomLine(2, 0, "N")],
+        bonds: [bondLine(1, 2), bondLine(2, 3)], elements: ["C", "O", "N"], ends: [[0, 1], [1, 2]]
+      }
+    } as const;
+    const shortCases = Object.entries(tables).flatMap(([name, table]) => [0, 1, 2].map((blanks) => ({ name, table, blanks })));
+
+    it.each(shortCases)("reads the complete $name table ($blanks leading blank lines)", ({ table, blanks }) => {
+      const text = [...blank(blanks), table.counts, ...table.atoms, ...table.bonds, "M  END"].join("\n");
+      const graph = parseMolfileGraph(text);
+      expectGraph(graph, table.elements, table.bonds.length);
+      const ids = graph.atoms.map((atom) => atom.id);
+      expect(ids).toEqual(table.elements.map((_, index) => `atom_${String(index + 1).padStart(3, "0")}`));
+      expect(graph.bonds.map((bond) => [ids.indexOf(bond.fromAtomId), ids.indexOf(bond.toAtomId)])).toEqual(table.ends);
+    });
+
+    it("still reads a counts-shaped title followed by a real header and counts line (control)", () => {
+      const text = ["  2  1", "  Other", "", fullCounts(2, 1, true), ...methanol.atoms, ...methanol.bonds, "M  END"].join("\n");
+      expectGraph(parseMolfileGraph(text), ["C", "O"], 1);
+    });
+
+    it.each([
+      ["an atom record missing", ["  2  1", methanol.atoms[0]!, ...methanol.bonds, "M  END"]],
+      ["the bond record missing", ["  2  1", ...methanol.atoms, "M  END"]],
+      ["a bond to an atom that is not declared", ["  2  1", ...methanol.atoms, bondLine(1, 3), "M  END"]],
+      ["no M  END", ["  2  1", ...methanol.atoms, ...methanol.bonds, "  0  0"]]
+    ])("refuses, never a shortened graph, with %s", (_, rows) => {
+      expect(() => parseMolfileGraph(rows.join("\n"))).toThrow();
+    });
+
+    it("refuses unpadded '100 100' without header lines when neither reading fits (ambiguity control)", () => {
+      const ring = carbonRing(100);
+      const text = ["100 100", ...ring.atoms, ...ring.bonds.slice(0, 55), "M  END"].join("\n");
+      expect(() => parseMolfileGraph(text)).toThrow();
+    });
+  });
+
+  describe("a counts line declaring fewer records than follow it", () => {
+    it("refuses an undeclared atom record after the declared atoms", () => {
+      const text = ["methanol", "  Other", "", fullCounts(1, 0, true), ...methanol.atoms, "M  END"].join("\n");
+      expect(() => parseMolfileGraph(text)).toThrow(/V2000 counts line \(line 4, .*\).*undeclared atom record/);
+    });
+
+    it("refuses an undeclared bond record after the declared bonds", () => {
+      const text = ["methanol", "  Other", "", fullCounts(2, 0, true), ...methanol.atoms, ...methanol.bonds, "M  END"].join("\n");
+      expect(() => parseMolfileGraph(text)).toThrow(/V2000 counts line \(line 4, .*\).*undeclared bond record/);
+    });
+
+    it("still reads a correctly counted table followed by an isotope property (control)", () => {
+      const text = ["methanol", "  Other", "", fullCounts(2, 1, true), ...methanol.atoms, ...methanol.bonds, "M  ISO  1   1  13", "M  END"].join("\n");
+      const graph = parseMolfileGraph(text);
+      expectGraph(graph, ["C", "O"], 1);
+      expect(graph.atoms.map((atom) => atom.isotope)).toEqual([13, undefined]);
+    });
   });
 });
 

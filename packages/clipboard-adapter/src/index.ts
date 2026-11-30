@@ -1535,12 +1535,18 @@ type V2000CountsLocation =
  * program, comment), so a counts-shaped comment is never taken while a fitting line 4 exists.
  * Pass 2 (headerless, any form): only if pass 1 found nothing. Where a header is present, just the
  * first non-blank line qualifies, and only as a full-shaped counts line declaring atoms; with no
- * header, the first lines are tried (ChemDraw for Mac's RXN block has a one-line header). This
- * matches `v2000CountsLine` in document-workflow-core's atomMaps.ts.
+ * header, the first lines are tried (another drawing program's RXN block has a one-line header).
+ * An atom record is never a counts line, at any position, unless it ends in the V2000 tag (a short
+ * tagged counts line such as "  2  1  0 V2000" has the loose atom-record shape); where a header
+ * seems present, a short untagged first line of two counts is taken only with a complete table.
+ * The separate atom-map detector (`v2000CountsLine` in document-workflow-core's atomMaps.ts) also
+ * considers the standard positions and can miss a map when an atom record looks like a counts
+ * line; its fix belongs to the atom-map work.
  *
  * If no candidate fits, the first lenient reading is kept, except that a line with two readings
  * (unpadded "100 100": 100/10 by columns, 100/100 by fields) is refused rather than read as either,
- * since one of them would silently drop structure. Finally, a selected counts line declaring 0 atoms
+ * since one of them would silently drop structure, and so is a reading followed directly by an
+ * undeclared atom or bond record. Finally, a selected counts line declaring 0 atoms
  * while atom-record-shaped lines follow is refused, never returned as an empty molecule.
  */
 function locateV2000CountsLine(lines: readonly string[]): V2000CountsLocation | undefined {
@@ -1562,6 +1568,10 @@ function locateV2000CountsLineUnguarded(lines: readonly string[]): V2000CountsLo
   const readingsAt = (index: number): V2000CountsReading[] => {
     const line = lines[index]!;
     if (v3000Tagged.test(line) || (readV2000CountsLine(line) === undefined && !shortV2000CountsLine.test(line))) return [];
+    // An atom record is never a counts line, at any position: "2 0 0 N 0 0 0" has a counts line's
+    // shape (2 atoms, 0 bonds). A line ending in the V2000 tag is exempt, because a short tagged
+    // counts line ("  2  1  0 V2000") has the loose atom-record shape.
+    if (!v2000Tagged.test(line) && isV2000AtomLine(line)) return [];
     return v2000CountsReadings(line);
   };
   const fits = (index: number, reading: V2000CountsReading): boolean => {
@@ -1593,12 +1603,30 @@ function locateV2000CountsLineUnguarded(lines: readonly string[]): V2000CountsLo
   // never atom records. Where a header is present, only a full-shaped counts line declaring atoms
   // at the first non-blank line qualifies, so a counts-shaped title (even a zero-atom one) is never
   // preferred over a malformed header's own counts line; with no header, the first lines are tried
-  // (ChemDraw's one-line RXN header).
+  // (another drawing program's one-line RXN header).
   const headerless = hasHeader
     ? Array.from({ length: Math.min(leadingBlank + 1, lines.length) }, (_, index) => index)
     : Array.from({ length: Math.min(leadingBlank + 3, lines.length) }, (_, index) => index);
+  // A short untagged first line of exactly two counts ("  2  1") is admitted where a header seems
+  // present only when it proves itself: one reading, declaring atoms, whose atom and bond blocks
+  // fit, whose bonds join declared atoms only, and after which only property lines lead to M  END.
+  // A two-atom table's bond record sits at line 4 and makes `hasHeader` true; this reads it.
+  const completeShortTable = (index: number): boolean => {
+    if (index !== leadingBlank || !/^\s*\d{1,3}\s+\d{1,3}\s*$/.test(lines[index]!)) return false;
+    const readings = readingsAt(index);
+    const reading = readings[0];
+    if (readings.length !== 1 || reading === undefined || reading.atomCount === 0 || !fits(index, reading)) return false;
+    const bondStart = index + 1 + reading.atomCount;
+    const tableEnd = bondStart + reading.bondCount;
+    const bondsJoinDeclaredAtoms = lines.slice(bondStart, tableEnd).every((line) => {
+      const { fromIndex, toIndex } = parseV2000BondLine(line);
+      return [fromIndex, toIndex].every((end) => Number.isInteger(end) && end >= 1 && end <= reading.atomCount);
+    });
+    const end = lines.findIndex((line, lineIndex) => lineIndex >= tableEnd && line.trim() === "M  END");
+    return bondsJoinDeclaredAtoms && end >= 0 && lines.slice(tableEnd, end).every((line) => /^M {2}/.test(line));
+  };
   for (const index of headerless) {
-    const shaped = !hasHeader || readV2000CountsLine(lines[index]!) !== undefined;
+    const shaped = !hasHeader || readV2000CountsLine(lines[index]!) !== undefined || completeShortTable(index);
     const reading = readingsAt(index).find((candidate) => (!hasHeader || candidate.atomCount > 0) && shaped && fits(index, candidate));
     if (reading) return { index, ...reading };
   }
@@ -1612,7 +1640,27 @@ function locateV2000CountsLineUnguarded(lines: readonly string[]): V2000CountsLo
     if (!hasHeader && readV2000CountsLine(lines[index]!) === undefined) continue;
     const readings = readingsAt(index);
     const line = lines[index]!.trim();
-    if (readings.length === 1) return { index, ...readings[0]! };
+    if (readings.length === 1) {
+      // The record right after the declared blocks must not be one more atom or bond: the parser
+      // would skip it as an unknown property line and silently drop it. Only this first record is
+      // inspected, so property payloads are never taken for connection-table rows. A zero-atom
+      // reading followed by atom records is left to the zero-atom guard in locateV2000CountsLine.
+      const reading = readings[0]!;
+      const recordIndex = index + 1 + reading.atomCount + reading.bondCount;
+      const next = lines[recordIndex];
+      const unexpected = next === undefined ? undefined
+        : isV2000AtomLine(next) ? (reading.atomCount === 0 ? undefined : "atom")
+        : isV2000BondLine(next) ? "bond" : undefined;
+      if (unexpected !== undefined) {
+        return {
+          index,
+          error: `V2000 counts line (line ${index + 1}, "${line}") declares ${reading.atomCount} atoms and ` +
+            `${reading.bondCount} bonds, but an undeclared ${unexpected} record follows them (line ${recordIndex + 1}); ` +
+            "refusing to drop it."
+        };
+      }
+      return { index, ...reading };
+    }
     if (readings.length > 1) {
       const options = readings.map((reading) => `${reading.atomCount} atoms and ${reading.bondCount} bonds`).join(" or ");
       return {
