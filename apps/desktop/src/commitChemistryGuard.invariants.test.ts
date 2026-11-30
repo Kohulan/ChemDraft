@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { Molecule } from "openchemlib";
 import { applyPatch, applyPatches, createEmptyDocument, type ChemDraftDocument, type MoleculeAtom, type MoleculeBond,
   type MoleculeObject } from "@chemdraft/chem-core";
-import { phase4Timestamp, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
+import { nativeLabelBondSide, phase4Timestamp, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import {
   CHEMISTRY_EDIT, PRESERVE_CHEMISTRY, chemistryEditOf, commitChemistryRefusals, loadCommitStereoEngine, policyChemistryRefusals,
   STEREO_ENGINE_LOADING, flipChemistry, preserveChemistry, selectionTransformChemistry, structureEditChemistry,
@@ -144,6 +144,29 @@ describe("a preserving commit refuses every AGENTS.md section 7 invariant change
     expect(funnel(before, after)).not.toEqual([]);
   });
 
+  it("refuses a single bond turned dative (dashed): a dative bond counts no valence", () => {
+    // Bug chemistry-guard-too-narrow, round 4: only order and stereo were compared, and the V2000
+    // perception molfile writes a dative bond as a plain single bond, so this committed silently.
+    const before = fixture();
+    const dative = editBond(before, "b3", (bond) => ({ ...bond, display: { bondStyle: "dashed" } }));
+    expect(exact(before, dative)).toEqual([`${prefix}its bond "b3" would be a dative bond instead of a covalent single bond.`]);
+    expect(funnel(before, dative)).not.toEqual([]);
+  });
+
+  it("refuses a dative bond turned covalent", () => {
+    const before = editBond(fixture(), "b3", (bond) => ({ ...bond, display: { bondStyle: "dashed" } }));
+    const covalent = editBond(before, "b3", ({ display: _display, ...bond }) => bond);
+    expect(exact(before, covalent)).toEqual([`${prefix}its bond "b3" would be a covalent single bond instead of a dative bond.`]);
+    expect(funnel(before, covalent)).not.toEqual([]);
+  });
+
+  it("names only the order when a dashed bond's order changes", () => {
+    // A dashed double bond is not dative (isDativeBond needs single order); as a single bond it is.
+    const before = editBond(fixture(), "b5", (bond) => ({ ...bond, display: { bondStyle: "dashed" } }));
+    const after = editBond(before, "b5", (bond) => ({ ...bond, order: "single" }));
+    expect(exact(before, after)).toEqual([`${prefix}its bond "b5" would be single instead of double.`]);
+  });
+
   it("refuses an \"either\" double bond", () => {
     const before = fixture();
     const after = editBond(before, "b5", (bond) => ({ ...bond, stereo: "either" }));
@@ -217,6 +240,78 @@ describe("a preserving commit refuses every AGENTS.md section 7 invariant change
     const before = fixture();
     const after = editAtom(editAtom(before, "n", (atom) => ({ ...atom, element: "O" })), "c4", (atom) => ({ ...atom, isotope: 13 }));
     expect(exact(before, after)).toHaveLength(2);
+  });
+});
+
+// Bug chemistry-guard-too-narrow, round 4: "SCN" with its bond on the left is a thiocyanate, with
+// it on the right a bare formula (`nativeLabelReadingDependsOnBondSide`). The side is read from the
+// atom's record while its neighbour is unchanged, else from the drawing (`nativeLabelBondSide`), and
+// the guard compared neither, so a changed record or a mirrored drawing without one passed.
+describe("a preserving commit refuses a change of the side a side-dependent label is read from", () => {
+  const L = "label_mol";
+
+  /** C-SCN, the carbon drawn on the label's left; `record` gives the label atom a recorded side. */
+  function labelDocument(record?: (drawn: "left" | "right") => MoleculeAtom["labelBondSide"]): ChemDraftDocument {
+    const carbon: MoleculeAtom = { id: "lc", element: "C", x: 100, y: 100, formalCharge: 0 };
+    const label: MoleculeAtom = { id: "ls", element: "SCN", x: 122, y: 100, formalCharge: 0 };
+    const bond: MoleculeBond = { id: "lb", fromAtomId: "lc", toAtomId: "ls", order: "single" };
+    const drawn = nativeLabelBondSide(label, [bond], [carbon, label])!;
+    const recorded = record?.(drawn);
+    const molecule = { id: L, type: "molecule", x: 100, y: 100, width: 22, height: 0, rotation: 0, style: {},
+      atoms: [carbon, recorded ? { ...label, labelBondSide: recorded } : label], bonds: [bond],
+      structureFormat: "smiles", structure: "CSC#N", superatoms: [], rGroups: [] } as MoleculeObject;
+    const empty = createEmptyDocument();
+    return applyPatch(empty, { op: "addObject", pageId: empty.pages[0].id, object: molecule }, { now: phase4Timestamp });
+  }
+
+  /** The side the label atom is read with in `document` (`nativeLabelBondSide`). */
+  const sideOf = (document: ChemDraftDocument) => {
+    const molecule = moleculeById(document, L);
+    return nativeLabelBondSide(molecule.atoms.find((atom) => atom.id === "ls")!, molecule.bonds, molecule.atoms)!;
+  };
+  const opposite = (side: "left" | "right") => side === "left" ? "right" : "left";
+  const refusal = (operation: string, before: ChemDraftDocument, after: ChemDraftDocument) =>
+    `Cannot ${operation} without changing the chemistry of molecule "${L}": the label of its atom "ls" would be read with its ` +
+    `bond on the ${sideOf(after)} instead of the ${sideOf(before)}.`;
+  const mirror = (document: ChemDraftDocument) =>
+    editMolecule(document, L, (molecule) => ({ atoms: molecule.atoms.map((atom) => ({ ...atom, x: 222 - atom.x })) }));
+
+  it("the fixture's label is read with its bond on the left, as drawn", () => {
+    expect(sideOf(labelDocument())).toBe("left");
+    expect(sideOf(labelDocument((drawn) => ({ side: drawn, atomId: "lc" })))).toBe("left");
+  });
+
+  it("refuses a flipped record", () => {
+    const before = labelDocument((drawn) => ({ side: drawn, atomId: "lc" }));
+    const after = editAtom(before, "ls", (atom) => ({ ...atom, labelBondSide: { side: opposite(atom.labelBondSide!.side), atomId: "lc" } }), L);
+    expect(sideOf(after)).not.toBe(sideOf(before));
+    expect(exact(before, after)).toEqual([refusal("move", before, after)]);
+    expect(funnel(before, after)).toEqual([refusal("complete this edit", before, after)]);
+  });
+
+  it("refuses a mirror of a label with no record, under every preserving policy, Flip included", () => {
+    const before = labelDocument();
+    const mirrored = mirror(before);
+    expect(sideOf(mirrored)).not.toBe(sideOf(before));
+    expect(exact(before, mirrored)).toEqual([refusal("move", before, mirrored)]);
+    expect(funnel(before, mirrored)).toEqual([refusal("complete this edit", before, mirrored)]);
+    expect(funnel(before, mirrored, selectionTransformChemistry("move"))).toEqual([refusal("move", before, mirrored)]);
+    expect(funnel(before, mirrored, flipChemistry())).toEqual([refusal("complete this edit", before, mirrored)]);
+  });
+
+  it("commits a Flip of a label that has a record: the record keeps what it means", () => {
+    const before = labelDocument((drawn) => ({ side: drawn, atomId: "lc" }));
+    const mirrored = mirror(before);
+    expect(sideOf(mirrored)).toBe(sideOf(before));
+    expect(funnel(before, mirrored, flipChemistry())).toEqual([]);
+  });
+
+  it("commits gaining only the record of the side the drawing shows (what commit normalization writes)", () => {
+    const before = labelDocument();
+    const after = editAtom(before, "ls", (atom) => ({ ...atom, labelBondSide: { side: sideOf(before), atomId: "lc" } }), L);
+    expect(moleculeById(after, L).atoms).not.toEqual(moleculeById(before, L).atoms);
+    expect(exact(before, after)).toEqual([]);
+    expect(funnel(before, after)).toEqual([]);
   });
 });
 
