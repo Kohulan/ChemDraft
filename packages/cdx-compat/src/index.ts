@@ -54,6 +54,12 @@ import { planMoleculeAtomLabels } from "@chemdraft/layout-engine";
 import { atomDerivedHydrogenCount, nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraft/layout-engine";
 import { sha256Hex, utf8Bytes, utf8String } from "./sha256";
 import { PROPS } from "./cdxTags";
+import { canonicalReactionStepAtomMap, reactionStepAtomMapAttributes, resolveReactionStepAtomMaps } from "./reactionAtomMaps";
+export {
+  describeDroppedAtomMapEdges, reactionStepAtomMapAttributes, reactionStepAttributes, resolveReactionStepAtomMaps,
+  type DroppedReactionStepAtomMapEdge, type ReactionStepAtomMapAttribute, type ReactionStepAtomMapEdge,
+  type ReactionStepAtomMapResolution, type ReactionStepAtomRef
+} from "./reactionAtomMaps";
 import { cdxmlLimits } from "./cdxmlLimits";
 import { addImportedRadicalMarks } from "./importedRadicalMarks";
 import { isStandardAtomRadicalMark, standardRadicalMarkPageIndex, type StandardRadicalMarkPageIndex } from "./standardRadicalMarks";
@@ -1368,7 +1374,7 @@ function buildVisiblePageChildren(page: DocumentPage, pageBackgroundColor: strin
   const visibleChildren = page.objects.filter(object => !groupedIds.has(object.id)).map(emit).filter(Boolean);
   // Cyclic or multiply-owned native groups still export each drawable at most once.
   for (const object of page.objects) if (!emitted.has(object.id)) visibleChildren.push(emit(object));
-  visibleChildren.push(...exportReactionSchemes(page, context.ids, allocator, warnings, objectsById));
+  visibleChildren.push(...exportReactionSchemes(page, context, allocator, warnings, objectsById));
   visibleChildren.push(...exportBracketPairs(page, context, allocator, warnings));
   return visibleChildren.length > 0 ? `\n${visibleChildren.map((child) => indent(child, 4)).join("\n")}\n  ` : "";
 }
@@ -1518,10 +1524,82 @@ function importReactionStep(
   };
 }
 
+/**
+ * An expanded abbreviation's attachment atom has two source ids, the abbreviation node's and the nested
+ * atom's own, but its molecule keeps one (`cdxmlAtomIdsByAtomId`). A map id is renamed to the kept id
+ * only when the page anchor of the kept id is the same atom of the same molecule; an id without a unique
+ * anchor stays as written and is resolved, or dropped with a warning, later. Only the text of the
+ * atom-map step attributes changes.
+ */
+function canonicalizeImportedReactionStepAtomMaps(
+  reaction: ReactionObject, anchors: ReadonlyMap<string, Anchor | undefined>, objects: ReadonlyMap<string, DocumentObject>
+): void {
+  const attributes = reaction.compatibility?.unknown.cdxmlStepAttributes;
+  if (!isRecord(attributes)) return;
+  const keptIdsByMolecule = new Map<string, Record<string, string>>();
+  const keptIds = (objectId: string) => {
+    let kept = keptIdsByMolecule.get(objectId);
+    if (kept === undefined) {
+      const molecule = objects.get(objectId);
+      kept = molecule?.type === "molecule" ? preservedCurveAttributes(molecule.compatibility?.unknown.cdxmlAtomIdsByAtomId) : {};
+      keptIdsByMolecule.set(objectId, kept);
+    }
+    return kept;
+  };
+  const keptSourceId = (sourceId: string) => {
+    const anchor = anchors.get(sourceId);
+    if (anchor?.kind !== "atom" || anchor.objectId === undefined || anchor.atomId === undefined) return undefined;
+    const kept = keptIds(anchor.objectId)[anchor.atomId];
+    if (kept === undefined || kept === sourceId) return undefined;
+    const keptAnchor = anchors.get(kept);
+    return keptAnchor?.kind === "atom" && keptAnchor.objectId === anchor.objectId && keptAnchor.atomId === anchor.atomId ? kept : undefined;
+  };
+  for (const attribute of reactionStepAtomMapAttributes) {
+    const text = attributes[attribute];
+    if (typeof text !== "string") continue;
+    const canonical = canonicalReactionStepAtomMap(text, keptSourceId);
+    if (canonical !== text) attributes[attribute] = canonical;
+  }
+}
+
+/**
+ * Rewrites a step's atom-map lists to the node ids its atoms were exported with. A stored id names an
+ * atom of the step's own components (`resolveReactionStepAtomMaps`), so a copied step writes the
+ * copy's nodes and a step whose atoms were renumbered (a copy written first claimed their source
+ * ids) still writes its own. A pair that cannot be resolved, or whose atom was not written, is
+ * dropped with a warning rather than written pointing at another atom.
+ */
+function exportReactionStepAtomMaps(
+  reaction: ReactionObject, attributes: Record<string, string>, context: VisibleExportContext,
+  warnings: CompatibilityConversionWarning[], objects: ReadonlyMap<string, DocumentObject>
+): void {
+  for (const resolution of resolveReactionStepAtomMaps(reaction, objects)) {
+    const { attribute } = resolution;
+    if (attributes[attribute] === undefined) continue;
+    const exported: string[] = [];
+    const dropped = [...resolution.dropped];
+    for (const edge of resolution.edges) {
+      const [fromNode, toNode] = [edge.from, edge.to].map(end => context.atomIdsByObjectId.get(end.objectId)?.get(end.atomId));
+      if (fromNode !== undefined && toNode !== undefined) exported.push(fromNode, toNode);
+      else dropped.push({ sourceIds: [edge.from.sourceId, edge.to.sourceId], reason: "its atom was not written" });
+    }
+    if (dropped.length) {
+      warnings.push({ code: "cdxml.reaction_atom_map_pair_dropped", sourceObjectId: reaction.id,
+        message: `Reaction ${reaction.id}: ${dropped.length} atom-map pair${dropped.length === 1 ? " was" : "s were"} dropped from ${attribute} ` +
+          `on export (${dropped.map(edge => `${edge.sourceIds.join("→")}: ${edge.reason}`).join("; ")}); it is not written pointing at another atom.` });
+    }
+    const value = exported.join(" ");
+    if (!value) delete attributes[attribute];
+    // Keep the source text (its whitespace too) when every pair is written with its source ids.
+    else if (splitCdxmlIdList(attributes[attribute]).join(" ") !== value) attributes[attribute] = value;
+  }
+}
+
 function exportReactionSchemes(
-  page: DocumentPage, ids: Map<string, string>, allocator: IdAllocator,
+  page: DocumentPage, context: VisibleExportContext, allocator: IdAllocator,
   warnings: CompatibilityConversionWarning[], objects: ReadonlyMap<string, DocumentObject>
 ): string[] {
+  const ids = context.ids;
   const schemes = new Map<string, { id: string; attributes: Record<string, string>; reactions: ReactionObject[] }>();
   for (const reaction of page.objects) {
     if (reaction.type !== "reaction") continue;
@@ -1551,6 +1629,7 @@ function exportReactionSchemes(
           message: `Reaction ${reaction.id} has unrecognized source child content preserved only in the native payload.` });
       }
       if (reaction.mappingState === "absent") delete attributes.ReactionStepAtomMap;
+      exportReactionStepAtomMaps(reaction, attributes, context, warnings, objects);
       for (const attribute of Object.keys(attributes)) {
         // Opaque atom-map lists follow the same nonempty-list rule as interpreted step lists.
         if (attribute.startsWith("ReactionStep") && !attributes[attribute].trim()) {
@@ -1559,7 +1638,9 @@ function exportReactionSchemes(
         }
         if (attribute.startsWith("ReactionStep") && !reactionListAttributes.some(known => known === attribute)) {
           warnings.push({ code: "cdxml.reaction_step_attribute_preserved", sourceObjectId: reaction.id,
-            message: `Reaction ${reaction.id}: ${attribute} is exported opaquely from source metadata; it has not been interpreted or updated for native edits.` });
+            message: reactionStepAtomMapAttributes.some(name => name === attribute)
+              ? `Reaction ${reaction.id}: ${attribute} is written from source metadata with each pair pointed at the nodes its atoms were exported as; pairs are not added or re-derived after native edits.`
+              : `Reaction ${reaction.id}: ${attribute} is exported opaquely from source metadata; it has not been interpreted or updated for native edits.` });
         }
       }
       const references = isRecord(source?.cdxmlStepReferences) ? source.cdxmlStepReferences : {};
@@ -4296,8 +4377,10 @@ function importPageObjects(
   pendingSteps.forEach(({ scheme, schemeIndex, step, stepIndex }) => {
     const reaction = importReactionStep(scheme, step, pageIndex, schemeIndex, stepIndex,
       rootsBySourceId, objectsById, supersededBySourceId, warnings, sourceFormat);
-    if (reaction) objects.push(reaction);
-    else {
+    if (reaction) {
+      canonicalizeImportedReactionStepAtomMaps(reaction, context.atomAnchorsBySourceId, objectsById);
+      objects.push(reaction);
+    } else {
       warnings.push({ code: "cdxml.reaction_step_preserved", sourceObjectId: step.attributes.id,
         message: `${sourceFormat} step ${step.attributes.id ?? "(unknown)"} has no resolvable arrow, reactant or product links; preserved as an unknown compatibility object instead of an empty native reaction.` });
       objects.push(importUnknownCompatibilityObject(step, pageIndex, objectIndex++, sourceFormat));
