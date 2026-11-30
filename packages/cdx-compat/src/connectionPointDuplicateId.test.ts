@@ -31,7 +31,7 @@ function moleculeOf(result: ReturnType<typeof openChemDraftPayload>) {
   return { molecule, bonds, warnings: result.warnings };
 }
 
-const notExpanded = (warnings: readonly { code: string }[]) => warnings.filter(w => w.code === "cdxml.abbreviation_not_expanded");
+const notExpanded = <T extends { code: string }>(warnings: readonly T[]): T[] => warnings.filter(w => w.code === "cdxml.abbreviation_not_expanded");
 
 function expectRefusedAsLabel(result: ReturnType<typeof openChemDraftPayload>, sharedId: string, sourceObjectId?: string) {
   const { molecule, bonds, warnings } = moleculeOf(result);
