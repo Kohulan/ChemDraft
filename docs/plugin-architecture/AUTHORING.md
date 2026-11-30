@@ -1026,6 +1026,16 @@ The refusal details contain `moleculeId`, `atomId`, `element` (the atom label), 
   including 0 on an abbreviation or a label naming no element. Proposal acceptance can also allow
   a dropped count if the embedding application verifies that the resulting chemistry matches.
   To set a count that would otherwise be dropped, update it after editing the atom or its bonds.
+- In a `batch`, a stated count stays requested until the batch ends. A later operation that writes
+  the molecule's atoms again without `hydrogenCount` on that atom (a move, say), or that changes
+  only bonds, does not withdraw it: the whole batch is refused unless the count is kept or one of
+  the allowances above applies. Stating a count on the atom again replaces the request. The request
+  ends, with no refusal, when a later operation removes the atom or the molecule, or changes what
+  the atom is (its element, typed label, charge, isotope, radical marks or scheme abbreviation)
+  without stating a count.
+- A lone `H`, `D` or `T` atom that states no count is a radical (H•). Stating 0 on such an atom in
+  the write that removes its last bond is refused on both write paths, because the dropped 0 would
+  commit the radical. Omit the count to commit the radical on purpose.
 
 ```ts
 try {
