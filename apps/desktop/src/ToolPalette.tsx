@@ -303,6 +303,11 @@ export function ToolPalette({
   const [dropdownVariants, setDropdownVariants] = useState<Readonly<Record<string, string>>>({});
   // The control the current tool was chosen through, on any toolbar (see toolbarHighlightedItemId).
   const [toolChoice, setToolChoice] = useState<ToolbarToolChoice>();
+  const activeToolRef = useRef(activeTool);
+  activeToolRef.current = activeTool;
+  // A choice from a native flyout or another window that arrived before its tool was active: it may
+  // explain only the next tool change (see REMOTE_TOOL_CHOICE_GRACE_MS).
+  const pendingRemoteChoiceRef = useRef<{ choice: ToolbarToolChoice; at: number } | undefined>(undefined);
   const rememberDropdownVariant = useCallback((itemId: string, commandId: string) => {
     setDropdownVariants((current) => current[itemId] === commandId ? current : { ...current, [itemId]: commandId });
   }, []);
@@ -311,7 +316,13 @@ export function ToolPalette({
     // back later (an echo) would restore it after a shortcut, the menu bar or the canvas had changed
     // the tool since, so it is ignored; only a native flyout's choice (no item id) is news here.
     if (choice.toolsetId === paletteKey && choice.itemId !== undefined) return;
-    setToolChoice((current) => current && sameToolbarToolChoice(current, choice) ? current : choice);
+    if (choice.commandId === activeToolRef.current) {
+      pendingRemoteChoiceRef.current = undefined;
+      setToolChoice((current) => current && sameToolbarToolChoice(current, choice) ? current : choice);
+    } else {
+      // Not the active tool (yet, or any more): hold it for the next tool change only.
+      pendingRemoteChoiceRef.current = { choice, at: Date.now() };
+    }
     if (choice.toolsetId !== paletteKey || choice.flyoutId === undefined) return;
     // A native flyout knows only its flyout id; find the dropdown it belongs to here.
     const owner = choiceItemsRef.current.find((item) => item.submenu?.id === choice.flyoutId);
@@ -321,7 +332,18 @@ export function ToolPalette({
   }), [paletteKey, rememberDropdownVariant]);
   // A choice only explains the tool it chose. Once another tool is active (a shortcut, the menu bar,
   // the canvas), forget it so a later return to that tool by those routes is not credited to it.
+  // A pending remote choice is taken by this change: it counts if this change is to its tool within
+  // REMOTE_TOOL_CHOICE_GRACE_MS of its arrival, and is dropped either way.
   useEffect(() => {
+    const pending = pendingRemoteChoiceRef.current;
+    pendingRemoteChoiceRef.current = undefined;
+    if (pending && pending.choice.commandId === activeTool) {
+      const elapsed = Date.now() - pending.at;
+      if (elapsed >= 0 && elapsed <= REMOTE_TOOL_CHOICE_GRACE_MS) {
+        setToolChoice(pending.choice);
+        return;
+      }
+    }
     setToolChoice((current) => current && current.commandId !== activeTool ? undefined : current);
   }, [activeTool]);
   const highlightedItemId = toolbarHighlightedItemId(choiceItems, dropdownVariants, activeTool, toolChoice, paletteKey);
@@ -330,6 +352,8 @@ export function ToolPalette({
       rememberDropdownVariant(item.id, commandId);
     }
     if (isDrawingToolCommand(commandId)) {
+      // A newer press here takes precedence over a remote choice still waiting for its tool.
+      pendingRemoteChoiceRef.current = undefined;
       const claim: ToolbarToolChoiceClaim = viaMenu && item.submenu
         ? { itemId: item.id, flyoutId: item.submenu.id }
         : { itemId: item.id };
@@ -4039,6 +4063,12 @@ function toolbarItemHasFixedFace(item: ToolbarPaletteItemModel): boolean {
     && Boolean(item.submenu && item.submenu.items.length > 0)
     && FIXED_FACE_DROPDOWN_IDS.has(item.primary.command.id);
 }
+
+/**
+ * A choice from a native flyout or another window can arrive just before or just after the tool change
+ * it explains; one that arrives earlier counts only for the next change, within this time.
+ */
+export const REMOTE_TOOL_CHOICE_GRACE_MS = 1000;
 
 function sameToolbarToolChoice(a: ToolbarToolChoice, b: ToolbarToolChoice): boolean {
   return a.toolsetId === b.toolsetId && a.commandId === b.commandId && a.itemId === b.itemId && a.flyoutId === b.flyoutId;
