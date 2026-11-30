@@ -4027,16 +4027,31 @@ function closestParagraphSpacingCommandId(paragraphSpacingPx: number | undefined
 /** Dropdowns whose face always previews their command, even the default one. */
 const COMMAND_PREVIEW_DROPDOWN_IDS = new Set(["tool.symbol", "tool.charge", "tool.doubleBond", "tool.bond"]);
 
+/**
+ * Dropdowns whose face always shows and performs their declared command and never takes a variant
+ * from their menu, so that command stays one click away: the Bond dropdown keeps Single Bond on its
+ * face and its other bond kinds in its menu (owner rule of 2026-11-25).
+ */
+const FIXED_FACE_DROPDOWN_IDS = new Set(["tool.bond"]);
+
+function toolbarItemHasFixedFace(item: ToolbarPaletteItemModel): boolean {
+  return item.primary.type === "command"
+    && Boolean(item.submenu && item.submenu.items.length > 0)
+    && FIXED_FACE_DROPDOWN_IDS.has(item.primary.command.id);
+}
+
 function sameToolbarToolChoice(a: ToolbarToolChoice, b: ToolbarToolChoice): boolean {
   return a.toolsetId === b.toolsetId && a.commandId === b.commandId && a.itemId === b.itemId && a.flyoutId === b.flyoutId;
 }
 
 /**
- * A drawing-tool dropdown (bonds, rings, arrows, shapes, chains, charges, symbols) remembers the
- * variant last chosen from its own menu and shows and performs it. Action dropdowns (align, arrange,
- * group, order, flip) keep their declared face.
+ * A drawing-tool dropdown (multiple bonds, rings, arrows, shapes, chains, charges, symbols) remembers
+ * the variant last chosen from its own menu and shows and performs it. The Bond dropdown keeps Single
+ * Bond on its face (see FIXED_FACE_DROPDOWN_IDS), and action dropdowns (align, arrange, group, order,
+ * flip) keep their declared face.
  */
 export function toolbarItemRemembersVariant(item: ToolbarPaletteItemModel): boolean {
+  if (toolbarItemHasFixedFace(item)) return false;
   if (item.primary.type !== "command" || !item.submenu || item.submenu.items.length === 0) return false;
   const primaryId = item.primary.command.id;
   return COMMAND_PREVIEW_DROPDOWN_IDS.has(primaryId) || isDrawingToolCommand(primaryId);
@@ -4062,6 +4077,9 @@ export function toolbarItemPresentedCommand(
  * 2. Chosen any other way (shortcut, menu bar, canvas, startup): the first standalone button for the
  *    tool, else the first dropdown whose face currently shows it. A dropdown whose face shows
  *    something else is never highlighted, even if the tool is in its menu.
+ * 3. Chosen from the menu of a fixed-face dropdown (the Bond dropdown), whose face does not show the
+ *    chosen tool: the face stays plain, and the tool's standalone button on this toolbar shows it as
+ *    in rule 2. With no such button (Wavy Bond), nothing is highlighted.
  */
 export function toolbarHighlightedItemId(
   items: readonly ToolbarPaletteItemModel[],
@@ -4079,7 +4097,8 @@ export function toolbarHighlightedItemId(
     if (choice.toolsetId !== paletteKey) return undefined;
     const owner = (choice.itemId !== undefined ? items.find((item) => item.id === choice.itemId) : undefined)
       ?? (choice.flyoutId !== undefined ? items.find((item) => item.submenu?.id === choice.flyoutId) : undefined);
-    return owner && presents(owner) ? owner.id : undefined;
+    if (owner && presents(owner)) return owner.id;
+    if (!owner || !toolbarItemHasFixedFace(owner)) return undefined;
   }
   const hasMenu = (item: ToolbarPaletteItemModel) => Boolean(item.submenu && item.submenu.items.length > 0);
   return items.find((item) => !hasMenu(item) && presents(item))?.id

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Owner report 1.2.3: "the single bond dropdown can't switch its icon (or function) when another tool
 // is selected. it needs to be independently functional." A dropdown shows and performs only the
-// variant last chosen from its own menu, and exactly one control shows the active tool.
+// variant last chosen from its own menu, and exactly one control shows the active tool. The Bond
+// dropdown alone keeps Single Bond on its face (owner rule of 2026-11-25).
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -139,34 +140,29 @@ describe.each(["macos", "windows"] as const)("toolbar dropdowns keep their own v
     expect(pressed(main.container)).toEqual(["tool.bond"]);
   });
 
-  it("shows and highlights a variant chosen from the bond dropdown, never the separate button", async () => {
+  it("keeps Single Bond on the bond dropdown's face when a variant is chosen from its menu", async () => {
     const main = palette("core.main");
     await main.render("tool.select");
     const bond = main.face("bond-tools");
     const singleIcon = bond.getAttribute("data-toolbar-asset");
 
+    // A variant chosen from the menu is drawn, and its separate button shows it; the face keeps
+    // Single Bond so it stays one click away (owner rule of 2026-11-25).
     expect(await main.chooseFromMenu("bond-tools", "tool.dashedBond")).toBe("tool.dashedBond");
-    expect(bond.getAttribute("data-command-id")).toBe("tool.dashedBond");
-    expect(bond.getAttribute("data-toolbar-asset")).not.toBe(singleIcon);
-    expect(bond.getAttribute("aria-pressed")).toBe("true");
-    expect(main.standalone("tool.dashedBond").getAttribute("aria-pressed")).toBeNull();
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
-
-    // Another button takes the highlight but not the dropdown's variant.
-    expect(await main.click(main.standalone("tool.wedgeBond"))).toBe("tool.wedgeBond");
-    expect(bond.getAttribute("data-command-id")).toBe("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.wedgeBond"]);
-
-    // The separate Dashed button, choosing the dropdown's own variant, highlights only itself.
-    expect(await main.click(main.standalone("tool.dashedBond"))).toBe("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
-    expect(main.standalone("tool.dashedBond").getAttribute("aria-pressed")).toBe("true");
+    expect(bond.getAttribute("data-command-id")).toBe("tool.bond");
+    expect(bond.getAttribute("data-toolbar-asset")).toBe(singleIcon);
     expect(bond.getAttribute("aria-pressed")).toBeNull();
-
-    // The dropdown's face performs its remembered variant, exactly once.
-    expect(await main.click(bond)).toBe("tool.dashedBond");
-    expect(bond.getAttribute("aria-pressed")).toBe("true");
+    expect(main.standalone("tool.dashedBond").getAttribute("aria-pressed")).toBe("true");
     expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
+
+    // The face still performs Single Bond.
+    expect(await main.click(bond)).toBe("tool.bond");
+    expect(pressed(main.container)).toEqual(["tool.bond"]);
+
+    // Wavy has no separate button: nothing lights, and the face does not claim a tool it does not show.
+    expect(await main.chooseFromMenu("bond-tools", "tool.wavyBond")).toBe("tool.wavyBond");
+    expect(bond.getAttribute("data-command-id")).toBe("tool.bond");
+    expect(pressed(main.container)).toEqual([]);
   });
 
   it("does the same for the ring dropdown", async () => {
@@ -207,14 +203,14 @@ describe.each(["macos", "windows"] as const)("toolbar dropdowns keep their own v
   it("highlights one control for a tool chosen off the toolbar, preferring its separate button", async () => {
     const main = palette("core.main");
     await main.render("tool.select");
-    await main.chooseFromMenu("bond-tools", "tool.dashedBond");
+    await main.chooseFromMenu("arrow-tools", "tool.art.resonanceArrow");
     await main.render("tool.select");
-    // A shortcut or the menu bar makes Dashed active: no control was pressed, so the separate button
-    // shows it and the dropdown, though its face shows Dashed too, does not.
-    await main.render("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
-    expect(main.standalone("tool.dashedBond").getAttribute("aria-pressed")).toBe("true");
-    expect(main.face("bond-tools").getAttribute("data-command-id")).toBe("tool.dashedBond");
+    // A shortcut or the menu bar makes the resonance arrow active: no control was pressed, so the
+    // separate button shows it and the dropdown, though its face shows it too, does not.
+    await main.render("tool.art.resonanceArrow");
+    expect(pressed(main.container)).toEqual(["tool.art.resonanceArrow"]);
+    expect(main.standalone("tool.art.resonanceArrow").getAttribute("aria-pressed")).toBe("true");
+    expect(main.face("arrow-tools").getAttribute("data-command-id")).toBe("tool.art.resonanceArrow");
     // With no separate button for the tool, the dropdown whose face shows it is the one.
     await main.chooseFromMenu("ring-templates", "tool.cyclohexane");
     await main.render("tool.select");
@@ -225,9 +221,13 @@ describe.each(["macos", "windows"] as const)("toolbar dropdowns keep their own v
     await main.render("tool.benzene");
     expect(pressed(main.container)).toEqual([]);
     expect(main.face("ring-templates").getAttribute("data-command-id")).toBe("tool.cyclohexane");
+    // The Bond dropdown's face always shows Single Bond, so it lights for Single Bond even after a
+    // variant was chosen from its menu.
+    await main.chooseFromMenu("bond-tools", "tool.dashedBond");
+    await main.render("tool.select");
     await main.render("tool.bond");
-    expect(pressed(main.container)).toEqual([]);
-    expect(main.face("bond-tools").getAttribute("data-command-id")).toBe("tool.dashedBond");
+    expect(pressed(main.container)).toEqual(["tool.bond"]);
+    expect(main.face("bond-tools").getAttribute("data-command-id")).toBe("tool.bond");
   });
 
   it("lights only the control that was pressed when two toolbars carry the same tool", async () => {
@@ -242,6 +242,43 @@ describe.each(["macos", "windows"] as const)("toolbar dropdowns keep their own v
   });
 
   it("credits a native flyout choice to its own dropdown only", async () => {
+    const main = palette("core.main", { native: true });
+    await main.render("tool.select");
+    const arrow = main.face("arrow-tools");
+    await act(async () => arrow.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(main.onRequestFlyout).toHaveBeenCalledTimes(1);
+    const flyout = main.onRequestFlyout.mock.calls[0]![0].flyout;
+    expect(flyout.flyoutId).toBe("arrow-tools");
+
+    const popover = mount();
+    await act(async () => popover.root.render(createElement(PalettePopoverWindow, { toolsetId: "core.main", kind: "flyout", prewarm: true, platform })));
+    await act(async () => native.content?.({ toolsetId: "core.main", kind: "flyout", flyout }));
+    const resonance = popover.container.querySelector<HTMLButtonElement>('[role="menu"] [data-command-id="tool.art.resonanceArrow"]')!;
+    await act(async () => resonance.click());
+    expect(native.command).toHaveBeenCalledExactlyOnceWith("tool.art.resonanceArrow", expect.objectContaining({
+      flyoutOpening: expect.objectContaining({ toolsetId: "core.main" }),
+      toolChoice: {}
+    }));
+    expect(main.onInvoke).not.toHaveBeenCalled();
+
+    // The document window makes the resonance arrow active and broadcasts it.
+    await main.render("tool.art.resonanceArrow");
+    expect(arrow.getAttribute("data-command-id")).toBe("tool.art.resonanceArrow");
+    expect(pressed(main.container)).toEqual(["tool.art.resonanceArrow"]);
+    expect(arrow.getAttribute("aria-pressed")).toBe("true");
+
+    // Picking the separate resonance arrow button afterwards moves the highlight, not the variant.
+    expect(await main.click(main.standalone("tool.art.resonanceArrow"))).toBe("tool.art.resonanceArrow");
+    expect(pressed(main.container)).toEqual(["tool.art.resonanceArrow"]);
+    expect(main.standalone("tool.art.resonanceArrow").getAttribute("aria-pressed")).toBe("true");
+    expect(arrow.getAttribute("data-command-id")).toBe("tool.art.resonanceArrow");
+
+    // A press on the face performs its own variant, through the same invoke-once path.
+    expect(await main.click(arrow)).toBe("tool.art.resonanceArrow");
+    expect(arrow.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("keeps Single Bond on the bond dropdown's face after a native flyout choice", async () => {
     const main = palette("core.main", { native: true });
     await main.render("tool.select");
     const bond = main.face("bond-tools");
@@ -261,21 +298,16 @@ describe.each(["macos", "windows"] as const)("toolbar dropdowns keep their own v
     }));
     expect(main.onInvoke).not.toHaveBeenCalled();
 
-    // The document window makes Dashed active and broadcasts it.
+    // The document window makes Dashed active and broadcasts it: the separate Dashed button shows it,
+    // and the face keeps Single Bond, unlit.
     await main.render("tool.dashedBond");
-    expect(bond.getAttribute("data-command-id")).toBe("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
-    expect(bond.getAttribute("aria-pressed")).toBe("true");
-
-    // Picking the separate Dashed button afterwards moves the highlight, not the variant.
-    expect(await main.click(main.standalone("tool.dashedBond"))).toBe("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
+    expect(bond.getAttribute("data-command-id")).toBe("tool.bond");
+    expect(bond.getAttribute("aria-pressed")).toBeNull();
     expect(main.standalone("tool.dashedBond").getAttribute("aria-pressed")).toBe("true");
-    expect(bond.getAttribute("data-command-id")).toBe("tool.dashedBond");
+    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
 
-    // A press on the face performs its own variant, through the same invoke-once path.
-    expect(await main.click(bond)).toBe("tool.dashedBond");
-    expect(bond.getAttribute("aria-pressed")).toBe("true");
+    // A press on the face performs Single Bond.
+    expect(await main.click(bond)).toBe("tool.bond");
   });
 
   it("ignores a native flyout choice made on another toolbar", async () => {

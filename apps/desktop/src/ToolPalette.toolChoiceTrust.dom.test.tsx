@@ -282,32 +282,32 @@ describe.each(["macos", "windows"] as const)("toolbar tool choices trust only th
     tauriHost.__TAURI_INTERNALS__ = {};
     const main = palette("core.main", "toolset-core-main");
     await main.render("tool.select");
-    const bond = main.face("bond-tools");
-    const routed = await main.chooseFromMenu("bond-tools", "tool.dashedBond");
-    expect(routed).toMatchObject({ commandId: "tool.dashedBond", toolChoice: { flyoutId: "bond-tools" } });
+    const arrow = main.face("arrow-tools");
+    const routed = await main.chooseFromMenu("arrow-tools", "tool.art.resonanceArrow");
+    expect(routed).toMatchObject({ commandId: "tool.art.resonanceArrow", toolChoice: { flyoutId: "arrow-tools" } });
     expect(main.onInvoke).not.toHaveBeenCalled();
     const echo = rust.delivered.at(-1);
-    expect(echo).toMatchObject({ toolsetId: "core.main", commandId: "tool.dashedBond", flyoutId: "bond-tools" });
-    await main.render("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
-    expect(bond.getAttribute("aria-pressed")).toBe("true");
+    expect(echo).toMatchObject({ toolsetId: "core.main", commandId: "tool.art.resonanceArrow", flyoutId: "arrow-tools" });
+    await main.render("tool.art.resonanceArrow");
+    expect(pressed(main.container)).toEqual(["tool.art.resonanceArrow"]);
+    expect(arrow.getAttribute("aria-pressed")).toBe("true");
 
     // A shortcut picks Select; then the choice comes back late, by DOM and by the event bus.
     await main.render("tool.select");
     expect(pressed(main.container)).toEqual(["tool.select"]);
-    expect(bond.getAttribute("aria-pressed")).toBeNull();
+    expect(arrow.getAttribute("aria-pressed")).toBeNull();
     const { emit } = await import("@tauri-apps/api/event");
     await act(async () => {
       window.dispatchEvent(new CustomEvent(TOOLBAR_TOOL_CHOICE_EVENT, { detail: echo }));
       await emit("chemdraft://toolbar-tool-choice", echo);
     });
 
-    // A shortcut returns to Dashed: nothing was pressed this time, so the separate Dashed button shows
-    // it, not the dropdown the stale echo named.
-    await main.render("tool.dashedBond");
-    expect(pressed(main.container)).toEqual(["tool.dashedBond"]);
-    expect(main.standalone("tool.dashedBond")!.getAttribute("aria-pressed")).toBe("true");
-    expect(bond.getAttribute("aria-pressed")).toBeNull();
-    expect(bond.getAttribute("data-command-id")).toBe("tool.dashedBond");
+    // A shortcut returns to the resonance arrow: nothing was pressed this time, so the separate
+    // resonance arrow button shows it, not the dropdown the stale echo named.
+    await main.render("tool.art.resonanceArrow");
+    expect(pressed(main.container)).toEqual(["tool.art.resonanceArrow"]);
+    expect(main.standalone("tool.art.resonanceArrow")!.getAttribute("aria-pressed")).toBe("true");
+    expect(arrow.getAttribute("aria-pressed")).toBeNull();
+    expect(arrow.getAttribute("data-command-id")).toBe("tool.art.resonanceArrow");
   });
 });
