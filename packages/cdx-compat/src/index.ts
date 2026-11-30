@@ -1548,7 +1548,7 @@ function canonicalizeImportedReactionStepAtomMaps(
   };
   const keptSourceId = (sourceId: string) => {
     const anchor = anchors.get(sourceId);
-    if (anchor?.kind !== "atom") return undefined;
+    if (anchor?.kind !== "atom" || anchor.objectId === undefined || anchor.atomId === undefined) return undefined;
     const kept = keptIds(anchor.objectId)[anchor.atomId];
     if (kept === undefined || kept === sourceId) return undefined;
     const keptAnchor = anchors.get(kept);
