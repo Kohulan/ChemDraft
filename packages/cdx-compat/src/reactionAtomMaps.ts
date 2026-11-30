@@ -101,6 +101,23 @@ export function resolveReactionStepAtomMaps(
   });
 }
 
+/**
+ * Rewrites a stored atom-map list so each id names its atom by the source id the molecule keeps for it
+ * (`cdxmlAtomIdsByAtomId`). `keptSourceId` returns the id to write for an id, or undefined to keep it.
+ * Returns `value` itself when nothing changes, so a source map keeps its text, whitespace included.
+ */
+export function canonicalReactionStepAtomMap(value: string, keptSourceId: (sourceId: string) => string | undefined): string {
+  const ids = value.trim().split(/\s+/).filter(Boolean);
+  let changed = false;
+  const canonical = ids.map(id => {
+    const kept = keptSourceId(id);
+    if (kept === undefined || kept === id) return id;
+    changed = true;
+    return kept;
+  });
+  return changed ? canonical.join(" ") : value;
+}
+
 /** "201 304" / "201 304, 105 305" for messages. */
 export function describeDroppedAtomMapEdges(dropped: readonly DroppedReactionStepAtomMapEdge[]): string {
   return dropped.map(edge => edge.sourceIds.join("→")).join(", ");

@@ -40,6 +40,15 @@ const mappedReaction = (atomMap = FULL_MAP) => `<CDXML><page id="1">
   </fragment>
 </page></CDXML>`;
 
+// Authored synthetic fixture: methanol (C 101, O 102) -> carbon 301 bonded to an expanded OMe (abbreviation
+// node 310, nested O 312 and C 313). The product oxygen has two source ids; the map may name either.
+const abbreviationReaction = (atomMap: string, attribute = "ReactionStepAtomMap") => `<CDXML><page id="1">
+  <scheme id="900"><step id="901" ReactionStepReactants="10" ReactionStepProducts="30" ReactionStepArrows="50" ${attribute}="${atomMap}"/></scheme>
+  <fragment id="10"><n id="101" p="10 60" Element="6"/><n id="102" p="25 60" Element="8"/><b id="103" B="101" E="102" Order="1"/></fragment>
+  <graphic id="50" GraphicType="Line" ArrowType="FullHead" BoundingBox="160 60 100 60"/>
+  <fragment id="30"><n id="301" p="190 60" Element="6"/><n id="310" NodeType="Fragment" p="205 60"><fragment id="311"><n id="312" Element="8" p="205 60"/><n id="313" Element="6" p="220 60"/><n id="314" NodeType="ExternalConnectionPoint" p="190 60"/><b id="315" B="314" E="312" Order="1"/><b id="316" B="312" E="313" Order="1"/></fragment><t p="201 64"><s font="3" size="10" face="96">OMe</s></t></n><b id="305" B="301" E="310" Order="1"/></fragment>
+</page></CDXML>`;
+
 /** A CDX file of the reaction: the source CDXML written through the binary codec, visible layer only. */
 const cdxBytes = (cdxml: string) => exportDocumentToCdx(open(cdxml), { embedNativePayload: false }).bytes;
 
@@ -47,8 +56,8 @@ const objects = (document: ChemDraftDocument) => document.pages[0]!.objects;
 const reactions = (document: ChemDraftDocument) =>
   objects(document).filter((object): object is ReactionObject => object.type === "reaction");
 const byId = (document: ChemDraftDocument) => new Map(objects(document).map(object => [object.id, object]));
-const stepMap = (reaction: ReactionObject) =>
-  (reaction.compatibility?.unknown.cdxmlStepAttributes as Record<string, string> | undefined)?.ReactionStepAtomMap;
+const stepMap = (reaction: ReactionObject, attribute = "ReactionStepAtomMap") =>
+  (reaction.compatibility?.unknown.cdxmlStepAttributes as Record<string, string> | undefined)?.[attribute];
 const mapWarnings = (warnings: readonly string[]) => warnings.filter(warning => /atom.map/i.test(warning));
 
 function open(contents: string | Uint8Array): ChemDraftDocument {
@@ -67,7 +76,7 @@ interface Edge { from: { objectId: string; atomId: string; element: string }; to
  * The test's own oracle for what a step's map means: each source node id names exactly one atom of
  * one of the step's own component molecules. Throws if any id does not resolve, or resolves twice.
  */
-function edges(reaction: ReactionObject, document: ChemDraftDocument): Edge[] {
+function edges(reaction: ReactionObject, document: ChemDraftDocument, attribute = "ReactionStepAtomMap"): Edge[] {
   const all = byId(document);
   const molecules = [...new Set(reaction.components.map(component => component.objectId))]
     .map(id => all.get(id)).filter((object): object is MoleculeObject => object?.type === "molecule");
@@ -78,7 +87,7 @@ function edges(reaction: ReactionObject, document: ChemDraftDocument): Edge[] {
     if (hits.length !== 1) throw new Error(`map id ${sourceId} resolves to ${hits.length} atoms of reaction ${reaction.id}`);
     return hits[0]!;
   };
-  const ids = (stepMap(reaction) ?? "").split(/\s+/).filter(Boolean);
+  const ids = (stepMap(reaction, attribute) ?? "").split(/\s+/).filter(Boolean);
   expect(ids.length % 2).toBe(0);
   const result: Edge[] = [];
   for (let index = 0; index < ids.length; index += 2) result.push({ from: resolve(ids[index]!), to: resolve(ids[index + 1]!) });
@@ -214,6 +223,65 @@ describe("reaction atom-map edges follow Duplicate", () => {
     expect(copy.mappingState).toBe("absent");
     expect(reactions(duplicated)[0]!.mappingState).toBe("unknown");
     expect(exportedSteps(exportDocumentToCdxml(duplicated).contents).map(step => step.map.length)).toEqual([2, 0]);
+  });
+
+  it("keeps a pair that names the nested atom of an expanded abbreviation on the copy's own atoms", () => {
+    const document = selectAll(open(abbreviationReaction("101 301 102 312")));
+    const originalIds = new Set(objects(document).map(object => object.id));
+    const warnings: string[] = [];
+    const duplicated = duplicateSelectedDocumentObjects(document, { x: 0, y: 200 }, warnings);
+    expect(mapWarnings(warnings)).toEqual([]);
+    const copyEdges = edges(reactions(duplicated)[1]!, duplicated);
+    expect(elementPairs(copyEdges)).toEqual(["C>C", "O>O"]);
+    for (const edge of copyEdges) expect(originalIds.has(edge.from.objectId) || originalIds.has(edge.to.objectId)).toBe(false);
+  });
+});
+
+describe("reaction atom-map edges that name a nested abbreviation atom", () => {
+  // Each map names the product oxygen by the nested atom's own id (312), not the abbreviation node's (310).
+  it.each(["ReactionStepAtomMapManual", "ReactionStepAtomMapAuto"])("keeps %s on the copy's own atoms through Duplicate, save and interchange", attribute => {
+    const document = selectAll(open(abbreviationReaction("101 301 102 312", attribute)));
+    const original = reactions(document)[0]!;
+    expect(stepMap(original)).toBeUndefined();
+    const originalEdges = edges(original, document, attribute);
+    expect(elementPairs(originalEdges)).toEqual(["C>C", "O>O"]);
+    const originalIds = new Set(objects(document).map(object => object.id));
+    const originalMap = stepMap(original, attribute);
+
+    const warnings: string[] = [];
+    const duplicated = duplicateSelectedDocumentObjects(document, { x: 0, y: 200 }, warnings);
+    expect(mapWarnings(warnings)).toEqual([]);
+    const [kept, copy] = reactions(duplicated);
+    expect(stepMap(kept!, attribute)).toBe(originalMap);
+    expect(edges(kept!, duplicated, attribute)).toEqual(originalEdges);
+    const copyEdges = edges(copy!, duplicated, attribute);
+    expect(elementPairs(copyEdges)).toEqual(["C>C", "O>O"]);
+    for (const edge of copyEdges) expect(originalIds.has(edge.from.objectId) || originalIds.has(edge.to.objectId)).toBe(false);
+
+    // Native save and reopen.
+    const saved = readDocument(JSON.parse(serializeDocument(duplicated))).document;
+    expect(edges(reactions(saved)[0]!, saved, attribute)).toEqual(originalEdges);
+    expect(edges(reactions(saved)[1]!, saved, attribute)).toEqual(copyEdges);
+
+    // CDXML: each step's attribute names nodes of its own fragments, the copy's never the original's.
+    const exported = exportDocumentToCdxml(duplicated, { embedNativePayload: false });
+    expect(exported.warnings.map(warning => warning.code)).not.toContain("cdxml.reaction_atom_map_pair_dropped");
+    const steps = exportedSteps(exported.contents);
+    const written = steps.map(step => (step.attributes[attribute] ?? "").split(/\s+/).filter(Boolean));
+    expect(written.map(list => list.length)).toEqual([4, 4]);
+    steps.forEach((step, index) => { for (const nodeId of written[index]!) expect(step.fragments, `${attribute} node ${nodeId}`).toContain(step.fragmentOf(nodeId)); });
+    for (const nodeId of written[1]!) expect(written[0]).not.toContain(nodeId);
+
+    // CDXML and CDX read-back: the pair is counted only when it resolves again on each step's own atoms.
+    for (const reopened of [open(exported.contents), open(exportDocumentToCdx(duplicated, { embedNativePayload: false }).bytes)]) {
+      const [first, second] = reactions(reopened);
+      expect(elementPairs(edges(first!, reopened, attribute))).toEqual(["C>C", "O>O"]);
+      expect(elementPairs(edges(second!, reopened, attribute))).toEqual(["C>C", "O>O"]);
+      const firstComponents = new Set(first!.components.map(component => component.objectId));
+      for (const edge of edges(second!, reopened, attribute)) {
+        expect(firstComponents.has(edge.from.objectId) || firstComponents.has(edge.to.objectId)).toBe(false);
+      }
+    }
   });
 });
 
