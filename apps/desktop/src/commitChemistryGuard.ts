@@ -953,20 +953,28 @@ function visitEntry(scan: StereoScan): boolean {
 
 /**
  * Whether the molecule has a stereo element a layout change could alter the meaning of, decided
- * without the engine: 3D coordinates, a wedge, hash or wavy bond, a possible atropisomer axis
+ * without the engine: a wedge, hash or wavy bond, a possible atropisomer axis
  * (`mayBeAtropisomerAxis`), or a double bond that can be E/Z as drawn (not "either", each end with
  * another drawn neighbour, and not in a ring of seven or fewer atoms, where OpenChemLib perceives
  * no E/Z). Conservative: aromatic bonds count as double (the perception molfile may write them as
- * Kekulé doubles), so a large aromatic ring still waits. True when the scan reaches its limit.
+ * Kekulé doubles), so a large aromatic ring still waits; a bond of unknown order with another drawn
+ * neighbour at each end counts too, ring or not ("either" or not), since it may be an E/Z double bond
+ * or an axis. True when the scan reaches its limit.
+ *
+ * Depth (`z`) alone is not such an element here: the read-back this stands in for writes z = 0 for
+ * every atom (`stereoPerceptionMolfile`), so it judges the drawing, never depth, and a molecule whose
+ * only stereo hint is depth reads back the same after any layout. Counting depth made a tilt
+ * ("3D rotate selected molecules", which gives atoms depth) of a molecule the engine cannot read,
+ * such as one with unknown bond orders, a refusal although nothing the read-back judges could change.
  */
 function mayCarryStereo(scan: StereoScan): boolean {
   const { molecule } = scan;
-  if (molecule.atoms.some((atom) => atom.z !== undefined)) return true;
   if (molecule.bonds.some((bond) => stereoStyle(bond) !== undefined)) return true;
   if (scanMayHaveAxis(scan)) return true;
   const neighbours = scanNeighbours(scan);
   return molecule.bonds.some((bond) => {
-    if ((bond.order !== "double" && bond.order !== "aromatic") || bond.stereo === "either") return false;
+    const unknownOrder = bond.order === "unknown";
+    if (!unknownOrder && ((bond.order !== "double" && bond.order !== "aromatic") || bond.stereo === "either")) return false;
     // Whether the atom has a drawn neighbour other than through this bond; undefined at the limit.
     const others = (atomId: string): boolean | undefined => {
       for (const entry of neighbours.get(atomId) ?? []) {
@@ -980,7 +988,7 @@ function mayCarryStereo(scan: StereoScan): boolean {
     const toOthers = others(bond.toAtomId);
     if (toOthers === false) return false;
     // Unknown (the limit reached): may be E/Z.
-    if (fromOthers === undefined || toOthers === undefined) return true;
+    if (fromOthers === undefined || toOthers === undefined || unknownOrder) return true;
     const ring = bondInSmallRing(scan, bond.id, bond.fromAtomId, bond.toAtomId, 7);
     return ring === undefined || !ring;
   });

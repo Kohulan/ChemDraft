@@ -11,7 +11,9 @@ import { Molecule } from "openchemlib";
 import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import { depictSmiles2D, ensureOclResources } from "@chemdraft/ocl-adapter";
+import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import { MainWindow } from "./MainWindow";
+import { loadCommitStereoEngine } from "./commitChemistryGuard";
 import { createPhase4Document, insertNativeMolfileMolecule, selectDocumentObjects } from "./documentWorkflow";
 import { moleculeBondStereoCommandId } from "./commands";
 import { DOM_COMMAND_EVENT } from "./window-manager";
@@ -45,10 +47,10 @@ describe("bond stereo commands commit as a scoped chemistry edit", () => {
     window.history.replaceState(null, "", "/"); delete window.__CHEMDRAFT_AGENT__;
   });
 
-  async function mount(initialDocument: ChemDraftDocument) {
+  async function mount(initialDocument: ChemDraftDocument, platform: ShortcutPlatform) {
     await act(async () => root.render(createElement(MainWindow, {
       initialDocument, initialActiveToolCommandId: "tool.select", initialCrosshairsVisible: false,
-      initialRulersVisible: false, initialPaletteMode: "hidden", nativePalette: true
+      initialRulersVisible: false, initialPaletteMode: "hidden", nativePalette: true, shortcutPlatform: platform
     })));
     const rect = { x: 0, y: 0, left: 0, top: 0, right: 792, bottom: 612, width: 792, height: 612, toJSON: () => ({}) } as DOMRect;
     for (const element of container.querySelectorAll<HTMLElement>(".page, .canvas-region")) element.getBoundingClientRect = () => rect;
@@ -56,6 +58,9 @@ describe("bond stereo commands commit as a scoped chemistry edit", () => {
     Object.defineProperties(canvas, { clientWidth: { value: 792 }, clientHeight: { value: 612 } });
     // The flip command needs the lazily imported OpenChemLib E/Z reader; let it arrive.
     for (let i = 0; i < 20; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    // The commit guard's stereo read-back engine loads lazily too; a commit made before it has
+    // arrived is refused as still starting, so wait for it deterministically.
+    await act(async () => { await loadCommitStereoEngine(); });
   }
   const snapshot = () => window.__CHEMDRAFT_AGENT__!.snapshot();
   const molecules = () => snapshot().document.pages[0].objects.filter((o): o is MoleculeObject => o.type === "molecule");
@@ -83,41 +88,36 @@ describe("bond stereo commands commit as a scoped chemistry edit", () => {
     return selectDocumentObjects(two, two.pages[0].id, []);
   }
 
-  it.each(["MacIntel", "Win32"])("changes E/Z of the selected bond only, as one undo entry each (%s)", async platform => {
-    Object.defineProperty(navigator, "platform", { configurable: true, get: () => platform });
-    try {
-      await mount(twoMolecules());
-      const [a, b] = molecules();
-      expect(canonical(a)).toBe("C/C=C/C");
-      expect(canonical(b)).toBe("CC/C=C\\C");
-      // A bond click selects the bond without changing the drawing.
-      await bondClick(a);
-      expect(snapshot().selectedNativeMoleculePart).toMatchObject({ kind: "bond", objectId: a.id });
-      expect(molecules()).toEqual([a, b]);
+  it.each(["macos", "windows"] as const)("changes E/Z of the selected bond only, as one undo entry each (%s)", async platform => {
+    await mount(twoMolecules(), platform);
+    const [a, b] = molecules();
+    expect(canonical(a)).toBe("C/C=C/C");
+    expect(canonical(b)).toBe("CC/C=C\\C");
+    // A bond click selects the bond without changing the drawing.
+    await bondClick(a);
+    expect(snapshot().selectedNativeMoleculePart).toMatchObject({ kind: "bond", objectId: a.id });
+    expect(molecules()).toEqual([a, b]);
 
-      await command(moleculeBondStereoCommandId("either"));
-      expect(status()).not.toMatch(/^Cannot/);
-      const either = molecules();
-      expect(canonical(either[0])).toBe("CC=CC");
-      expect(either[1]).toEqual(b);
+    await command(moleculeBondStereoCommandId("either"));
+    expect(status()).not.toMatch(/^Cannot/);
+    const either = molecules();
+    expect(canonical(either[0])).toBe("CC=CC");
+    expect(either[1]).toEqual(b);
 
-      await command(moleculeBondStereoCommandId("geometry"));
-      expect(status()).not.toMatch(/^Cannot/);
-      const geometry = molecules();
-      expect(canonical(geometry[0])).toBe("C/C=C/C");
-      expect(geometry[1]).toEqual(b);
+    await command(moleculeBondStereoCommandId("geometry"));
+    expect(status()).not.toMatch(/^Cannot/);
+    const geometry = molecules();
+    expect(canonical(geometry[0])).toBe("C/C=C/C");
+    expect(geometry[1]).toEqual(b);
 
-      await command(moleculeBondStereoCommandId("flipped"));
-      expect(status()).not.toMatch(/^Cannot/);
-      const flipped = molecules();
-      expect(canonical(flipped[0])).toBe("C/C=C\\C");
-      expect(flipped[1]).toEqual(b);
+    await command(moleculeBondStereoCommandId("flipped"));
+    expect(status()).not.toMatch(/^Cannot/);
+    const flipped = molecules();
+    expect(canonical(flipped[0])).toBe("C/C=C\\C");
+    expect(flipped[1]).toEqual(b);
 
-      await command("edit.undo"); expect(molecules()).toEqual(geometry);
-      await command("edit.undo"); expect(molecules()).toEqual(either);
-      await command("edit.undo"); expect(molecules()).toEqual([a, b]);
-    } finally {
-      Reflect.deleteProperty(navigator, "platform");
-    }
+    await command("edit.undo"); expect(molecules()).toEqual(geometry);
+    await command("edit.undo"); expect(molecules()).toEqual(either);
+    await command("edit.undo"); expect(molecules()).toEqual([a, b]);
   }, 20_000);
 });

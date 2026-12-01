@@ -390,3 +390,80 @@ describe("commands that legitimately change chemistry are unaffected", () => {
     expect(funnel(before, hydrogensOnOther, preserveChemistry("paste"))).toHaveLength(2);
   });
 });
+
+describe("a tilt of a molecule with unknown bond orders (PR #528 fix round 3)", () => {
+  // Regression: "3D rotate selected molecules" (the xy handle and the "X rotation degrees" field)
+  // of a molecule with unknown bond orders was refused. The tilt gives the atoms depth, and depth
+  // counted as a stereo element, so the guard asked for the read-back, which cannot be written for
+  // a type-8 bond, and refused the commit as unreadable. The read-back's molfile writes z = 0 for
+  // every atom, so depth is nothing it can judge; such a molecule has no stereo element a layout
+  // can change, and its tilt keeps its chemistry.
+  const U = "unknown_mol";
+  const atom = (id: string, element: string, x: number, y: number): MoleculeAtom => ({ id, element, x, y, formalCharge: 0 });
+  const bond = (id: string, fromAtomId: string, toAtomId: string, order: MoleculeBond["order"], bondStyle?: "wedge"): MoleculeBond =>
+    ({ id, fromAtomId, toAtomId, order, ...(bondStyle ? { display: { bondStyle } } : {}) });
+  function withMolecule(atoms: MoleculeAtom[], bonds: MoleculeBond[]): ChemDraftDocument {
+    const empty = createEmptyDocument();
+    const molecule = { id: U, type: "molecule", x: 300, y: 300, width: 60, height: 30, rotation: 0, style: {}, atoms, bonds,
+      structureFormat: "smiles", structure: "", superatoms: [], rGroups: [] } as MoleculeObject;
+    return applyPatch(empty, { op: "addObject", pageId: empty.pages[0].id, object: molecule }, { now: phase4Timestamp });
+  }
+  /** C?C?O: ethanol's graph with both bond orders unknown, as unknownBondOrder.test.ts draws it. */
+  const ethanolGraph = (order: MoleculeBond["order"]) => withMolecule(
+    [atom("a0", "C", 300, 300), atom("a1", "C", 319, 311), atom("a2", "O", 338, 300)],
+    [bond("b3", "a0", "a1", order), bond("b7", "a1", "a2", order)]);
+  const tilt = (document: ChemDraftDocument, degrees: number) =>
+    workflow.tiltNativeMoleculeProjectedPlane(document, U, { x: 319, y: 305 }, 0, degrees * Math.PI / 180).document;
+  const check = (before: ChemDraftDocument, after: ChemDraftDocument, stereoEngine: CommitStereoEngineOption = engine) =>
+    commitChemistryRefusals({ before, next: after, after, normalize: identity, markAtoms: workflow.committedElectronMarkAtoms,
+      operation: "rotate", stereoEngine });
+  const graph = (document: ChemDraftDocument) => {
+    const molecule = moleculeById(document, U);
+    return { atoms: molecule.atoms.map(({ id, element, formalCharge }) => ({ id, element, formalCharge })), bonds: molecule.bonds };
+  };
+
+  it("commits the tilt, with the engine and while it is still starting, and keeps the graph and its unknown orders", () => {
+    const before = ethanolGraph("unknown");
+    expect(() => stereoPerceptionMolfile(moleculeById(before, U))).toThrow("unknown bond order");
+    for (const degrees of [25, 120]) {
+      const tilted = tilt(before, degrees);
+      expect(moleculeById(tilted, U).atoms.some((entry) => (entry.z ?? 0) !== 0), `${degrees}`).toBe(true);
+      expect(graph(tilted), `${degrees}`).toEqual(graph(before));
+      expect(check(before, tilted), `${degrees}`).toEqual([]);
+      expect(check(before, tilted, STEREO_ENGINE_LOADING), `${degrees}`).toEqual([]);
+    }
+  });
+
+  it("the same graph with known orders reads back the same canonical SMILES after the tilt", () => {
+    const before = ethanolGraph("single");
+    for (const degrees of [25, 120]) {
+      const tilted = tilt(before, degrees);
+      expect(canonical(tilted, U), `${degrees}`).toBe(canonical(before, U));
+      expect(check(before, tilted), `${degrees}`).toEqual([]);
+    }
+  });
+
+  it("still refuses the tilt when an unknown bond could be a stereo double bond or an axis (both ends substituted)", () => {
+    // C-C?C-C: the unknown middle bond may be an E/Z double bond, which the read-back cannot check.
+    const before = withMolecule(
+      [atom("a0", "C", 300, 300), atom("a1", "C", 319, 311), atom("a2", "C", 338, 300), atom("a3", "C", 357, 311)],
+      [bond("b1", "a0", "a1", "single"), bond("b2", "a1", "a2", "unknown"), bond("b3", "a2", "a3", "single")]);
+    const tilted = tilt(before, 25);
+    const [refusal, ...rest] = check(before, tilted);
+    expect(rest).toEqual([]);
+    expect(refusal).toContain(`molecule "${U}"`);
+    expect(refusal).toContain("unknown bond order");
+    expect(check(before, tilted, STEREO_ENGINE_LOADING)).toHaveLength(1);
+  });
+
+  it("still refuses the tilt of a molecule with unknown orders and a wedge", () => {
+    const before = withMolecule(
+      [atom("c1", "C", 300, 300), atom("f", "F", 300, 278), atom("cl", "Cl", 281, 311), atom("o", "O", 319, 311)],
+      [bond("b1", "c1", "f", "single", "wedge"), bond("b2", "c1", "cl", "single"), bond("b3", "c1", "o", "unknown")]);
+    const tilted = tilt(before, 25);
+    const [refusal, ...rest] = check(before, tilted);
+    expect(rest).toEqual([]);
+    expect(refusal).toContain("unknown bond order");
+    expect(check(before, tilted, STEREO_ENGINE_LOADING)).toHaveLength(1);
+  });
+});

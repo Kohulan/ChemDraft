@@ -14,8 +14,8 @@ import * as workflow from "./documentWorkflow";
 // P1: while the lazily loaded stereo engine was still loading after launch, or after it failed to
 // load, the read-back was skipped, so a preserving commit could change R/S or E/Z unchecked. Now a
 // commit that needs the read-back is refused with a specific message until the engine is there;
-// a molecule with no stereo element, and a commit that cannot change stereo (a move, rotate, scale,
-// or Flip), never waits for it.
+// a molecule with no stereo element, and a commit that cannot change stereo (a move, rotate, uniform
+// scale, or Flip), never waits for it. A non-uniform resize can change stereo and is read back.
 // P2: every selection transform (drag, align, rotate, resize, Flip) accepted an exact whole-molecule
 // mirror without a read-back. Only Flip Horizontal / Vertical may mirror (`flipChemistry`).
 // Every case states the canonical isomeric SMILES OpenChemLib reads back before and after.
@@ -118,7 +118,7 @@ describe("while the stereo engine is still loading", () => {
       `Cannot move without changing the chemistry of molecule "${TOLUENE}": its atom "t7" would be N instead of C.`]);
   });
 
-  it("never blocks a move, rotate, scale or Flip of a stereo molecule (they cannot change its stereo)", () => {
+  it("never blocks a move, rotate, uniform scale or Flip of a stereo molecule (they cannot change its stereo)", () => {
     const before = document(stereoMolecule());
     const reference = canonical(before);
     const cases: [string, ChemDraftDocument, CommitChemistryPolicy][] = [
