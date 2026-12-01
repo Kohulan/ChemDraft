@@ -217,6 +217,95 @@ describe.each(["macos", "windows"] as const)("C-00 8c: Return in Target bond len
     expect(input.value).toBe("30");
   });
 
+  async function refocus(input: HTMLInputElement) {
+    await act(async () => input.focus());
+    await flush();
+    expect(document.activeElement).toBe(input);
+  }
+
+  async function type(input: HTMLInputElement, text: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new InputEvent("input", { inputType: "insertText", bubbles: true }));
+    });
+  }
+
+  it.each([
+    { outcome: "rejects the edit or clamps it back to 22", acknowledged: 22 },
+    { outcome: "clamps it to another value", acknowledged: 26 }
+  ])("shows the document's value in a refocused, untyped field when it $outcome, and a retry of 30 applies again", async ({ acknowledged }) => {
+    const input = await mountAt(22);
+    await typeAndReturn(input, "30");
+    expect(sendPaletteCommandCommit).toHaveBeenCalledExactlyOnceWith(moleculeStructureBondLengthCommandId(30));
+    expect(input.value).toBe("30");
+
+    // The field takes focus again, with nothing typed, before the document replies.
+    await refocus(input);
+    expect(input.value).toBe("30");
+
+    // The reply answers the Return commit even though the field has focus.
+    await snapshot(acknowledged);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe(String(acknowledged));
+
+    // 30 is no longer outstanding: Return on it applies it again.
+    await type(input, "30");
+    const enter = await keydown(input, "Enter");
+    expect(enter.defaultPrevented).toBe(true);
+    expect(sendPaletteCommandCommit).toHaveBeenCalledTimes(2);
+    expect(sendPaletteCommandCommit).toHaveBeenLastCalledWith(moleculeStructureBondLengthCommandId(30));
+    expect(input.value).toBe("30");
+  });
+
+  it("keeps text typed after the commit through the reply, and Return on it applies it", async () => {
+    const input = await mountAt(22);
+    await typeAndReturn(input, "30");
+    expect(sendPaletteCommandCommit).toHaveBeenCalledExactlyOnceWith(moleculeStructureBondLengthCommandId(30));
+
+    // The user refocuses and types 30 again before the document rejects the first 30.
+    await refocus(input);
+    // Select-all and retype it keystroke by keystroke: "3", then "30".
+    await type(input, "3");
+    await type(input, "30");
+    await snapshot(22);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("30");
+
+    // The reply answered the earlier commit, so this Return is a new commit, not a duplicate.
+    const enter = await keydown(input, "Enter");
+    expect(enter.defaultPrevented).toBe(true);
+    expect(sendPaletteCommandCommit).toHaveBeenCalledTimes(2);
+    expect(sendPaletteCommandCommit).toHaveBeenLastCalledWith(moleculeStructureBondLengthCommandId(30));
+    expect(input.value).toBe("30");
+  });
+
+  it("keeps different text typed after the commit through the reply", async () => {
+    const input = await mountAt(22);
+    await typeAndReturn(input, "30");
+    await refocus(input);
+    await type(input, "35");
+    await snapshot(22);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("35");
+    await keydown(input, "Enter");
+    expect(sendPaletteCommandCommit).toHaveBeenCalledTimes(2);
+    expect(sendPaletteCommandCommit).toHaveBeenLastCalledWith(moleculeStructureBondLengthCommandId(35));
+  });
+
+  it("keeps a focused ArrowUp step after the Return commit ahead of the late reply to that commit", async () => {
+    const input = await mountAt(22);
+    await typeAndReturn(input, "30");
+    await refocus(input);
+    // The step commits 30.5 from the shown 30; the reply to 30 (a rejection) arrives after it.
+    const up = await keydown(input, "ArrowUp");
+    expect(up.defaultPrevented).toBe(true);
+    expect(sendPaletteCommandCommit).toHaveBeenLastCalledWith(moleculeStructureBondLengthCommandId(30.5));
+    expect(input.value).toBe("30.5");
+    await snapshot(22);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe("30.5");
+  });
+
   it("still keeps the applied value through an unrelated re-render before the acknowledgement", async () => {
     const input = await mountAt(22);
     await typeAndReturn(input, "30");

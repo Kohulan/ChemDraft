@@ -982,6 +982,8 @@ function MoleculeInspectorNumericControl({
     if (inputRef.current) inputRef.current.dataset.paletteNumberDraft = String(typed);
   };
   const pendingCommit = useRef<number | undefined>(undefined);
+  // Whether Return ended the edit that made the outstanding commit (as opposed to a step).
+  const pendingCommitEnded = useRef(false);
   const committedValues = useRef(new Set<number>());
   const [sliderDraft, setSliderDraft] = useState<number | null>(null);
   const sliderChanged = useRef<number | undefined>(undefined);
@@ -1003,14 +1005,18 @@ function MoleculeInspectorNumericControl({
     reconciledSnapshot.current = snapshot;
     // Once Return (or a click away) has ended the edit, the next document snapshot answers the
     // commit even if its value did not change: the document rejected the edit or clamped it
-    // back. Show the document's value and forget the outstanding commit, so the same value
-    // can be submitted again. A focused field keeps its pending value: during a held arrow,
-    // snapshots arrive late and out of order and must not pull the field back.
-    if (pendingCommit.current === undefined || dirty.current ||
-      (inputRef.current && inputRef.current.ownerDocument.activeElement === inputRef.current)) return;
+    // back. Forget the outstanding commit, so the same value can be submitted again, and show
+    // the document's value, even if the field has been focused again since, unless the user
+    // has typed in it since that commit. A focused field whose latest commit was a step keeps
+    // its pending value: during a held arrow, snapshots arrive late and out of order and must
+    // not pull the field back.
+    if (pendingCommit.current === undefined) return;
+    if (!pendingCommitEnded.current &&
+      inputRef.current && inputRef.current.ownerDocument.activeElement === inputRef.current) return;
     pendingCommit.current = undefined;
+    pendingCommitEnded.current = false;
     committedValues.current.clear();
-    setDraft(null);
+    if (!dirty.current) setDraft(null);
   }, [snapshot]);
   useEffect(() => {
     // Snapshots can acknowledge this gesture's previews late or out of order.
@@ -1056,6 +1062,7 @@ function MoleculeInspectorNumericControl({
       if (next !== (pendingCommit.current ?? (mixed ? undefined : value))) {
         committedValues.current.add(next);
         pendingCommit.current = next;
+        pendingCommitEnded.current = false;
         onCommit(commandId(next));
       }
     } else {
@@ -1131,6 +1138,8 @@ function MoleculeInspectorNumericControl({
           if (event.key === "Enter") {
             event.preventDefault();
             commit(event.currentTarget.value);
+            // Return ends the edit: the document's next snapshot answers this commit.
+            if (pendingCommit.current !== undefined) pendingCommitEnded.current = true;
           } else if (event.key === "Escape") {
             revert();
             onCancel?.();
