@@ -373,6 +373,25 @@ describe("valence field", () => {
   });
 });
 
+describe("V3000 RAD= and VAL= read only whole integers (review of mol-paste-drops-radicals)", () => {
+  it("rejects a RAD= value that is not an integer rather than truncating or skipping it", () => {
+    const fractional = v3000({ atoms: [C(), C({ rad: 2.5 })], bonds: [[1, 2, 1]] });
+    expect(fractional).toContain(" RAD=2.5");
+    expect(() => parseMolfileGraph(fractional)).toThrow(/RAD=/);
+    const suffixed = v3000({ atoms: [C(), C({ rad: 2 })], bonds: [[1, 2, 1]] }).replace("RAD=2", "RAD=2x");
+    expect(suffixed).toContain(" RAD=2x");
+    expect(() => parseMolfileGraph(suffixed)).toThrow(/RAD=/);
+  });
+  it("ignores a VAL= value that is not an integer, with a warning that shows it", () => {
+    const text = v3000({ atoms: [{ symbol: "O", valence: 2.5 }, C()], bonds: [[1, 2, 1]] });
+    expect(text).toContain(" VAL=2.5");
+    const graph = parseMolfileGraph(text);
+    expect(graph.atoms[0]!.hydrogenCount).toBeUndefined();
+    expect(graph.warnings).toEqual([expect.objectContaining({ code: "clipboard.valence_not_read" })]);
+    expect(graph.warnings[0]!.message).toContain("valence field of 2.5");
+  });
+});
+
 describe("Copy As MOL -> paste round trips keep radicals and stated counts", () => {
   const atom = (id: string, element: string, extra: Partial<MoleculeAtom> = {}): MoleculeAtom =>
     ({ id, element, x: Number(id.slice(1)) * 30, y: 0, formalCharge: 0, ...extra });

@@ -74,8 +74,10 @@ export async function preparePluginStructureRecognition(
       atoms: graph.atoms.map(({ markRadicals: _radicals, hydrogenCount: _hydrogens, ...atom }) => atom)
     };
     // The import keeps a stated count only where it differs from the one the atom derives; a
-    // trial import tells which of this molfile's counts that is.
-    const trial = createNativeMolfileMolecule(document, at, outcome.molfile, format, graph);
+    // trial import tells which of this molfile's counts that is. The proposal draws no radicals,
+    // so the trial has none either: a count is judged against the atom as drawn.
+    const radicalFree = { ...graph, atoms: graph.atoms.map(({ markRadicals: _radicals, ...atom }) => atom) };
+    const trial = createNativeMolfileMolecule(document, at, outcome.molfile, format, radicalFree);
     const unstored = trial.atoms.map(({ hydrogenCount: _stated, ...rest }) => rest as MoleculeAtom);
     const resolution = nativeBondOrderResolution(unstored, trial.bonds);
     hydrogenCountAtoms = trial.atoms.flatMap((atom, index) => {

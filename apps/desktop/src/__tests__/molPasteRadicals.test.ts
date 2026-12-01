@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { ChemDraftDocument, ElectronMarkObject, MoleculeAtom, MoleculeObject } from "@chemdraft/chem-core";
-import { inspectClipboardPayload } from "@chemdraft/clipboard-adapter";
+import { extractRxnMolfileBlocks, inspectClipboardPayload } from "@chemdraft/clipboard-adapter";
 import { nativeSingleBondGraphMetadata } from "@chemdraft/document-workflow-core";
 import { nativeRadicalPlacementPointForAtom } from "@chemdraft/layout-engine";
 import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
@@ -200,6 +200,8 @@ describe("pasted MOL names what it kept or could not place (review of mol-paste-
     expect(warning?.message).toMatch(/atom 2 \(A\) states 2 hydrogens/);
     expect(warning?.message).toMatch(/kept as stored but not counted/);
     expect(warning?.message).not.toMatch(/tom_\d/);
+    // The count is on the canvas but nothing counts it, so the paste status says so too.
+    expect(result.status).toMatch(/^Pasted editable MOL V[23]000 structure; MOL paste: atom 2 \(A\) states 2 hydrogens/);
   });
 
   it("puts a radical dot at a default spot, and says so in the paste status, when no free spot is found", async () => {
@@ -255,6 +257,32 @@ describe("pasted MOL names what it kept or could not place (review of mol-paste-
     expect(status).toContain("reactant 2: Atom 2 (C) has atom-block charge code 4");
     expect(status).toContain("product 1: Atom 2 (C) has atom-block charge code 3");
     expect(status).not.toContain("reactant 1:");
+  });
+});
+
+describe("an RXN status labels each block by its place in the file (review of mol-paste-drops-radicals)", () => {
+  const radical = (charge: number) => v2000({ atoms: [C(), C({ charge }), C()], bonds: [[1, 2, 1], [2, 3, 1]] })
+    .replace("M  END", "M  CHG  1   1   1\nM  END");
+  const plain = v2000({ atoms: [C(), C()], bonds: [[1, 2, 1]] });
+  const rxnStatus = (rxn: string) => applyClipboardPastePayload(createPhase4Document("RXN paste"), inspectClipboardPayload({
+    types: ["chemical/x-mdl-rxnfile"], textItems: [{ type: "chemical/x-mdl-rxnfile", text: rxn }]
+  }), point).status;
+
+  it("reads the fixed-width counts line '  1100' as 1 reactant and 100 products", () => {
+    const status = rxnStatus(["$RXN", "", "  test", "", "  1100", "$MOL", plain, "$MOL", radical(4)].join("\n"));
+    expect(status).toContain("product 1: Atom 2 (C) has atom-block charge code 4");
+    expect(status).not.toContain("reactant 2:");
+  });
+
+  it("labels a block after a skipped unreadable $MOL block by its own position in the file", () => {
+    const rxn = ["$RXN", "", "  test", "", "  2  1", "$MOL", "junk", "M  END", "$MOL", radical(4), "$MOL", radical(3)].join("\n");
+    const status = rxnStatus(rxn);
+    expect(status).toMatch(/^Pasted 2 editable RXN molecule blocks/);
+    expect(status).toContain("reactant 2: Atom 2 (C) has atom-block charge code 4");
+    expect(status).toContain("product 1: Atom 2 (C) has atom-block charge code 3");
+    expect(status).not.toContain("reactant 1:");
+    // The unreadable first block is not extracted; the two that are keep their file ordinals.
+    expect(extractRxnMolfileBlocks(rxn).map((block) => block.blockIndex)).toEqual([1, 2]);
   });
 });
 

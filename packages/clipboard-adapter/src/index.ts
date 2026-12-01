@@ -182,6 +182,11 @@ export interface ParsedMolfileGraph {
 export interface ExtractedRxnMolfileBlock {
   format: ClipboardMolfileFormat;
   text: string;
+  /**
+   * 0-based ordinal of this block's `$MOL` marker in the RXN file, counting blocks that were
+   * skipped as unreadable, so the block keeps its reactant/product place in the counts line.
+   */
+  blockIndex: number;
 }
 
 const textLikeTypePatterns = [
@@ -947,11 +952,18 @@ export function extractRxnMolfileBlocks(rxnfile: string): ExtractedRxnMolfileBlo
 
   const lines = normalized.split("\n");
   const blocks: ExtractedRxnMolfileBlock[] = [];
+  // Every `$MOL` marker's ordinal in the file, numbered from the lines themselves: the loop below
+  // jumps past a block's lines, and a block missing its M  END can run over a later marker.
+  const markerOrdinals = new Map<number, number>();
+  lines.forEach((line, lineIndex) => {
+    if (line.trim() === "$MOL") markerOrdinals.set(lineIndex, markerOrdinals.size);
+  });
   for (let index = 0; index < lines.length; index += 1) {
     if (lines[index]?.trim() !== "$MOL") {
       continue;
     }
 
+    const blockIndex = markerOrdinals.get(index)!;
     const blockLines: string[] = [];
     for (let lineIndex = index + 1; lineIndex < lines.length; lineIndex += 1) {
       const line = lines[lineIndex] ?? "";
@@ -965,7 +977,7 @@ export function extractRxnMolfileBlocks(rxnfile: string): ExtractedRxnMolfileBlo
     const text = blockLines.join("\n");
     const format = detectMolfileFormat(text);
     if (format) {
-      blocks.push({ format, text });
+      blocks.push({ format, text, blockIndex });
     }
   }
 
@@ -1286,7 +1298,7 @@ interface StatedValence {
   valence: number;
 }
 
-function invalidValenceWarning(atomNumber: number, element: string, value: number): ClipboardTransferWarning {
+function invalidValenceWarning(atomNumber: number, element: string, value: number | string): ClipboardTransferWarning {
   return {
     code: "clipboard.valence_not_read",
     message: `Atom ${atomNumber} (${element}) has a valence field of ${value}, which is not a valid CTfile valence; ` +
@@ -1476,8 +1488,10 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
 
       const chargeMatch = line.match(/\bCHG=(-?\d+)\b/);
       const massMatch = line.match(/\bMASS=([^\s]+)/);
-      const radMatch = line.match(/\bRAD=(-?\d+)\b/);
-      const valMatch = line.match(/\bVAL=(-?\d+)\b/);
+      // The whole token, so a value that is not an integer (RAD=2.5, RAD=2x) is refused or warned
+      // about below rather than truncated to its leading digits or skipped.
+      const radMatch = line.match(/\bRAD=(\S+)/);
+      const valMatch = line.match(/\bVAL=(\S+)/);
       const atom: ParsedClipboardAtom = normalizeAtomIsotope({
         id: atomId(index),
         element,
@@ -1489,7 +1503,7 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
       atoms.push(atom);
       if (radMatch) {
         const code = Number(radMatch[1]);
-        if (code < 0 || code > 3) {
+        if (!/^-?\d+$/.test(radMatch[1]!) || code < 0 || code > 3) {
           throw new Error(`V3000 atom ${index} has an invalid RAD= radical code.`);
         }
         applyRadicalCode(atom, index, code, warnings);
@@ -1497,7 +1511,9 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
       // V3000 VAL: 0 = not stated, -1 = zero valence, 1..14 = that valence.
       if (valMatch) {
         const value = Number(valMatch[1]);
-        if (value === -1 || (value >= 1 && value <= 14)) {
+        if (!/^-?\d+$/.test(valMatch[1]!)) {
+          warnings.push(invalidValenceWarning(index, element, valMatch[1]!));
+        } else if (value === -1 || (value >= 1 && value <= 14)) {
           valences.set(atom.id, { atomNumber: index, valence: value === -1 ? 0 : value });
         } else if (value !== 0) {
           warnings.push(invalidValenceWarning(index, element, value));

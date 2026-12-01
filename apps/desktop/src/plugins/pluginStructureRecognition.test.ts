@@ -166,6 +166,19 @@ describe("preparePluginStructureRecognition", () => {
       const { warnings } = await recognize(build({ valence: 2 }));
       expect(warnings).toEqual([]);
     });
+
+    // The proposal draws the radical atom closed-shell, so its stated count is judged against what
+    // that drawn atom derives, not against the radical atom the file describes.
+    it("names a stated count on a radical atom that differs from what the drawn, radical-free atom derives", async () => {
+      const { warnings } = await recognize(build({ valence: 1 }, ["M  RAD  1   2   2"]));
+      expect(warnings.map((warning) => warning.code)).toEqual(["import.radicals_not_drawn", "import.hydrogen_counts_not_drawn"]);
+      expect(warnings[1]!.message).toContain("atom 2 (O) states 0 hydrogens, ChemDraft derives 1");
+    });
+
+    it("says nothing about a stated count on a radical atom that agrees with the drawn, radical-free atom", async () => {
+      const { warnings } = await recognize(build({ valence: 2 }, ["M  RAD  1   2   2"]));
+      expect(warnings.map((warning) => warning.code)).toEqual(["import.radicals_not_drawn"]);
+    });
   });
 
   it("reports invalid chemistry and never constructs a proposal", async () => {

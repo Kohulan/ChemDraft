@@ -5452,14 +5452,17 @@ export function insertNativeMolfileMolecule(
 
 /**
  * Reader warnings about radicals and stated hydrogens that a paste could not keep (a singlet radical,
- * a valence that gives no count), a radical dot placed by default, and the V3000 lines or isotope
- * masses the reader skipped. They go in the paste status, not only the warnings list, because
- * the structure on the canvas differs from the file in exactly these atoms (AGENTS.md section 7).
+ * a valence that gives no count), a stated count kept on a label that nothing counts, a radical dot
+ * placed by default, and the V3000 lines or isotope masses the reader skipped. They go in the paste
+ * status, not only the warnings list, because the structure on the canvas differs from the file in
+ * exactly these atoms (AGENTS.md section 7).
  */
 const molfileRadicalAndValenceWarningCodes: ReadonlySet<string> = new Set([
   "clipboard.radical_singlet_unsupported", "clipboard.valence_not_read", "clipboard.radical_code_superseded",
   "clipboard.charge_code_superseded",
   "clipboard.molfile_radical_mark_default_placement",
+  // `keepPastedStatedHydrogens`: a count stated on a label naming no element is stored, not counted.
+  "clipboard.molfile_hydrogen_count_not_counted",
   // Reader warnings that were only in the warnings list: the lines and isotopes they name are not on the canvas.
   "clipboard.v3000_atom_skipped", "clipboard.v3000_bond_skipped", "clipboard.isotope_default_mass_unknown"
 ]);
@@ -5473,12 +5476,19 @@ function molfileRadicalAndValenceStatus(warnings: readonly { code: string; messa
  * Which molecule of an RXN file an inserted `$MOL` block is, for the paste status: atom numbers in a
  * warning restart at 1 in every block, so "Atom 3" alone could be any of them. The V2000 RXN counts
  * line (the fifth line: reactants, products, then agents) says how the blocks divide; a file whose
- * counts cannot be read gets "molecule block N".
+ * counts cannot be read gets "molecule block N". `index` is the block's `$MOL` ordinal in the file
+ * (`ExtractedRxnMolfileBlock.blockIndex`), not its place among the blocks that were read.
  */
 function rxnBlockLabel(rxnText: string, index: number): string {
   const counts = rxnText.replace(/\r\n?/g, "\n").trimStart().split("\n")[4] ?? "";
-  const fields = counts.match(/\d{1,3}/g);
-  if (!fields || fields.length < 2) return `molecule block ${index + 1}`;
+  // Fixed-width "rrrppp" first, as the V2000 counts line is read (abutting when a count reaches
+  // 100: "  1100" is 1 reactant, 100 products); else two separate fields of at most three digits.
+  const reactantColumn = counts.slice(0, 3).trim();
+  const productColumn = counts.slice(3, 6).trim();
+  const fields = /^\d+$/.test(reactantColumn) && /^\d+$/.test(productColumn)
+    ? [reactantColumn, productColumn]
+    : counts.match(/^\s*(\d{1,3})\s+(\d{1,3})(?=\s|$)/)?.slice(1, 3);
+  if (!fields) return `molecule block ${index + 1}`;
   const reactants = Number(fields[0]);
   const products = Number(fields[1]);
   if (index < reactants) return `reactant ${index + 1}`;
@@ -5593,7 +5603,7 @@ export function applyClipboardPastePayload(
         };
         const inserted = insertNativeMolfileMolecule(currentDocument, offsetPoint, block.text, block.format);
         blockStatus += molfileRadicalAndValenceStatus(
-          getSelectedMolecule(inserted)?.compatibility?.warnings ?? [], rxnBlockLabel(payload.text, index));
+          getSelectedMolecule(inserted)?.compatibility?.warnings ?? [], rxnBlockLabel(payload.text, block.blockIndex));
         return inserted;
       }, document);
       const selected = getSelectedMolecule(nextDocument);
