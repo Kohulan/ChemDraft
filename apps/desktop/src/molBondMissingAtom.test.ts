@@ -134,3 +134,15 @@ describe("MOL paste refusals, round 2 (C-00 C5)", () => {
       'V3000 bond 1 refers to atom 10, but atom 10\'s line could not be read: its x coordinate "bad" is not a number.');
   });
 });
+
+describe("MOL paste of quoted V3000 fields, round 3 (C-00 C5)", () => {
+  it("refuses a quoted atom list with a trailing space instead of pasting it as an element", () => {
+    expectRefused(v3000(["1 \"NOT [C,N] \" 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0"], ["1 1 1 2", "2 1 2 3"]),
+      'V3000 atom 1 is a query atom list ("NOT [C,N]"), which ChemDraft cannot represent.');
+  });
+
+  it("refuses a bond to an atom whose quoted coordinate is empty instead of pasting it at x=0", () => {
+    expectRefused(v3000(["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0", "10 C \"\" 0 0 0"], ["1 1 1 2", "2 1 2 3", "3 1 3 10"]),
+      'V3000 bond 3 refers to atom 10, but atom 10\'s line could not be read: its x coordinate "" is not a number.');
+  });
+});

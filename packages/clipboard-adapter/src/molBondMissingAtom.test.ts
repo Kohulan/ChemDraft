@@ -217,3 +217,22 @@ describe("MOL bond naming a missing atom, round 2 (C-00 C5)", () => {
       .toThrow("V3000 bond 2 refers to atom 9, but the molfile has no atom 9 (it has 3 atoms).");
   });
 });
+
+// Round 3: quoted V3000 fields that base reported (skipped with a warning) must not now paste
+// silently. Base split "NOT [C,N] " and "" on whitespace, so the line failed to read.
+describe("MOL quoted V3000 fields, round 3 (C-00 C5)", () => {
+  it("refuses a quoted atom list with a trailing space instead of storing it as an element", () => {
+    const molfile = v3000Atoms(["1 \"NOT [C,N] \" 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0"], ["1 1 1 2", "2 1 2 3"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow('V3000 atom 1 is a query atom list ("NOT [C,N]"), which ChemDraft cannot represent.');
+  });
+
+  it("does not read a quoted empty coordinate as 0, and refuses a bond to that atom saying why", () => {
+    const atoms = ["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0", "10 C \"\" 0 0 0"];
+    expect(() => parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 3", "3 1 3 10"])))
+      .toThrow('V3000 bond 3 refers to atom 10, but atom 10\'s line could not be read: its x coordinate "" is not a number.');
+    const graph = parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 3"]));
+    expect(graph.atoms.map((atom) => atom.id)).toEqual(["atom_001", "atom_002", "atom_003"]);
+    expect(graph.warnings.map((warning) => warning.code)).toContain("clipboard.v3000_atom_skipped");
+  });
+});

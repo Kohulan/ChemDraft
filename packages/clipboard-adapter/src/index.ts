@@ -1432,6 +1432,14 @@ function splitV3000Fields(line: string): string[] {
   return fields;
 }
 
+/**
+ * A V3000 numeric field. A quoted empty field ("") is no number, where Number("") would read it as
+ * 0 and paste an atom at x=0 that the old whitespace split had skipped with a warning (C-00 C5).
+ */
+function v3000Number(field: string | undefined): number {
+  return field === undefined || field.trim() === "" ? Number.NaN : Number(field);
+}
+
 function unreadableV3000Field(name: string, value: string | undefined): string {
   return value === undefined ? `it has no ${name}` : `its ${name} "${value}" is not a number`;
 }
@@ -1508,10 +1516,10 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
 
     if (section === "atom") {
       const fields = splitV3000Fields(line);
-      const index = Number(fields[0]);
+      const index = v3000Number(fields[0]);
       const element = fields[1] ?? "C";
-      const x = Number(fields[2]);
-      const y = Number(fields[3]);
+      const x = v3000Number(fields[2]);
+      const y = v3000Number(fields[3]);
       if (!Number.isInteger(index) || !Number.isFinite(x) || !Number.isFinite(y)) {
         if (Number.isInteger(index)) {
           unreadAtoms.set(index, !Number.isFinite(x) ? unreadableV3000Field("x coordinate", fields[2])
@@ -1526,8 +1534,9 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
       // An atom list ("[C,N]", or "NOT [C,N]", quoted because of its space) is a query ChemDraft
       // cannot represent; reading it as an element named "[C,N]", or skipping it, would both change
       // the structure, so the molfile is refused naming the atom and its type (AGENTS.md §7).
-      if (/^(?:NOT\s*)?\[.*\]$/i.test(element)) {
-        throw new Error(`V3000 atom ${index} is a query atom list ("${element}"), which ChemDraft cannot represent.`);
+      // Trimmed, so padding inside the quotes ("NOT [C,N] ") cannot slip the list past this check.
+      if (/^(?:NOT\s*)?\[.*\]$/i.test(element.trim())) {
+        throw new Error(`V3000 atom ${index} is a query atom list ("${element.trim()}"), which ChemDraft cannot represent.`);
       }
 
       const chargeMatch = line.match(/\bCHG=(-?\d+)\b/);
@@ -1567,10 +1576,10 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
 
     if (section === "bond") {
       const fields = splitV3000Fields(line);
-      const index = Number(fields[0]);
+      const index = v3000Number(fields[0]);
       const orderCode = Number(fields[1]);
-      const fromIndex = Number(fields[2]);
-      const toIndex = Number(fields[3]);
+      const fromIndex = v3000Number(fields[2]);
+      const toIndex = v3000Number(fields[3]);
       if (!Number.isInteger(index) || !Number.isInteger(fromIndex) || !Number.isInteger(toIndex)) {
         warnings.push({
           code: "clipboard.v3000_bond_skipped",
