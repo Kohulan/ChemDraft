@@ -109,24 +109,9 @@ function expectRefused(text: string, message: string) {
 }
 
 describe("MOL paste refusals, round 2 (C-00 C5)", () => {
-  it("refuses a 100-atom V2000 bond '  0100  1  0' as atom 0 instead of pasting a bond 100->1", () => {
-    const atoms = Array.from({ length: 100 }, (_, index) =>
-      `${(index * 1.5).toFixed(4).padStart(10)}    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0`);
-    const text = ["chain", "  ChemDraft", "", "100  1  0  0  0  0  0  0  0  0999 V2000", ...atoms, "  0100  1  0", "M  END", ""]
-      .join("\n");
-    expectRefused(text, "V2000 bond 1 refers to atom 0, but atom numbers start at 1.");
-  });
-
   it("refuses a V3000 quoted atom list naming the atom and its type", () => {
     expectRefused(v3000(["1 C 0 0 0 0", "2 \"NOT [C,N]\" 1.299 0.75 0 0"], ["1 1 1 2"]),
       'V3000 atom 2 is a query atom list ("NOT [C,N]"), which ChemDraft cannot represent.');
-  });
-
-  it("refuses a V3000 ENDPTS bond with a missing endpoint and a complete multi-centre bond", () => {
-    expectRefused(v3000(["10 Fe 0 0 0 0", "30 C 1.299 0.75 0 0"], ["1 1 10 30 ENDPTS=(2 30 99) ATTACH=ANY"]),
-      "V3000 bond 1 ENDPTS refers to atom 99, but the molfile has no atom 99 (it has 2 atoms).");
-    expectRefused(v3000(["10 Fe 0 0 0 0", "20 C 1 1 0 0", "30 C 1.299 0.75 0 0"], ["1 1 10 30 ENDPTS=(2 20 30) ATTACH=ALL"]),
-      "V3000 bond 1 is a multi-centre bond (ENDPTS=(2 20 30)), which ChemDraft cannot represent as an ordinary bond.");
   });
 
   it("tells the user why the atom a bond names could not be read", () => {
@@ -144,5 +129,70 @@ describe("MOL paste of quoted V3000 fields, round 3 (C-00 C5)", () => {
   it("refuses a bond to an atom whose quoted coordinate is empty instead of pasting it at x=0", () => {
     expectRefused(v3000(["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0", "10 C \"\" 0 0 0"], ["1 1 1 2", "2 1 2 3", "3 1 3 10"]),
       'V3000 bond 3 refers to atom 10, but atom 10\'s line could not be read: its x coordinate "" is not a number.');
+  });
+});
+
+// Round 4: the round-2 tokenizer, atom-list and ENDPTS scope is rolled back to base 744d045f4.
+// Each "as base" expectation below was checked by running this file against base.
+const ethanolAtoms = ["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0"];
+const haptoAtoms = ["1 Fe 0 0 0 0", "2 C 1 1 0 0", "3 C 1.299 0.75 0 0", "4 * 0.6 0.6 0 0"];
+
+function elementBonds(molecule: MoleculeObject): string[][] {
+  const element = new Map(molecule.atoms.map((atom) => [atom.id, atom.element]));
+  return molecule.bonds.map((bond) => [element.get(bond.fromAtomId)!, element.get(bond.toAtomId)!, bond.order]);
+}
+
+describe("MOL paste of quoted fields and base equivalence, round 4 (C-00 C5)", () => {
+  it("skips a bond line whose closing quote runs into the next field and warns, never pasting a 1-2 bond", () => {
+    const { result } = paste(v3000(ethanolAtoms, ["1 1 1 2", "2 1 \"1\"2 99"]));
+    const [molecule] = molecules(result);
+    expect(molecule!.atoms.map((atom) => atom.element)).toEqual(["C", "C", "O"]);
+    expect(elementBonds(molecule!)).toEqual([["C", "C", "single"]]);
+    expect(result.warnings).toContainEqual(expect.objectContaining({
+      code: "clipboard.v3000_bond_skipped", message: "Skipped unsupported V3000 bond line: 2 1 \"1\"2 99"
+    }));
+  });
+
+  it("skips an atom whose quoted type is blank and warns, never pasting a blank element", () => {
+    const { result } = paste(v3000([...ethanolAtoms, "10 \" \" 2 1 0 0"], ["1 1 1 2", "2 1 2 3"]));
+    const [molecule] = molecules(result);
+    expect(molecule!.atoms.map((atom) => atom.element)).toEqual(["C", "C", "O"]);
+    expect(result.warnings).toContainEqual(expect.objectContaining({
+      code: "clipboard.v3000_atom_skipped", message: "Skipped unsupported V3000 atom line: 10 \" \" 2 1 0 0"
+    }));
+  });
+
+  it("refuses a bond to an atom whose quoted type is blank, saying why", () => {
+    expectRefused(v3000([...ethanolAtoms, "10 \" \" 2 1 0 0"], ["1 1 1 2", "2 1 3 10"]),
+      "V3000 bond 2 refers to atom 10, but atom 10's line could not be read: its atom type is blank.");
+  });
+
+  it("pastes a lowercase Endpts= bond as base does", () => {
+    const { result } = paste(v3000(haptoAtoms, ["1 1 2 3", "2 1 1 4 Endpts=(2 2 3) ATTACH=ALL"]));
+    expect(result.status).toBe("Pasted editable MOL V3000 structure");
+    const [molecule] = molecules(result);
+    expect(molecule!.atoms.map((atom) => atom.element)).toEqual(["Fe", "C", "C", "*"]);
+    expect(elementBonds(molecule!)).toEqual([["C", "C", "single"], ["Fe", "*", "single"]]);
+  });
+
+  it("pastes a continued ENDPTS bond line as base does: the joined bond is skipped and reported", () => {
+    const { result } = paste(v3000(haptoAtoms, ["1 1 2 3", "2 1 1 4-", " ENDPTS=(2 2 3) ATTACH=ALL"]));
+    expect(result.status).toBe(
+      "Pasted editable MOL V3000 structure; Skipped unsupported V3000 bond line: 2 1 1 4ENDPTS=(2 2 3) ATTACH=ALL"
+    );
+    const [molecule] = molecules(result);
+    expect(elementBonds(molecule!)).toEqual([["C", "C", "single"]]);
+  });
+
+  it("pastes the 100-atom V2000 bond '   100  1  0  0  0  0' as base does", () => {
+    const atoms = Array.from({ length: 100 }, (_, index) =>
+      `${(index * 1.5).toFixed(4).padStart(10)}    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0`);
+    const text = ["chain", "  ChemDraft", "", "100  1  0  0  0  0  0  0  0  0999 V2000", ...atoms, "   100  1  0  0  0  0", "M  END", ""]
+      .join("\n");
+    const { result } = paste(text);
+    expect(result.status).toBe("Pasted editable MOL V2000 structure");
+    const [molecule] = molecules(result);
+    expect(molecule!.atoms).toHaveLength(100);
+    expect(molecule!.bonds).toHaveLength(1);
   });
 });
