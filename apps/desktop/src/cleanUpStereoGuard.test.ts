@@ -13,7 +13,7 @@ import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifier
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import * as w from "./documentWorkflow";
 import { PRESERVE_CHEMISTRY, policyChemistryRefusals } from "./commitChemistryGuard";
-import { cleanUpStereoRefusal, cleanUpStereoSignature, cleanUpStereoSkipStatus, sameCleanUpStereo, type CleanUpStereoRefusal } from "./cleanUpStereoGuard";
+import { cleanUpStereoRefusal, cleanUpStereoSignature, cleanUpStereoSkipStatus, cleanUpStereoVerdict, doubleBondDrawnClearly, drawnCenterHandedness, sameCleanUpStereo, type CleanUpSkip } from "./cleanUpStereoGuard";
 import type { StereoEngine } from "./stereoReadout";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
@@ -21,7 +21,7 @@ beforeAll(() => installRealRdkitModuleLoader());
 afterAll(() => resetRdkitForTesting());
 
 const engine: StereoEngine = ocl;
-type Skipped = { objectId: string; reason: CleanUpStereoRefusal }[];
+type Skipped = CleanUpSkip[];
 
 const moleculesOf = (d: ChemDraftDocument) => d.pages[0]!.objects.filter((o): o is MoleculeObject => o.type === "molecule");
 const last = (d: ChemDraftDocument) => moleculesOf(d).at(-1)!;
@@ -75,8 +75,11 @@ function countingEngine() {
 // ibuprofen, cinnamic acid, an imine, an oxime ...). Whether a molecule breaks depends on how the
 // paste happens to draw it. In 1.2.4 the layout stopped measuring each chain atom's incoming bond
 // in the old drawing while placing it in the new layout (cleanUpOverlap124.test.ts); that frame
-// mix-up caused 12 of them. The four left flip through ring winding, which the layout still
-// does not keep, so the guard is what holds them.
+// mix-up caused 12 of them. Of the four left, glucose, menthol and 2-methyloxane flip through
+// ring winding, which the layout still does not keep. (E)-cyclooctene, C1=C/CCCCCC/1, does not:
+// the regular polygon puts both ring continuations of its double bond on the same side of that
+// bond (inside the ring), which is Z, and reversing the winding leaves them on the same side. The
+// guard is what holds all four.
 // The recorded flips the layout still makes (see FIXED_IN_124 below for the rest).
 const CLEAN_UP_BREAKS = ["O[C@H]1[C@H](O)[C@@H](O)[C@H](O)[C@H](CO)O1", "CC(C)[C@@H]1CC[C@@H](C)C[C@H]1O", "C[C@H]1CCCCO1", "C1=C/CCCCCC/1"];
 const FIXED_IN_124 = ["C[S@](=O)c1ccccc1", "C[C@@H](O)c1ccccc1", "C[C@H](O)c1ccccc1", "C[C@H](N)c1ccccc1",
@@ -227,6 +230,105 @@ describe("Clean Up 2D stereo guard", () => {
     expect(cleanUpStereoSkipStatus([{ reason: "unchecked" }]))
       .toBe("Clean Up skipped 1 structure: its stereochemistry couldn't be checked.");
   });
+});
+
+// The second reading: the drawing itself. OpenChemLib's descriptors alone are one engine's
+// reading; on a drawing that does not settle E/Z (both substituents at one end drawn on the same
+// side of the double bond) it read Z before and after a Clean Up while Copy As SMILES (RDKit) went
+// from F/C(Cl)=C(/Br)I to F/C(Cl)=C(\Br)I. The 1.2.3 Clean Up kept that drawing's SMILES too.
+describe("Clean Up 2D stereo guard reads the drawing as well as the engine", () => {
+  /** Cl/C(F)=C(/Br)I as reported, in SMILES atom order: C2's Cl and F are both on one side of C2=C4. */
+  const DISPUTED_ALKENE: readonly [number, number][] = [[268.04, 304.17], [302.34, 311.14], [282.88, 271.16], [319.09, 287.93], [330.79, 266.39], [318.77, 330.02]];
+  const REVERSE = "Clean Up left C2BrClFI unchanged: it would reverse the E/Z geometry of its C2=C4 double bond.";
+  function placed(d: ChemDraftDocument, id: string, points: readonly (readonly [number, number])[]): ChemDraftDocument {
+    return { ...d, pages: d.pages.map(page => ({ ...page, objects: page.objects.map(o => o.type === "molecule" && o.id === id
+      ? { ...o, atoms: o.atoms.map((a, i) => ({ ...a, x: points[i]![0], y: points[i]![1] })) } : o) })) };
+  }
+
+  it("keeps an alkene the readers disagree on as drawn, and names the double bond", async () => {
+    const pasted = await drawn("Cl/C(F)=C(/Br)I");
+    expect(pasted.m.atoms.map(a => a.element)).toEqual(["Cl", "C", "F", "C", "Br", "I"]);
+    const d = placed(pasted.d, pasted.m.id, DISPUTED_ALKENE);
+    const m = byId(d, pasted.m.id);
+    const before = await written(m);
+    expect(before.startsWith("F/C(Cl)=C(/Br)I ")).toBe(true);
+    const doubleBond = m.bonds.find(b => b.order === "double")!;
+    expect(doubleBondDrawnClearly(m, doubleBond)).toBe(false);
+    // Unguarded, the layout writes the other isomer, while the engine's descriptor stays Z.
+    const unguarded = byId(w.cleanUpNativeMolecules2d(d, [m.id]), m.id);
+    expect(await written(unguarded)).not.toBe(before);
+    expect([...cleanUpStereoSignature(m, engine).doubleBonds.values()]).toEqual(["Z"]);
+    expect(sameCleanUpStereo(cleanUpStereoSignature(m, engine), cleanUpStereoSignature(unguarded, engine))).toBe(true);
+    expect(doubleBondDrawnClearly(unguarded, doubleBond)).toBe(true);
+    expect(cleanUpStereoVerdict(m, unguarded, engine)).toEqual({ reason: "changed", message: REVERSE });
+
+    const { document, skipped } = guardedCleanUp(d, [m.id]);
+    expect(document).toBe(d);
+    expect(skipped).toEqual([{ objectId: m.id, reason: "changed", message: REVERSE }]);
+    expect(cleanUpStereoSkipStatus(skipped)).toBe(REVERSE);
+    expect(await written(byId(committed(d, document), m.id))).toBe(before);
+  }, 60000);
+
+  it("refuses a double bond drawn without a settled E/Z, and cleans the same alkene drawn clearly", async () => {
+    const pasted = await drawn("Cl/C(F)=C(/Br)I");
+    const m = pasted.m;
+    const doubleBond = m.bonds.find(b => b.order === "double")!;
+    expect(doubleBondDrawnClearly(m, doubleBond)).toBe(true);
+    const d = scuffed(pasted.d, m.id);
+    const before = await written(m);
+    const clean = guardedCleanUp(d, [m.id]);
+    expect(clean.skipped).toEqual([]);
+    expect(await written(byId(committed(d, clean.document), m.id))).toBe(before);
+
+    // Bromine drawn in line with the double bond: neither side of it.
+    const [c2, c4] = [m.atoms[1]!, m.atoms[3]!];
+    const inLine = placed(pasted.d, m.id, m.atoms.map((a, i) => i === 4
+      ? [c4.x + (c4.x - c2.x) * 0.9, c4.y + (c4.y - c2.y) * 0.9] as const : [a.x, a.y] as const));
+    expect(doubleBondDrawnClearly(byId(inLine, m.id), doubleBond)).toBe(false);
+    const { document, skipped } = guardedCleanUp(inLine, [m.id]);
+    expect(document).toBe(inLine);
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]!.reason).toBe("changed");
+  }, 60000);
+
+  it("reads a wedged center's handedness from the drawing, and refuses one it cannot read", async () => {
+    const { d, m } = await drawn("C[C@H](O)c1ccccc1");
+    const center = [...cleanUpStereoSignature(m, engine).centers.keys()][0]!;
+    const hand = drawnCenterHandedness(m, center);
+    expect(Math.abs(hand ?? 0)).toBe(1);
+    const mirrored = { ...m, atoms: m.atoms.map(a => ({ ...a, x: 600 - a.x })) };
+    expect(drawnCenterHandedness(mirrored, center)).toBe(-hand!);
+    // No wedge or hash starts at the ring carbons: nothing drawn to read there.
+    expect(drawnCenterHandedness(m, m.atoms[3]!.id)).toBeUndefined();
+
+    // The two unwedged neighbors drawn in line through the center: no handedness to read.
+    const index = new Map(m.atoms.map((a, i) => [a.id, i]));
+    const centerAtom = m.atoms[index.get(center)!]!;
+    const plain = m.bonds.filter(b => (b.fromAtomId === center || b.toAtomId === center) && !b.display?.bondStyle)
+      .map(b => b.fromAtomId === center ? b.toAtomId : b.fromAtomId);
+    expect(plain).toHaveLength(2);
+    const [first, second] = plain.map(id => m.atoms[index.get(id)!]!);
+    const reach = Math.hypot(second!.x - centerAtom.x, second!.y - centerAtom.y);
+    const ux = (first!.x - centerAtom.x) / Math.hypot(first!.x - centerAtom.x, first!.y - centerAtom.y);
+    const uy = (first!.y - centerAtom.y) / Math.hypot(first!.x - centerAtom.x, first!.y - centerAtom.y);
+    const shift = { x: centerAtom.x - ux * reach - second!.x, y: centerAtom.y - uy * reach - second!.y };
+    // Move the second neighbor's whole side (the phenyl or the methyl) so bond lengths stay.
+    const side = new Set([second!.id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const b of m.bonds) for (const [a, z] of [[b.fromAtomId, b.toAtomId], [b.toAtomId, b.fromAtomId]] as const) {
+        if (side.has(a) && z !== center && !side.has(z)) { side.add(z); grew = true; }
+      }
+    }
+    const inLine = { ...d, pages: d.pages.map(page => ({ ...page, objects: page.objects.map(o => o.type === "molecule" && o.id === m.id
+      ? { ...o, atoms: o.atoms.map(a => side.has(a.id) ? { ...a, x: a.x + shift.x, y: a.y + shift.y } : a) } : o) })) };
+    expect(drawnCenterHandedness(byId(inLine, m.id), center)).toBe(0);
+    const before = await written(byId(inLine, m.id));
+    const { document, skipped } = guardedCleanUp(inLine, [m.id]);
+    expect(document).toBe(inLine);
+    expect(skipped).toHaveLength(1);
+    expect(await written(byId(committed(inLine, document), m.id))).toBe(before);
+  }, 60000);
 });
 
 // A query bond (order "unknown") makes the perception molfile refuse, so the guard cannot read

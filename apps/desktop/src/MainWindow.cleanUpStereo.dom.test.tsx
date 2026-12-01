@@ -228,4 +228,51 @@ describe("Clean Up 2D stereo guard in the window", () => {
     expect(current()).toEqual(before);
     expect(canUndo()).toBe("false");
   }, 30_000);
+
+  /** Cl/C(F)=C(/Br)I drawn as reported: C(Cl,F)'s two substituents on one side of its double bond. */
+  function disputedAlkene(document: ChemDraftDocument): MoleculeObject {
+    const pasted = molecule(document, "Cl/C(F)=C(/Br)I", 220);
+    const element = (symbol: string) => pasted.atoms.find(a => a.element === symbol)!.id;
+    const bonded = (id: string) => pasted.bonds.flatMap(b => b.fromAtomId === id ? [b.toAtomId] : b.toAtomId === id ? [b.fromAtomId] : []);
+    const [chlorinated] = bonded(element("Cl")), [brominated] = bonded(element("Br"));
+    const at = new Map<string, [number, number]>([[element("Cl"), [268.04, 304.17]], [chlorinated!, [302.34, 311.14]], [element("F"), [282.88, 271.16]],
+      [brominated!, [319.09, 287.93]], [element("Br"), [330.79, 266.39]], [element("I"), [318.77, 330.02]]]);
+    return { ...pasted, id: "alkene", atoms: pasted.atoms.map(a => ({ ...a, x: at.get(a.id)![0], y: at.get(a.id)![1] })) };
+  }
+
+  it("keeps an alkene whose drawing OpenChemLib and Copy As SMILES read differently, naming the double bond", async () => {
+    const document = createEmptyDocument();
+    const alkene = disputedAlkene(document);
+    const carbons = alkene.atoms.flatMap((a, i) => a.element === "C" ? [`C${i + 1}`] : []);
+    document.pages[0]!.objects.push(alkene);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [alkene.id] };
+    await render(document);
+    const before = current();
+
+    await cleanUp();
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(status()).toBe(`Clean Up left C2BrClFI unchanged: it would reverse the E/Z geometry of its ${carbons.join("=")} double bond.`);
+    }, { timeout: 10_000 });
+    expect(current()).toEqual(before);
+    expect(canUndo()).toBe("false");
+  }, 20_000);
+
+  it("names a structure it kept for its layout beside one it cleaned", async () => {
+    const document = createEmptyDocument();
+    const crowded = scuff({ ...molecule(document, "CC(C)(C)c1ccccc1C(C)(C)C", 220), id: "crowded" });
+    const ethanol = scuff({ ...molecule(document, "CCO", 520), id: "ethanol" });
+    document.pages[0]!.objects.push(crowded, ethanol);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [crowded.id, ethanol.id] };
+    await render(document);
+
+    await cleanUp();
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(status()).toBe("Cleaned up selected structures — Clean Up left C14H22 unchanged: tidying it would have put atoms on top of each other or on bonds.");
+    }, { timeout: 10_000 });
+    expect(objects().find(object => object.id === crowded.id)!.atoms).toEqual(crowded.atoms);
+    expect(objects().find(object => object.id === ethanol.id)!.atoms).not.toEqual(ethanol.atoms);
+    expect(canUndo()).toBe("true");
+  }, 20_000);
 });

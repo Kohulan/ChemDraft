@@ -5,18 +5,19 @@
 // carbon. Even in a consistent frame, two ortho chains could pick zigzags that meet on one
 // lattice point. These tests flatten the way the Spin 3D command does (`flattenSpunMolecule`
 // with the app's perceivers), run Clean Up as MainWindow does (with the stereo guard), and
-// check the geometry and what the app writes for the molecule.
+// check the geometry (atoms, bonds and the rendered atom labels) and what the app writes for the
+// molecule.
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { insertSmilesMolecule, moleculeSmiles, nativeSingleBondGraphMetadata, pastedStructureDepictionFromMolfile, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
-import { ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS, evaluateLayoutGeometry } from "@chemdraft/layout-engine";
+import { ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS, evaluateLayoutGeometry, evaluateLayoutQuality, moleculeLayoutLabelBoxes } from "@chemdraft/layout-engine";
 import * as ocl from "@chemdraft/ocl-adapter";
 import { generateSmiles2DMolfile, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import * as w from "./documentWorkflow";
 import { PRESERVE_CHEMISTRY, policyChemistryRefusals } from "./commitChemistryGuard";
-import type { CleanUpStereoRefusal } from "./cleanUpStereoGuard";
+import { cleanUpStereoSkipStatus, type CleanUpSkip } from "./cleanUpStereoGuard";
 import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
@@ -31,9 +32,10 @@ const VIEWS = 12;
 const moleculesOf = (d: ChemDraftDocument) => d.pages[0]!.objects.filter((o): o is MoleculeObject => o.type === "molecule");
 const byId = (d: ChemDraftDocument, id: string) => moleculesOf(d).find(m => m.id === id)!;
 
-async function drawn(smiles: string) {
+/** The desktop SMILES paste, optionally into an existing document. */
+async function drawn(smiles: string, into = w.createPhase4Document("t"), at = { x: 300, y: 300 }) {
   const depiction = pastedStructureDepictionFromMolfile(await generateSmiles2DMolfile(smiles));
-  const d = w.normalizeCommittedDocument(insertSmilesMolecule(w.createPhase4Document("t"), { x: 300, y: 300 }, depiction, smiles, w.SMILES_PASTE_OPTIONS));
+  const d = w.normalizeCommittedDocument(insertSmilesMolecule(into, at, depiction, smiles, w.SMILES_PASTE_OPTIONS));
   return { d, m: moleculesOf(d).at(-1)! };
 }
 /** MainWindow `prepareDocumentCommit` + `commitChemistryRefusal`. */
@@ -47,9 +49,14 @@ async function written(m: MoleculeObject): Promise<string> {
   return `${await moleculeSmiles(m, 0, [] as never, computeStructureIdentifiers)} ${nativeSingleBondGraphMetadata(m.atoms, m.bonds).formula}`;
 }
 /** Clean Up 2D with the stereo guard, as MainWindow runs it. */
-function guardedCleanUp(d: ChemDraftDocument, id: string) {
-  const skipped: { objectId: string; reason: CleanUpStereoRefusal }[] = [];
-  return { document: w.cleanUpNativeMolecules2d(d, [id], { stereoEngine: ocl, skipped }), skipped };
+function guardedCleanUp(d: ChemDraftDocument, id: string | readonly string[]) {
+  const skipped: CleanUpSkip[] = [];
+  return { document: w.cleanUpNativeMolecules2d(d, typeof id === "string" ? [id] : id, { stereoEngine: ocl, skipped }), skipped };
+}
+/** The status line MainWindow shows after a Clean Up (its `cleanedStatus`). */
+function shownStatus(d: ChemDraftDocument, ids: readonly string[], changed: boolean, skipped: readonly CleanUpSkip[]): string {
+  const skip = cleanUpStereoSkipStatus(skipped);
+  return skip && !changed ? skip : w.cleanUpStructureStatus(d, ids, changed, skip ? [skip] : []);
 }
 function geometry(m: MoleculeObject) {
   const index = new Map(m.atoms.map((atom, i) => [atom.id, i]));
@@ -60,14 +67,20 @@ function geometry(m: MoleculeObject) {
     if (!bonded.has(`${i},${j}`)) nearest = Math.min(nearest, Math.hypot(m.atoms[i]!.x - m.atoms[j]!.x, m.atoms[i]!.y - m.atoms[j]!.y));
   }
   const bondLength = nativeDrawingStyleFromObjectStyle(m.style).bondLengthPx;
-  return { nearest, bondLength, crossings: evaluateLayoutGeometry(m.atoms, bonds, bondLength).crossings.length };
+  // The atom labels as the canvas draws them (the layout engine's label geometry).
+  const labels = evaluateLayoutQuality(m.atoms, bonds, bondLength, undefined, undefined, moleculeLayoutLabelBoxes(m));
+  return { nearest, bondLength, crossings: evaluateLayoutGeometry(m.atoms, bonds, bondLength).crossings.length,
+    labelCollisions: [...labels.labelLabelOverlaps.map(([a, b]) => `label ${m.atoms[a]!.id}/${m.atoms[b]!.id}`),
+      ...labels.labelBondOverlaps.map(([a, b]) => `label ${m.atoms[a]!.id} on bond ${m.bonds[b]!.id}`)] };
 }
 /** The threshold: two non-bonded atoms closer than half a bond length read as one point. It is
- *  the layout engine's own contact distance; an ideal hexagonal layout keeps them a full bond apart. */
+ *  the layout engine's own contact distance; an ideal hexagonal layout keeps them a full bond apart.
+ *  No atom label may touch another label or a bond it does not belong to. */
 function expectNoOverlaps(m: MoleculeObject, label: string) {
-  const { nearest, bondLength, crossings } = geometry(m);
+  const { nearest, bondLength, crossings, labelCollisions } = geometry(m);
   expect(nearest, `${label}: nearest non-bonded pair ${nearest.toFixed(1)} px`).toBeGreaterThanOrEqual(ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS * bondLength);
   expect(crossings, `${label}: crossing bonds`).toBe(0);
+  expect(labelCollisions, `${label}: label collisions`).toEqual([]);
 }
 /** Spin 3D flatten as the command commits it, from a fixed-seed conformer and view `k`. */
 async function flattenedViews(smiles: string) {
@@ -145,18 +158,84 @@ describe("crowded ortho groups never come out overlapping", () => {
     }, 120000);
   }
 
+  const KEPT_DI_TERT_BUTYL = "Clean Up left C14H22 unchanged: tidying it would have put atoms on top of each other or on bonds.";
+
   it("keeps nudged 1,2-di-tert-butylbenzene as drawn and says why", async () => {
     const { d: pasted, m } = await drawn("CC(C)(C)c1ccccc1C(C)(C)C");
     const d = scuffed(pasted, m.id);
     const { document, skipped } = guardedCleanUp(d, m.id);
-    expect(skipped).toEqual([]);
+    // The refusal is recorded while laying out; the status does not run the layout again.
+    expect(skipped).toEqual([{ objectId: m.id, reason: "layout", message: KEPT_DI_TERT_BUTYL }]);
     expect(document).toBe(d);
-    expect(w.cleanUpStructureStatus(document, [m.id], false)).toBe(
-      "Clean Up skipped 1 structure: tidying it would have put atoms on top of each other or crossed bonds.");
+    expect(shownStatus(document, [m.id], false, skipped)).toBe(KEPT_DI_TERT_BUTYL);
     // An ordinary molecule that is already clean still says so.
     const benzoic = await drawn("OC(=O)c1ccccc1");
     const tidy = w.cleanUpNativeMolecules2d(benzoic.d, [benzoic.m.id]);
     expect(w.cleanUpStructureStatus(tidy, [benzoic.m.id], false)).toBe("Selected structure already clean");
+  }, 60000);
+
+  it("names the structure it kept even when another selected structure is cleaned", async () => {
+    // Before 1.2.4's fix the refusal was found only by re-running the layout for the status, and
+    // only when nothing changed: with ethanol cleaned the status said just "Cleaned up selected
+    // structures", and the di-tert-butylbenzene left as drawn went unmentioned.
+    const tBu = await drawn("CC(C)(C)c1ccccc1C(C)(C)C");
+    const ethanol = await drawn("CCO", tBu.d, { x: 600, y: 300 });
+    const d = scuffed(scuffed(ethanol.d, tBu.m.id), ethanol.m.id);
+    const ids = [tBu.m.id, ethanol.m.id];
+    const { document, skipped } = guardedCleanUp(d, ids);
+    expect(byId(document, tBu.m.id).atoms).toEqual(byId(d, tBu.m.id).atoms);
+    expect(byId(document, ethanol.m.id).atoms).not.toEqual(byId(d, ethanol.m.id).atoms);
+    expect(skipped).toEqual([{ objectId: tBu.m.id, reason: "layout", message: KEPT_DI_TERT_BUTYL }]);
+    expect(shownStatus(document, ids, true, skipped)).toBe(`Cleaned up selected structures — ${KEPT_DI_TERT_BUTYL}`);
+  }, 60000);
+});
+
+// Clean Up judges a layout by its rendered atom labels too. 2-(2-hydroxypropan-2-yl)benzoic acid,
+// pasted and cleaned with no spin and no nudge: the 1.2.4 reflection search, scoring atoms and
+// bonds only, turned the carbinol OH (a3) and the acid OH (a12) into each other, a layout the
+// 1.2.3 Clean Up never made.
+describe("Clean Up keeps atom labels apart", () => {
+  it("CC(C)(O)c1ccccc1C(=O)O cleans with no label collisions and its chemistry unchanged", async () => {
+    const { d, m } = await drawn("CC(C)(O)c1ccccc1C(=O)O");
+    expect(geometry(m).labelCollisions).toEqual([]);
+    const { document, skipped } = guardedCleanUp(d, m.id);
+    expect(skipped).toEqual([]);
+    expect(document).not.toBe(d);
+    const after = byId(committed(d, document), m.id);
+    expectNoOverlaps(after, "cleaned");
+    expect(await written(after)).toBe(await written(m));
+  }, 60000);
+});
+
+// A chain drawn as a straight line gives the layout no turn to copy. 1.2.4 first took the same
+// turn at every atom, curling 120 carbons into rings of contacts; the reflection search then spent
+// about 4.4 s rescanning every atom and bond pair per trial before refusing, and the status ran it
+// all again. The 1.2.3 Clean Up laid the same chain out contact-free in a few milliseconds.
+describe("a straight 120-carbon chain", () => {
+  it("lays out as a contact-free zigzag well under a second, and its status does not redo the layout", async () => {
+    const pasted = await drawn("C".repeat(120));
+    const d = { ...pasted.d, pages: pasted.d.pages.map(page => ({ ...page, objects: page.objects.map(o => o.type === "molecule" && o.id === pasted.m.id
+      ? { ...o, atoms: o.atoms.map((a, i) => ({ ...a, x: 100 + 26 * i, y: 300 })) } : o) })) };
+    const m = byId(d, pasted.m.id);
+    const started = performance.now();
+    const { document, skipped } = guardedCleanUp(d, m.id);
+    const elapsed = performance.now() - started;
+    expect(skipped).toEqual([]);
+    expect(document).not.toBe(d);
+    // Generous: about 20 ms on an M-series laptop.
+    expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(1000);
+    const after = byId(committed(d, document), m.id);
+    expectNoOverlaps(after, "chain");
+    const position = new Map(after.atoms.map(a => [a.id, a]));
+    for (let i = 1; i < m.atoms.length - 1; i++) {
+      const [p, q, r] = [m.atoms[i - 1]!, m.atoms[i]!, m.atoms[i + 1]!].map(a => position.get(a.id)!);
+      const angle = Math.abs(Math.atan2(p!.y - q!.y, p!.x - q!.x) - Math.atan2(r!.y - q!.y, r!.x - q!.x)) * 180 / Math.PI;
+      // Committed coordinates are rounded to 0.001 px.
+      expect(Math.min(angle, 360 - angle), `bond angle at ${q!.id}`).toBeCloseTo(120, 1);
+    }
+    const statusStarted = performance.now();
+    expect(shownStatus(document, [m.id], true, skipped)).toBe("Cleaned up selected structure");
+    expect(performance.now() - statusStarted).toBeLessThan(250);
   }, 60000);
 });
 

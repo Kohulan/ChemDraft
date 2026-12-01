@@ -514,8 +514,11 @@ describe("Clean Up Selection command", () => {
   it("refuses whole-molecule cleanup when refitting would enclose another molecule", async () => {
     const { document, molecule } = straightChain();
     const cleaned = cleanUpNativeMolecules2d(document, [molecule.id]).pages[0]!.objects[0] as MoleculeObject;
-    const second = cleaned.atoms[1]!, fourth = cleaned.atoms[3]!;
-    const x = (second.x + fourth.x) / 2, y = fourth.y;
+    const second = cleaned.atoms[1]!, third = cleaned.atoms[2]!, fourth = cleaned.atoms[3]!;
+    // Inside the cleaned repeat unit's extent (where the refit bracket goes) but above the drawn
+    // bracket, which spans y 132-148: the top edge of the cleaned zigzag a2-a3-a4.
+    const x = (second.x + fourth.x) / 2, y = Math.min(second.y, third.y, fourth.y);
+    expect(y).toBeLessThan(132);
     document.pages[0]!.objects.push({ ...molecule, id: "spectator", x, y, width: 1, height: 1,
       structure: "C", atoms: [{ ...molecule.atoms[0]!, x, y }], bonds: [] });
     const marked = toggleBracketRepeatUnit(insertNativeBracket(document, { x: 132, y: 132 }, "square", { x: 208, y: 148 }));

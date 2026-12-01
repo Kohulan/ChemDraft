@@ -39,7 +39,7 @@ import { loadDrawingSettings } from "./drawingSettings";
 import { marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
 import type { storedCoordinatesMatchStereo } from "@chemdraft/ocl-adapter";
 import type { DoubleBondStereoReader } from "./interaction/doubleBondStereo";
-import { cleanUpStereoRefusal, cleanUpStereoSignature, type CleanUpStereoRefusal } from "./cleanUpStereoGuard";
+import { cleanUpStereoSignature, cleanUpStereoVerdict, cleanUpStructureName, type CleanUpSkip, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
 import type { StereoEngine } from "./stereoReadout";
 import { nativeDocumentExportWarnings, nativeMoleculeExportWarnings } from "@chemdraft/document-workflow-core";
 import {
@@ -239,7 +239,10 @@ import {
   nativeGroupLabelDisplay,
   representativeMoleculeBondLength,
   resolvePageAnchorPoint,
-  evaluateLayoutGeometry
+  countLayoutDefects,
+  layoutReflectableBranches,
+  untangleLayoutBranches,
+  type LayoutDefects
 } from "@chemdraft/layout-engine";
 import {
   extractRxnMolfileBlocks,
@@ -17076,8 +17079,10 @@ export interface CleanUpStereoGuardOptions {
   /** The app's CIP perceivers. Required whenever a target may carry stereo
    *  (`cleanUpMayChangeStereo`); without it such a target is kept as drawn. */
   stereoEngine?: StereoEngine;
-  /** Receives every molecule the guard kept as drawn, and why. */
-  skipped?: { objectId: string; reason: CleanUpStereoRefusal }[];
+  /** Receives every molecule Clean Up kept as drawn, and why: its stereo, or (polygon-and-tree
+   *  layout only) a layout worse than the drawing. Recorded as the layout runs, so the status never
+   *  has to run it again to explain an unchanged structure. */
+  skipped?: CleanUpSkip[];
 }
 
 /**
@@ -17105,49 +17110,47 @@ export function cleanUpMayChangeStereo(molecule: MoleculeObject): boolean {
     (degree.get(bond.fromAtomId) ?? 0) >= 2 && (degree.get(bond.toAtomId) ?? 0) >= 2);
 }
 
-/**
- * Contacts (two atoms closer than half a bond length, an atom on a bond, overlapping collinear
- * bonds) and crossings of a drawing, measured against its own mean bond length. With `counts`,
- * only contacts touching an atom it accepts are counted.
- */
-function nativeCleanupDefects(
-  molecule: MoleculeObject, counts: (atomIndex: number) => boolean = () => true
-): { contacts: number; crossings: number } {
+/** A drawing's layout defects (`countLayoutDefects`) against its own mean bond length, label
+ *  collisions included. With `counts`, only the contacts and crossings touching an atom it accepts
+ *  are counted, and labels are not measured. */
+function nativeCleanupDefects(molecule: MoleculeObject, counts?: (atomIndex: number) => boolean): LayoutDefects {
   const index = new Map(molecule.atoms.map((atom, i) => [atom.id, i]));
   const bonds = molecule.bonds.flatMap(bond => {
     const from = index.get(bond.fromAtomId), to = index.get(bond.toAtomId);
     return from === undefined || to === undefined || from === to ? [] : [{ from, to }];
   });
-  if (bonds.length === 0) return { contacts: 0, crossings: 0 };
-  const lengths = bonds.map(({ from, to }) => Math.hypot(molecule.atoms[from]!.x - molecule.atoms[to]!.x, molecule.atoms[from]!.y - molecule.atoms[to]!.y));
-  const mean = lengths.reduce((sum, length) => sum + length, 0) / lengths.length;
-  if (!(mean > 0)) return { contacts: Number.POSITIVE_INFINITY, crossings: 0 };
-  const geometry = evaluateLayoutGeometry(molecule.atoms, bonds, mean);
-  const bondCounts = (b: number) => counts(bonds[b]!.from) || counts(bonds[b]!.to);
-  return {
-    contacts: geometry.overlappingAtoms.filter(([i, j]) => counts(i) || counts(j)).length +
-      geometry.atomBondOverlaps.filter(([atom, bond]) => counts(atom) || bondCounts(bond)).length +
-      geometry.collinearBondOverlaps.filter(([a, b]) => bondCounts(a) || bondCounts(b)).length,
-    crossings: geometry.crossings.length
-  };
+  if (bonds.length === 0) return { contacts: 0, crossings: 0, labels: 0 };
+  const mean = bonds.reduce((sum, { from, to }) =>
+    sum + Math.hypot(molecule.atoms[from]!.x - molecule.atoms[to]!.x, molecule.atoms[from]!.y - molecule.atoms[to]!.y), 0) / bonds.length;
+  return countLayoutDefects(molecule.atoms, bonds, mean, counts ? { counts } : { labelBoxes: moleculeLayoutLabelBoxes(molecule) });
 }
 
-/** Clean Up never commits a layout that puts an atom it moved on top of another atom or a bond,
- *  nor one that crosses more bonds than the drawing did. Components the polygon-and-tree pass
- *  leaves as drawn (fused ring systems) keep whatever contacts the drawing had. */
-function cleanUpLayoutWorseThanDrawing(drawn: MoleculeObject, cleaned: MoleculeObject): boolean {
+/**
+ * Why Clean Up must keep `drawn` rather than commit `cleaned`, as a status sentence; undefined
+ * when the layout may land. Clean Up never commits a layout that puts an atom it moved on top of
+ * another atom or a bond, nor one that crosses more bonds, or runs more atom labels into each
+ * other or into bonds, than the drawing did. Components the polygon-and-tree pass leaves as drawn
+ * (fused ring systems) keep whatever contacts the drawing had.
+ */
+function cleanUpLayoutRefusal(drawn: MoleculeObject, cleaned: MoleculeObject): string | undefined {
   const moved = (i: number) => {
     const before = drawn.atoms[i], after = cleaned.atoms[i];
     return !before || !after || Math.abs(before.x - after.x) > 0.001 || Math.abs(before.y - after.y) > 0.001;
   };
-  return nativeCleanupDefects(cleaned, moved).contacts > 0 ||
-    nativeCleanupDefects(cleaned).crossings > nativeCleanupDefects(drawn).crossings;
+  const was = nativeCleanupDefects(drawn), now = nativeCleanupDefects(cleaned);
+  const harms = [
+    nativeCleanupDefects(cleaned, moved).contacts > 0 ? "put atoms on top of each other or on bonds" : undefined,
+    now.labels > was.labels ? "run atom labels into each other or into bonds" : undefined,
+    now.crossings > was.crossings ? "crossed bonds" : undefined
+  ].filter((harm): harm is string => harm !== undefined);
+  if (harms.length === 0) return undefined;
+  const listed = harms.length === 1 ? harms[0] : `${harms.slice(0, -1).join(", ")} and ${harms.at(-1)}`;
+  return `Clean Up left ${cleanUpStructureName(drawn)} unchanged: tidying it would have ${listed}.`;
 }
 
-/** True when Clean Up 2D keeps this molecule as drawn because its layout would be worse. */
-function cleanUpLayoutWouldBeWorse(molecule: MoleculeObject): boolean {
-  return molecule.atoms.length > 1 && molecule.bonds.length > 0 &&
-    cleanUpLayoutWorseThanDrawing(molecule, cleanUpNativeMoleculeGeometry2d(molecule));
+/** A stereo verdict as the record Clean Up keeps for the status line. */
+function cleanUpStereoSkip(objectId: string, verdict: CleanUpStereoVerdict): CleanUpSkip {
+  return verdict.message ? { objectId, reason: verdict.reason, message: verdict.message } : { objectId, reason: verdict.reason };
 }
 
 function coincidentNativeAtomIds(molecule: MoleculeObject): [string, string][] {
@@ -17187,21 +17190,24 @@ export function cleanUpNativeMolecules2d(
       return [];
     }
     // Do no harm: a layout that would leave atoms on top of each other (or on bonds), or cross
-    // more bonds than the drawing already does, is not committed. The untangle pass
-    // normally prevents this; the check catches what it cannot (crowded ortho groups such as
-    // two tert-butyls, very large components). `cleanUpStructureStatus` reports the skip.
-    if (cleanUpLayoutWorseThanDrawing(molecule, cleaned)) {
+    // more bonds or collide more atom labels than the drawing already does, is not committed.
+    // The untangle pass normally prevents this; the check catches what it cannot (crowded ortho
+    // groups such as two tert-butyls, very large components). The refusal is recorded here, as
+    // it happens, so the status names it even when another selected structure was cleaned.
+    const layoutRefusal = cleanUpLayoutRefusal(molecule, cleaned);
+    if (layoutRefusal) {
+      stereoGuard?.skipped?.push({ objectId: molecule.id, reason: "layout", message: layoutRefusal });
       return [];
     }
     // The polygon-and-tree layout keeps wedges but not ring winding, so it can hand back another
     // stereoisomer. With a guard, a molecule whose CIP reading would change keeps its exact
     // drawing (1.2.4 stopgap). Without one (unit tests of pure geometry) behave as before.
     if (stereoGuard && cleanUpMayChangeStereo(molecule)) {
-      const reason = stereoGuard.stereoEngine
-        ? cleanUpStereoRefusal(molecule, cleaned, stereoGuard.stereoEngine, coincidentNativeAtomIds)
-        : "unchecked";
-      if (reason) {
-        stereoGuard.skipped?.push({ objectId: molecule.id, reason });
+      const verdict: CleanUpStereoVerdict | undefined = stereoGuard.stereoEngine
+        ? cleanUpStereoVerdict(molecule, cleaned, stereoGuard.stereoEngine, coincidentNativeAtomIds)
+        : { reason: "unchecked" };
+      if (verdict) {
+        stereoGuard.skipped?.push(cleanUpStereoSkip(molecule.id, verdict));
         return [];
       }
     }
@@ -17331,16 +17337,10 @@ export function cleanUpStructureStatus(
   const overlap = defective?.overlappingAtoms.length ? "overlapping atoms"
     : defective?.atomBondOverlaps.length ? "atoms overlapping bonds"
     : defective?.collinearBondOverlaps.length ? "overlapping bonds" : "overlapping atom labels";
-  // Nothing changed because the polygon-and-tree layout would have been worse than the drawing
-  // (the do-no-harm check in cleanUpNativeMolecules2d): say so, in the stereo guard's words.
-  const kept = changed ? 0 : objectIds.filter(id => {
-    const molecule = findMoleculeObject(document, id);
-    return molecule !== undefined && isEditableNativeMoleculeGraph(molecule) && cleanUpLayoutWouldBeWorse(molecule);
-  }).length;
-  const keptLabel = `${kept} ${kept === 1 ? "structure" : "structures"}`;
-  const status = changed ? `Cleaned up selected ${label}` : kept > 0
-    ? `Clean Up skipped ${keptLabel}: tidying ${kept === 1 ? "it" : "them"} would have put atoms on top of each other or crossed bonds.`
-    : defective
+  // A structure Clean Up kept as drawn (stereo, or a layout worse than the drawing) is named by
+  // the refusals it recorded while laying out (`cleanUpStereoSkipStatus`), passed in `warnings`
+  // by the caller; the layout is never run again here.
+  const status = changed ? `Cleaned up selected ${label}` : defective
     ? `Clean Up couldn't fix the selected ${label}: the drawing still has ${overlap}.`
     : `Selected ${label} already clean`;
   const details = [...new Set(warnings)].filter(warning => warning !== status);
@@ -17530,25 +17530,25 @@ export async function prepareGuardedCleanUpEngineRelayout(
   if (!molecule || !cleanUpMayChangeStereo(molecule)) {
     return prepareNativeMoleculeEngineRelayout(document, objectId, relayout, loadAlternates, options);
   }
-  const keepDrawn = (reason: CleanUpStereoRefusal) => {
-    stereoGuard.skipped?.push({ objectId, reason });
+  const keepDrawn = (verdict: CleanUpStereoVerdict) => {
+    stereoGuard.skipped?.push(cleanUpStereoSkip(objectId, verdict));
     return document;
   };
   const engine = stereoGuard.stereoEngine;
-  if (!engine) return keepDrawn("unchecked");
+  if (!engine) return keepDrawn({ reason: "unchecked" });
   // Read first: an unreadable drawing would otherwise reach the engine's own read-back, which
   // throws and fails the whole command instead of skipping this one molecule.
   try {
     cleanUpStereoSignature(molecule, engine);
   } catch {
-    return keepDrawn("unchecked");
+    return keepDrawn({ reason: "unchecked" });
   }
   // A discarded layout's warnings describe a drawing that never lands.
   const warnings: string[] = [];
   const next = await prepareNativeMoleculeEngineRelayout(document, objectId, relayout, loadAlternates, { ...options, warnings });
   const after = next === document ? undefined : findMoleculeObject(next, objectId);
-  const reason = after ? cleanUpStereoRefusal(molecule, after, engine, coincidentNativeAtomIds) : undefined;
-  if (reason) return keepDrawn(reason);
+  const verdict = after ? cleanUpStereoVerdict(molecule, after, engine, coincidentNativeAtomIds) : undefined;
+  if (verdict) return keepDrawn(verdict);
   options.warnings?.push(...warnings);
   return next;
 }
@@ -21010,6 +21010,8 @@ function cleanUpNativeMoleculeGeometry2d(molecule: MoleculeObject): MoleculeObje
   // to the molecule STYLE's bond length — the one standard the engine route also uses — so a
   // molecule in a style with a longer or shorter bond comes out at that length, not the default.
   const styleScale = nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx / nativeBondLength;
+  // Kekulé orders for label planning, resolved once (only when a search needs labels).
+  let resolution: ReturnType<typeof nativeBondOrderResolution> | undefined;
 
   nativeComponents(molecule.atoms, adjacency).forEach((componentIds) => {
     const componentAtomSet = new Set(componentIds);
@@ -21032,7 +21034,8 @@ function cleanUpNativeMoleculeGeometry2d(molecule: MoleculeObject): MoleculeObje
       atomById,
       adjacency,
       bondByAtomPair
-    }), componentIds, componentBonds);
+    }), componentIds, componentBonds, cleanupComponentLabelBoxes(molecule, componentIds, styleScale, () => resolution ??=
+      nativeBondOrderResolution(molecule.atoms, molecule.bonds)));
     const layoutCenter = averagePagePoint([...layout.values()]);
 
     layout.forEach((point, atomId) => {
@@ -21069,104 +21072,70 @@ function cleanUpNativeMoleculeGeometry2d(molecule: MoleculeObject): MoleculeObje
   return { ...cleaned, bonds: reconcileRingDoubleBondSides(molecule, cleaned, undefined, { repairStationaryOffsets: true }) };
 }
 
-/** One atom-atom or atom-on-bond contact outweighs any number of crossings a molecule could have. */
-const CLEANUP_UNTANGLE_CONTACT_WEIGHT = 1000;
-const CLEANUP_UNTANGLE_MAX_PASSES = 24;
-/** Larger components skip the search (it is quadratic per trial); the do-no-harm check in
- *  `cleanUpNativeMolecules2d` still keeps such a molecule as drawn if its layout has contacts. */
-const CLEANUP_UNTANGLE_MAX_ATOMS = 120;
-
-function cleanupLayoutDefects(points: readonly PagePoint[], bonds: readonly { from: number; to: number }[], bondLength: number) {
-  const geometry = evaluateLayoutGeometry(points, bonds, bondLength);
-  return {
-    contacts: geometry.overlappingAtoms.length + geometry.atomBondOverlaps.length + geometry.collinearBondOverlaps.length,
-    crossings: geometry.crossings.length
-  };
-}
-
-function cleanupLayoutDefectScore(points: readonly PagePoint[], bonds: readonly { from: number; to: number }[], bondLength: number): number {
-  const { contacts, crossings } = cleanupLayoutDefects(points, bonds, bondLength);
-  return contacts * CLEANUP_UNTANGLE_CONTACT_WEIGHT + crossings;
-}
+/** Larger components skip the reflection search; the do-no-harm check in
+ *  `cleanUpNativeMolecules2d` still keeps such a molecule as drawn if its layout has defects. */
+const CLEANUP_UNTANGLE_MAX_ATOMS = 400;
 
 /**
  * The polygon-and-tree layout picks each chain's zigzag from the drawing one atom at a time,
  * without looking at the rest of the molecule, so two chains (aspirin's ortho ester and acid)
- * can land on the same lattice point or cross. When that happens, reflect whole branches about
- * the bond that carries them, so every bond length and angle stays ideal, keeping at each pass
- * the reflection that removes the most contacts (two atoms closer than half a bond length, the
- * layout engine's ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS, or an atom on a bond) and then
- * crossings, until none helps. A reflection never moves the neighbors of a wedged or hashed
- * stereocenter and never pivots on a double bond, so it cannot change R/S or E/Z. A layout with
- * no contacts and no crossings is returned untouched.
+ * can land on the same lattice point, cross, or run their atom labels into each other. When that
+ * happens, reflect whole branches about the bond that carries them (`untangleLayoutBranches`), so
+ * every bond length and angle stays ideal. A reflection never moves a wedged or hashed
+ * stereocenter or its neighbors, and never pivots on a double bond, so it cannot change R/S or
+ * E/Z. A layout with no defects is returned untouched.
  */
 function untangleNativeCleanupLayout(
   layout: ReadonlyMap<string, PagePoint>,
   componentIds: readonly string[],
-  componentBonds: readonly MoleculeBond[]
+  componentBonds: readonly MoleculeBond[],
+  labelBoxes: (points: readonly PagePoint[], atoms: readonly number[]) => readonly LayoutLabelBox[]
 ): ReadonlyMap<string, PagePoint> {
   if (componentIds.length < 4 || componentIds.length > CLEANUP_UNTANGLE_MAX_ATOMS ||
     componentIds.some(id => !layout.has(id))) return layout;
   const index = new Map(componentIds.map((id, i) => [id, i]));
   const bonds = componentBonds.map(bond => ({ from: index.get(bond.fromAtomId)!, to: index.get(bond.toAtomId)! }));
-  let points = componentIds.map(id => layout.get(id)!);
-  let best = cleanupLayoutDefectScore(points, bonds, nativeBondLength);
-  if (best === 0) return layout;
-
-  const neighbors = componentIds.map(() => [] as { atom: number; bond: number }[]);
-  bonds.forEach((bond, b) => {
-    neighbors[bond.from]!.push({ atom: bond.to, bond: b });
-    neighbors[bond.to]!.push({ atom: bond.from, bond: b });
-  });
   const stereocenters = new Set(componentBonds.flatMap(bond =>
     bond.display?.bondStyle === "wedge" || bond.display?.bondStyle === "hashed" ? [index.get(bond.fromAtomId)!] : []));
-  const flips: { pivot: number; hinge: number; side: number[] }[] = [];
-  componentBonds.forEach((bond, b) => {
-    if (bond.order === "double") return;
-    const { from, to } = bonds[b]!;
-    const reach = new Set([to]);
-    const queue = [to];
-    for (let i = 0; i < queue.length; i++) {
-      for (const edge of neighbors[queue[i]!]!) {
-        if (edge.bond === b || reach.has(edge.atom)) continue;
-        reach.add(edge.atom);
-        queue.push(edge.atom);
-      }
-    }
-    if (reach.has(from)) return; // a ring bond
-    const isTree = (side: ReadonlySet<number>) =>
-      bonds.filter(other => side.has(other.from) && side.has(other.to)).length === side.size - 1;
-    const other = new Set(componentIds.map((_, i) => i).filter(i => !reach.has(i)));
-    // Reflect the acyclic side (the ring stays put); between two chains, the shorter one.
-    const toSide = isTree(reach) && (!isTree(other) || reach.size <= other.size);
-    const side = toSide ? reach : other;
-    if (side.size < 2 || [...side].some(atom => stereocenters.has(atom))) return;
-    flips.push({ pivot: toSide ? from : to, hinge: toSide ? to : from, side: [...side] });
+  const branches = layoutReflectableBranches(componentIds.length, bonds, {
+    fixedBond: bond => componentBonds[bond]!.order === "double",
+    fixedAtom: atom => stereocenters.has(atom)
   });
+  const points = componentIds.map(id => layout.get(id)!);
+  const untangled = untangleLayoutBranches(points, bonds, nativeBondLength, branches, { labelBoxes });
+  return untangled === points ? layout : new Map(componentIds.map((id, i) => [id, untangled[i]!]));
+}
 
-  for (let pass = 0; pass < CLEANUP_UNTANGLE_MAX_PASSES && best > 0; pass++) {
-    let improved: PagePoint[] | undefined;
-    for (const flip of flips) {
-      const a = points[flip.pivot]!, h = points[flip.hinge]!;
-      const length = Math.hypot(h.x - a.x, h.y - a.y);
-      if (length === 0) continue;
-      const dx = (h.x - a.x) / length, dy = (h.y - a.y) / length;
-      const candidate = [...points];
-      for (const atom of flip.side) {
-        const p = points[atom]!;
-        const along = (p.x - a.x) * dx + (p.y - a.y) * dy;
-        candidate[atom] = { x: 2 * (a.x + along * dx) - p.x, y: 2 * (a.y + along * dy) - p.y };
-      }
-      const score = cleanupLayoutDefectScore(candidate, bonds, nativeBondLength);
-      if (score < best) {
-        best = score;
-        improved = candidate;
-      }
-    }
-    if (!improved) break;
-    points = improved;
-  }
-  return new Map(componentIds.map((id, i) => [id, points[i]!]));
+/**
+ * Label boxes for a component laid out at the default bond length, as `untangleLayoutBranches`
+ * asks for them: the molecule is placed at the style's size (the size its labels are drawn at),
+ * the layout engine plans the requested atoms' labels, and the boxes come back in layout units.
+ */
+function cleanupComponentLabelBoxes(
+  molecule: MoleculeObject,
+  componentIds: readonly string[],
+  styleScale: number,
+  resolution: () => ReturnType<typeof nativeBondOrderResolution>
+): (points: readonly PagePoint[], atoms: readonly number[]) => readonly LayoutLabelBox[] {
+  const local = new Map(componentIds.map((id, i) => [id, i]));
+  const style = flatNativeMoleculeStyle(molecule);
+  return (points, atoms) => {
+    const placed: MoleculeObject = {
+      ...molecule,
+      style,
+      atoms: molecule.atoms.map(({ z: _z, ...atom }) => {
+        const i = local.get(atom.id);
+        return i === undefined ? atom : { ...atom, x: points[i]!.x * styleScale, y: points[i]!.y * styleScale };
+      })
+    };
+    const atomIds = new Set(atoms.map(i => componentIds[i]!));
+    return moleculeLayoutLabelBoxes(placed, { resolution: resolution(), atomIds }).flatMap(box => {
+      const i = local.get(molecule.atoms[box.atom]!.id);
+      return i === undefined ? [] : [{
+        atom: i, x: box.x / styleScale, y: box.y / styleScale, width: box.width / styleScale, height: box.height / styleScale
+      }];
+    });
+  };
 }
 
 function cleanUpNativeMoleculeComponent2d(input: {
@@ -21250,6 +21219,8 @@ function layoutNativeCleanupSubtree(input: {
   atomId: string;
   parentAtomId: string;
   directionAngle: number;
+  /** The turn, in radians, the bond into this atom made at its parent; undefined at a root or ring. */
+  incomingTurn?: number;
   componentAtomSet: ReadonlySet<string>;
   atomById: ReadonlyMap<string, MoleculeAtom>;
   adjacency: ReadonlyMap<string, readonly string[]>;
@@ -21285,15 +21256,18 @@ function layoutNativeCleanupSubtree(input: {
     childIds,
     input.atomById,
     input.bondByAtomPair,
-    input.directionAngle + Math.PI
+    input.directionAngle + Math.PI,
+    input.incomingTurn
   );
 
   childIds.forEach((childId, index) => {
+    const directionAngle = childAngles[index] ?? input.directionAngle;
     layoutNativeCleanupSubtree({
       ...input,
       atomId: childId,
       parentAtomId: input.atomId,
-      directionAngle: childAngles[index] ?? input.directionAngle
+      directionAngle,
+      incomingTurn: signedAngleBetween(directionAngle, input.directionAngle)
     });
   });
 }
@@ -21404,7 +21378,8 @@ function cleanupChildAngles(
   childIds: readonly string[],
   atomById: ReadonlyMap<string, MoleculeAtom>,
   bondByAtomPair: ReadonlyMap<string, MoleculeBond>,
-  placedIncomingAngle: number
+  placedIncomingAngle: number,
+  incomingTurn?: number
 ): readonly number[] {
   if (childIds.length === 0) {
     return [];
@@ -21430,7 +21405,18 @@ function cleanupChildAngles(
     const candidates = idealAngle === Math.PI
       ? [incomingAngle + Math.PI]
       : [incomingAngle + idealAngle, incomingAngle - idealAngle];
-    return [chooseCandidateAngle(drawnAngle(childIds[0]), candidates)];
+    const drawn = drawnAngle(childIds[0]);
+    // A chain drawn straight through this atom prefers neither turn. Picking the first every time
+    // curled a straight chain into a ring of contacts; zigzag instead, turning against the turn
+    // into this atom.
+    if (candidates.length === 2 && drawn !== undefined && incomingTurn !== undefined &&
+      Math.abs(incomingTurn) > CLEANUP_STRAIGHT_TOLERANCE_RADIANS &&
+      // A bend of d off straight puts the drawn bond 2d nearer one candidate than the other.
+      Math.abs(angularDistance(candidates[0]!, drawn) - angularDistance(candidates[1]!, drawn)) < 2 * CLEANUP_STRAIGHT_TOLERANCE_RADIANS) {
+      const forward = incomingAngle + Math.PI;
+      return [candidates.find(candidate => Math.sign(signedAngleBetween(candidate, forward)) === -Math.sign(incomingTurn)) ?? candidates[0]!];
+    }
+    return [chooseCandidateAngle(drawn, candidates)];
   }
 
   if (childIds.length === 2 && idealAngle !== Math.PI) {
@@ -21441,6 +21427,14 @@ function cleanupChildAngles(
   const forwardAngle = incomingAngle + Math.PI;
   const candidates = branchAnglesAroundPreferred(forwardAngle, childIds.length);
   return assignAnglesToNeighbors({ atomId, neighborIds: childIds, candidateAngles: candidates, atomById, frameTurn });
+}
+
+/** A drawn chain bent by less than this (either way, in radians) counts as straight. */
+const CLEANUP_STRAIGHT_TOLERANCE_RADIANS = Math.PI / 180;
+
+/** `angle` minus `from`, wrapped into (-pi, pi]. */
+function signedAngleBetween(angle: number, from: number): number {
+  return Math.atan2(Math.sin(angle - from), Math.cos(angle - from));
 }
 
 function orderedCleanupNeighbors(input: {
