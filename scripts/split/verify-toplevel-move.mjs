@@ -62,6 +62,30 @@ function loadTypeScript(dir) {
 // ---------------------------------------------------------------------------------------------
 // Reading a side
 
+// Preserve the original bytes when UTF-8 decoding is lossy, while keeping the corpus a map of text.
+const originalBytes = new WeakMap();
+
+function storeFile(files, file, bytes) {
+  const text = bytes.toString("utf8");
+  files.set(file, text);
+  if (inSplitFolder(file) && text.includes("\uFFFD") && !bytes.equals(Buffer.from(text))) {
+    if (!originalBytes.has(files)) originalBytes.set(files, new Map());
+    originalBytes.get(files).set(file, { text, bytes });
+  }
+}
+
+function sameFile(baseFiles, headFiles, file) {
+  const text = baseFiles.get(file);
+  if (!headFiles.has(file) || headFiles.get(file) !== text) return false;
+  const bytesFor = files => {
+    const original = originalBytes.get(files)?.get(file);
+    return original && original.text === text ? original.bytes : undefined;
+  };
+  const before = bytesFor(baseFiles), after = bytesFor(headFiles);
+  if (!before || !after) return before === after;
+  return before.equals(after);
+}
+
 /**
  * MainWindow.tsx and every regular file under the split folder, as Map<repo path with "/", text>.
  * `{ ref }` reads a commit, `{ root }` a directory, `{ workingTree: true }` the current directory
@@ -88,7 +112,7 @@ function readDisk(root) {
   };
   const read = (repoPath) => {
     try {
-      return readFileSync(absolute(repoPath), "utf8");
+      return readFileSync(absolute(repoPath));
     } catch (error) {
       throw new InputError(`cannot read ${repoPath} under ${root}: ${error?.message ?? error}`);
     }
@@ -96,7 +120,7 @@ function readDisk(root) {
   const main = stat(absolute(MAIN));
   if (!main) throw new InputError(`${MAIN} missing under ${root}`);
   if (!main.isFile()) throw new InputError(`${MAIN} under ${root} is not a regular file`);
-  files.set(MAIN, read(MAIN));
+  storeFile(files, MAIN, read(MAIN));
   const walk = folder => {
     let names;
     try {
@@ -108,7 +132,7 @@ function readDisk(root) {
       const child = `${folder}/${name}`;
       const info = stat(absolute(child));
       if (info?.isDirectory()) walk(child);
-      else if (info?.isFile()) files.set(child, read(child));
+      else if (info?.isFile()) storeFile(files, child, read(child));
       else throw new InputError(`${child} under ${root} is not a regular file or folder`);
     }
   };
@@ -122,9 +146,9 @@ function readDisk(root) {
 
 function readRef(ref, cwd) {
   if (!ref || ref.startsWith("-")) throw new InputError(`not a git ref: "${ref}"`);
-  const git = (args, what) => {
+  const git = (args, what, encoding = "utf8") => {
     try {
-      return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
+      return execFileSync("git", args, { cwd, encoding, maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "pipe"] });
     } catch (error) {
       throw new InputError(`${what}: git ${args.join(" ")} failed: ${firstLine(error?.stderr) || firstLine(error?.message)}`);
     }
@@ -147,7 +171,7 @@ function readRef(ref, cwd) {
   if (!entries.some(([file]) => file === MAIN)) throw new InputError(`${MAIN} missing at ${ref}`);
   const files = new Map();
   for (const [file, object] of entries.sort((a, b) => mainFirst(a[0], b[0]))) {
-    files.set(file, git(["cat-file", "blob", object], `cannot read ${file} at ${ref}`));
+    storeFile(files, file, git(["cat-file", "blob", object], `cannot read ${file} at ${ref}`, "buffer"));
   }
   return files;
 }
@@ -775,6 +799,11 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
     if (was.file !== now.file) {
       if (was.file !== MAIN) fail(`moved out of a split file: ${key} (${was.file} -> ${now.file})`);
       moved.push({ key, from: was.file, to: now.file, lines: now.lines });
+      if (ts.isVariableStatement(was.node) && (was.node.declarationList.flags & ts.NodeFlags.Using)) {
+        const flags = was.node.declarationList.flags;
+        const keyword = (flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing ? "await using" : "using";
+        fail(`cannot move top-level ${keyword} declaration because its disposal timing would change: ${key} (${was.file} -> ${now.file})`);
+      }
       if (was.unsafeImportMeta) fail(`moved declaration uses import.meta other than import.meta.env: ${key} (${was.file} -> ${now.file})`);
       if (was.computedImport) fail(`moved declaration uses a computed dynamic import: ${key} (${was.file} -> ${now.file})`);
     }
@@ -786,9 +815,9 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   if (b.decls.get("value:MainWindow")?.file !== MAIN || h.decls.get("value:MainWindow")?.file !== MAIN) {
     fail(`value:MainWindow must stay in ${MAIN}`);
   }
-  const baseSplit = [...base.sources.keys()].filter(file => file !== MAIN);
+  const baseSplit = [...baseFiles.keys()].filter(inSplitFolder).sort(compare);
   for (const file of baseSplit) {
-    if (headFiles.get(file) !== baseFiles.get(file)) fail(`${file}: existing split source changed`);
+    if (!sameFile(baseFiles, headFiles, file)) fail(`${file}: existing split source changed`);
   }
   for (const file of head.sources.keys()) {
     if (file === MAIN || base.sources.has(file)) continue;

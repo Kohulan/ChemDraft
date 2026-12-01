@@ -278,6 +278,31 @@ describe("verify-toplevel-move: each kind of non-move fails", () => {
     expect(result.errors).toEqual([`${GLYPHS}: existing split source changed`]);
   });
 
+  it("freezes existing JSON files imported from the split folder", () => {
+    const file = `${SPLIT_DIR}/data.json`;
+    const source = 'export function MainWindow() { return import("./documentWindow/data.json"); }';
+    const base: Tree = new Map([[MAIN, source], [file, '{"value":1}\n']]);
+    const changed = withFile(base, file, '{"value":2}\n');
+    const deleted: Tree = new Map([[MAIN, source]]);
+    expect(verify(base, new Map(base)).errors).toEqual([]);
+    for (const head of [changed, deleted]) {
+      expect(verify(base, head).errors).toContain(`${file}: existing split source changed`);
+    }
+  });
+
+  it("detects changes to split files whose bytes decode to the same text", () => {
+    const file = `${SPLIT_DIR}/data.bin`;
+    const base = allocate(), head = allocate();
+    const tree: Tree = new Map([[MAIN, "export function MainWindow() {}"], [file, ""]]);
+    writeTree(base, tree);
+    writeTree(head, tree);
+    writeFileSync(path.join(base, file), Buffer.from([0x80]));
+    writeFileSync(path.join(head, file), Buffer.from([0x81]));
+    const before = readCorpus({ root: base }), after = readCorpus({ root: head });
+    expect(before.get(file)).toBe(after.get(file));
+    expect(verify(before, after).errors).toEqual([`${file}: existing split source changed`]);
+  });
+
   it("MainWindow itself may not move, even intact and re-exported", () => {
     const component = "export function MainWindow() { return null; }";
     const base: Tree = new Map([[MAIN, `import { useState } from "react";\n\nexport function useNothing() {\n  return useState(0);\n}\n\n${component}\n`]]);
@@ -521,6 +546,15 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
     const head = withFile(main(LEAF_IMPORT, first, LEAF_EXPORT), LEAF, join(leaf, LEAF_EXPORT));
     expect(verify(main(first, leaf, LEAF_EXPORT), head).errors).toContain(
       "module evaluation order changed: was value:first, is value:leaf"
+    );
+  });
+
+  it.each(["using", "await using"])("rejects moving top-level %s even in evaluation order", keyword => {
+    const resource = `${keyword} resource = { [Symbol.dispose]() {} };`;
+    const leaf = "export function leaf() { return resource; }";
+    const head = withFile(main(LEAF_IMPORT, LEAF_EXPORT), LEAF, join(resource, leaf));
+    expect(verify(main(resource, leaf), head).errors).toContain(
+      `cannot move top-level ${keyword} declaration because its disposal timing would change: value:resource (${MAIN} -> ${LEAF})`
     );
   });
 
