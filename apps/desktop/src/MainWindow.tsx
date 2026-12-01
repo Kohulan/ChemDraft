@@ -10659,6 +10659,11 @@ export function MainWindow({
     finishActiveNativeTextEdit();
     let nextHistory: DocumentHistory | undefined;
     let undoLabel: string | undefined;
+    // A held drag shows its preview frame in place of the present entry, and that frame was never
+    // committed. Put the entry back first (as Escape does), so the preview never reaches the redo
+    // stack; the navigation below then disarms the drag, and its release commits nothing.
+    const liveDrag = snapshotDragRefs.find(ref => ref.current)?.current;
+    if (liveDrag) replacePresentDocument(liveDrag.startDocument);
     installDocumentHistory((history) => {
       const recordedAfter = assistantRecordedAfterRef.current.get(history.present);
       const currentHistory = { ...history,
@@ -10719,7 +10724,7 @@ export function MainWindow({
           : "Redid document change"
     );
   }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, cancelSpin3dSession, finishActiveNativeTextEdit, installDocumentHistory,
-    openSpin3dViewCanceledStatus]);
+    openSpin3dViewCanceledStatus, replacePresentDocument, snapshotDragRefs]);
 
   const cancelDocumentTabSessions = useCallback(() => {
     // Settle chooser edits before choosing a rollback snapshot. Otherwise the
@@ -11399,7 +11404,7 @@ export function MainWindow({
     const snapshot = documentTabSnapshotsRef.current.get(tabId);
     if (!snapshot) throw new Error("The originating drawing is unavailable.");
     const present = normalizeCommittedDocument(setDocumentCustomPageSize(snapshot.history.present, size));
-    documentUndoLabelsRef.current.set(present, "Set Custom Page Size");
+    claimDocumentUndoLabel(present, "Set Custom Page Size");
     for (const listener of assistantUserEditListenersRef.current) listener(tabId);
     documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
       history: { past: boundedHistoryPast([...snapshot.history.past, snapshot.history.present], present), present, future: [] },
@@ -11439,7 +11444,7 @@ export function MainWindow({
     const refusal = commitChemistryRefusal(source, result.document, present,
       selectionTransformChemistry("adjust arrangement spacing", result.independentlyMovedMarkIds));
     if (refusal) throw new Error(refusal);
-    documentUndoLabelsRef.current.set(present, chargeAssociationUndoLabel(source, present, "Adjust arrangement spacing"));
+    claimDocumentUndoLabel(present, chargeAssociationUndoLabel(source, present, "Adjust arrangement spacing"));
     for (const listener of assistantUserEditListenersRef.current) listener(tabId);
     documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
       history: { past: boundedHistoryPast([...snapshot.history.past, source], present), present, future: [] },
@@ -11491,7 +11496,7 @@ export function MainWindow({
       setStatus(result.status);
     } else if (snapshot) {
       const present = normalizeCommittedDocument(result.document);
-      documentUndoLabelsRef.current.set(present, result.label);
+      claimDocumentUndoLabel(present, result.label);
       for (const listener of assistantUserEditListenersRef.current) listener(tabId);
       documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
         history: { past: boundedHistoryPast([...snapshot.history.past, source], present), present, future: [] },
@@ -11520,7 +11525,7 @@ export function MainWindow({
     if (next === current) return;
     const snapshot = documentTabSnapshotsRef.current.get(tabId)!;
     const present = normalizeCommittedDocument(next);
-    documentUndoLabelsRef.current.set(present, "Edit reaction conditions");
+    claimDocumentUndoLabel(present, "Edit reaction conditions");
     for (const listener of assistantUserEditListenersRef.current) listener(tabId);
     documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
       history: { past: boundedHistoryPast([...snapshot.history.past, current], present), present, future: [] },
@@ -17348,12 +17353,35 @@ export function MainWindow({
       ? applyNativeTemplatePlacementPlan(currentDocument, plan)
       : currentDocument;
     const changed = nextDocument !== currentDocument;
+    // An atom placement shares the clicked atom with the new ring. That is spiro only when the atom
+    // already sat on a ring (two of its neighbours still meet without it); on a chain the ring is
+    // simply attached (C-00 review).
+    const attachedRingUndoLabel = () => {
+      const molecule = target?.kind === "atom" ? findDocumentObject(currentDocument, target.objectId) : undefined;
+      if (molecule?.type !== "molecule" || target?.kind !== "atom") return "Attach Ring";
+      const neighbours = (atomId: string) => molecule.bonds.flatMap(bond => bond.fromAtomId === atomId ? [bond.toAtomId]
+        : bond.toAtomId === atomId ? [bond.fromAtomId] : []);
+      const starts = neighbours(target.atomId);
+      const onRing = starts.some((start, index) => {
+        const seen = new Set([target.atomId, start]);
+        for (const queue = [start]; queue.length > 0;) {
+          for (const next of neighbours(queue.pop()!)) {
+            if (seen.has(next)) continue;
+            if (starts.indexOf(next) > index) return true;
+            seen.add(next);
+            queue.push(next);
+          }
+        }
+        return false;
+      });
+      return onRing ? "Add Spiro Ring" : "Attach Ring";
+    };
     if (changed) {
       commitDocumentChangeWithPageFit(
         nextDocument,
         plan?.fallbackReason ? `Placed ${nativeTemplateStatusLabel(templateId)} separately`
           // Each placement names its own action, never the entry before it (C-00).
-          : plan?.kind === "standalone" ? "Add Ring" : plan?.kind === "attach-atom" ? "Add Spiro Ring" : "Fuse Ring",
+          : plan?.kind === "standalone" ? "Add Ring" : plan?.kind === "attach-atom" ? attachedRingUndoLabel() : "Fuse Ring",
         // Scoped: a fused template changes the molecule it fuses onto, never any other one.
         undefined, undefined, structureEditChemistry("place this template")
       );

@@ -119,11 +119,13 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
       });
     }
   }
-  /** A comparable picture of the drawing: one history step must restore exactly this. */
+  /** The drawing's chemistry alone (no geometry): a resize must leave exactly this unchanged. */
   const chemistry = () => snapshot().pages[0].objects.map(object => object.type === "molecule"
     ? { type: object.type, atoms: object.atoms.map(atom => [atom.element, atom.formalCharge ?? 0]),
       bonds: object.bonds.map(bond => [bond.fromAtomId, bond.toAtomId, bond.order]) }
     : { type: object.type });
+  /** The complete page objects, geometry and all: one history step must restore exactly these. */
+  const objects = () => snapshot().pages[0].objects;
 
   /** Free ring atoms (two ring neighbours, nothing else) of the fused molecule. */
   function freeRingAtoms(molecule: MoleculeObject): string[] {
@@ -136,9 +138,9 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     await mount();
     const steps: Array<{ label: string; before: unknown; after: unknown }> = [];
     const record = async (label: string, action: () => Promise<void>) => {
-      const before = chemistry();
+      const before = objects();
       await action();
-      const after = chemistry();
+      const after = objects();
       expect(after, `${label} changed the drawing`).not.toEqual(before);
       steps.push({ label, before, after });
     };
@@ -250,14 +252,14 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     for (const step of [...steps].reverse()) {
       await command("edit.undo");
       expect.soft(status()).toBe(labelFor(step, "undo"));
-      expect(chemistry()).toEqual(step.before);
+      expect(objects()).toEqual(step.before);
     }
     await command("edit.undo");
     expect(status()).toBe("Nothing to undo");
     for (const step of steps) {
       await command("edit.redo");
       expect.soft(status()).toBe(labelFor(step, "redo"));
-      expect(chemistry()).toEqual(step.after);
+      expect(objects()).toEqual(step.after);
     }
     await command("edit.redo");
     expect(status()).toBe("Nothing to redo");
@@ -322,5 +324,89 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     expect(snapshot().pages[0].objects).toEqual(after);
     await command("edit.redo");
     expect(status()).toBe("Nothing to redo");
+  });
+
+  /** A + charge on the first atom of a bond inserted at (300, 300), through a hovered key press. */
+  async function chargeFirstAtom() {
+    await command("tool.select");
+    const molecule = molecules()[0]!;
+    const atomId = molecule.atoms[0]!.id;
+    await pointer("pointermove", atomPoint(molecule, atomId), visual(molecule.id));
+    expect(agent().hoveredNativeTarget).toMatchObject({ kind: "atom", atomId });
+    await press(PLUS);
+    expect(molecules()[0]!.atoms.find(atom => atom.id === atomId)!.formalCharge).toBe(1);
+  }
+
+  // Review of the C-00 fix: Undo pressed while the Bond tool's press is still held undid the live
+  // preview frame, so the never-committed bond went onto the redo stack and Redo brought it back
+  // under the previous entry's label. Undo must abandon the gesture and step the committed history.
+  it.each([{ moved: false }, { moved: true }])("Undo during a held Bond press (moved: $moved) abandons the bond", async ({ moved }) => {
+    await mount(insertNativeSingleBondMolecule(createPhase4Document("C-00 held undo"), { x: 300, y: 300 }));
+    const beforeCharge = objects();
+    await chargeFirstAtom();
+    const afterCharge = objects();
+    await command("tool.bond");
+    await pointer("pointermove", { x: 560, y: 470 });
+    await pointer("pointerdown", { x: 560, y: 470 });
+    if (moved) await pointer("pointermove", { x: 600, y: 470 });
+    expect(molecules()).toHaveLength(2);
+
+    await command("edit.undo");
+    expect(status()).toBe("Undid Add Charge");
+    expect(objects()).toEqual(beforeCharge);
+    await pointer("pointerup", { x: moved ? 600 : 560, y: 470 });
+    expect(objects()).toEqual(beforeCharge);
+
+    await command("edit.redo");
+    expect(status()).toBe("Redid Add Charge");
+    expect(objects()).toEqual(afterCharge);
+    await command("edit.redo");
+    expect(status()).toBe("Nothing to redo");
+    await command("edit.undo");
+    expect(status()).toBe("Undid Add Charge");
+    await command("edit.undo");
+    expect(status()).toBe("Nothing to undo");
+  });
+
+  // Review of the C-00 fix: a ring placed on a chain atom was labelled "Add Spiro Ring" although it
+  // shares its atom with no other ring. The label names what was built: attached on a chain atom,
+  // spiro only on an atom that already sat on a ring.
+  it("names a ring on a chain atom Attach Ring and one on a ring atom Add Spiro Ring", async () => {
+    await mount(insertNativeSingleBondMolecule(createPhase4Document("C-00 attach"), { x: 300, y: 300 }));
+    const placeOnAtom = async (atomId: string) => {
+      const molecule = molecules()[0]!;
+      const point = atomPoint(molecule, atomId);
+      await pointer("pointermove", point, visual(molecule.id));
+      await pointer("pointerdown", point, visual(molecule.id));
+      await pointer("pointerup", point, visual(molecule.id));
+    };
+    const start = objects();
+    await command("tool.cyclohexane");
+    const terminal = molecules()[0]!.atoms.at(-1)!.id;
+    await placeOnAtom(terminal);
+    expect(molecules()).toHaveLength(1);
+    expect(molecules()[0]!.atoms).toHaveLength(7);
+    expect(molecules()[0]!.bonds).toHaveLength(7);
+    const attached = objects();
+
+    // An atom the attached ring added: it sits on a ring, so a second ring there is spiro.
+    const startAtomIds = new Set(start.flatMap(object => object.type === "molecule" ? object.atoms.map(atom => atom.id) : []));
+    await placeOnAtom(molecules()[0]!.atoms.find(atom => !startAtomIds.has(atom.id))!.id);
+    expect(molecules()[0]!.atoms).toHaveLength(12);
+    expect(molecules()[0]!.bonds).toHaveLength(13);
+    const spiro = objects();
+
+    await command("edit.undo");
+    expect(status()).toBe("Undid Add Spiro Ring");
+    expect(objects()).toEqual(attached);
+    await command("edit.undo");
+    expect(status()).toBe("Undid Attach Ring");
+    expect(objects()).toEqual(start);
+    await command("edit.redo");
+    expect(status()).toBe("Redid Attach Ring");
+    expect(objects()).toEqual(attached);
+    await command("edit.redo");
+    expect(status()).toBe("Redid Add Spiro Ring");
+    expect(objects()).toEqual(spiro);
   });
 });
