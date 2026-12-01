@@ -290,6 +290,11 @@ describe("object move retained SVG preview", () => {
     expect(snapshot()).toBe(drag.before);
     expect(stacks()).toEqual(stacksBefore);
     expect(drag.target.style.translate).toBe(previewBefore);
+    // The frame queued before the blocked command still runs, before any further move, and paints the
+    // held preview: a blocked Undo/Redo must not discard it.
+    if (beforeFrame) await flushFrames();
+    expect(drag.target.style.translate).toBe("calc(40px * var(--page-scale)) calc(30px * var(--page-scale))");
+    expect(snapshot()).toBe(drag.before);
     // The drag is still held: it keeps previewing and its release commits the move.
     await move(drag.target, { x: drag.point.x + 60, y: drag.point.y + 50 });
     expect(drag.target.style.translate).toBe("calc(60px * var(--page-scale)) calc(50px * var(--page-scale))");
@@ -301,6 +306,7 @@ describe("object move retained SVG preview", () => {
     expect(container.querySelector("[data-object-move-preview]")).toBeNull();
     expect(drag.target.style.translate).toBe("");
     expect(stacks()).toEqual(["true", "false"]);
+    const paint = paintedSvg();
     // Normal Undo works once the drag is released.
     await command("edit.undo");
     expect(snapshot()).toEqual(drag.before);
@@ -312,6 +318,15 @@ describe("object move retained SVG preview", () => {
       expect(drag.before).toEqual(initial);
       expect(rotated).not.toEqual(initial);
     }
+    // Redo back to the committed move; its paint matches the paint after the release and a fresh render.
+    for (let step = action === "edit.undo" ? 2 : 1; step > 0; step--) await command("edit.redo");
+    await flushFrames();
+    expect(snapshot()).toEqual(committed);
+    expect(paintedSvg()).toEqual(paint);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await mount(committed);
+    expect(paintedSvg()).toEqual(paint);
   });
 
   it("recollects cached targets if a control wrapper detaches during the gesture", async () => {
