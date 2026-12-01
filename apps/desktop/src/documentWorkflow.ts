@@ -1,5 +1,6 @@
 import { bondDrawingToolCommandId } from "./bondToolCommands";
-import { lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
+import { canvasFontFallback } from "./canvasHandwritingFont";
+import { lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, nativeRadicalPlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx, nativeAtomLabelChargeHitBoxes, isPatrickHandFont } from "@chemdraft/layout-engine";
 export { nativeChargePlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
 import {
   assertMolfileExportIdentity, type ComputeStructureIdentifiers, moleculeToInteropMolfile,
@@ -36,7 +37,7 @@ import { sizeOrbitalToolForBondLength } from "./orbitalSize";
 import { nativeTemplateForToolCommand as sharedTemplateForToolCommand } from "./ringTemplates";
 import { projectedDoubleBondSides } from "./interaction/projectedDoubleBondSides";
 import { buildTableObject, pageConstrainedShift } from "@chemdraft/document-workflow-core";
-import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangement, textAutoSizePageLimits, transformPointForObject, rotatedGraphicLocalBounds } from "@chemdraft/layout-engine";
+import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangement, textAutoSizePageLimits, transformPointForObject, inverseTransformPointForObject, rotatedGraphicLocalBounds } from "@chemdraft/layout-engine";
 import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
 import { validTableDimensions, type TableInsertDimensions } from "./dialogs/insertTableOptions";
 import { doubleBondStereoState, perceivedSpecifiedDoubleBondIds } from "./interaction/doubleBondStereo";
@@ -1637,10 +1638,13 @@ function nativeOrbitalPlacementAtPoint(
     return node && Math.hypot(node.x - target.atom.x, node.y - target.atom.y) < 0.01;
   });
   if (!target || existingNodeOnAtom) {
+    // Existing nodes are looked for around the atom the click resolved to, which a click on its label's moved
+    // sign can be farther from than this radius, and otherwise around the click.
+    const centre = target?.atom ?? point;
     const orbitals = firstPage(document).objects.flatMap(object => {
       const anchor = nativeOrbitalAnchorPoint(object);
-      return anchor && Math.hypot(point.x - anchor.x, point.y - anchor.y) <= 12 ? [{ object, anchor }] : [];
-    }).sort((a, b) => Math.hypot(point.x - a.anchor.x, point.y - a.anchor.y) - Math.hypot(point.x - b.anchor.x, point.y - b.anchor.y));
+      return anchor && Math.hypot(centre.x - anchor.x, centre.y - anchor.y) <= 12 ? [{ object, anchor }] : [];
+    }).sort((a, b) => Math.hypot(centre.x - a.anchor.x, centre.y - a.anchor.y) - Math.hypot(centre.x - b.anchor.x, centre.y - b.anchor.y));
     const anchor = target?.atom ?? orbitals[0]?.anchor ?? point;
     // Choose a visible, unoccupied direction for repeated clicks at the same node. A p
     // orbital is an axis (180 degrees); a single lobe has a direction (360 degrees). A p
@@ -1701,7 +1705,9 @@ function nativeOrbitalAtomAtPoint(
       if (object.type !== "molecule") {
         return undefined;
       }
-      const hit = findNativeMoleculeDeleteHit(object, point);
+      // Atoms, bonds and label hit boxes are in the molecule's own frame, which a turned molecule draws
+      // turned: read the click there, as the canvas pointer lookup does (`nativeMoleculeHitFromPointerTarget`).
+      const hit = findNativeMoleculeDeleteHit(object, inverseTransformPointForObject(object, point));
       if (hit?.kind !== "atom") {
         return undefined;
       }
@@ -1715,7 +1721,25 @@ function nativeOrbitalAtomAtPoint(
       layerIndex: number;
     } => candidate !== undefined)
     .sort((left, right) => left.distance - right.distance || right.layerIndex - left.layerIndex)[0];
-  return target ? { molecule: target.molecule, atom: target.atom } : undefined;
+  if (!target) {
+    return undefined;
+  }
+  // The orbital is placed and aimed on the page, where the atom and its bonds are drawn.
+  const molecule = nativeMoleculeAtomsOnPage(target.molecule);
+  const atom = molecule.atoms.find((candidate) => candidate.id === target.atom.id);
+  return atom ? { molecule, atom } : undefined;
+}
+
+/** The molecule with its atoms where they are drawn on the page: turned with its frame, unchanged at rotation 0. */
+function nativeMoleculeAtomsOnPage(molecule: MoleculeObject): MoleculeObject {
+  if (molecule.rotation === 0) {
+    return molecule;
+  }
+  return {
+    ...molecule,
+    rotation: 0,
+    atoms: molecule.atoms.map((atom) => ({ ...atom, ...transformPointForObject(molecule, atom) }))
+  };
 }
 
 /** Bearings (radians, sorted) from an atom to each bonded neighbour. */
@@ -9227,6 +9251,11 @@ export function findNativeMoleculeDeleteHit(
     };
   }
 
+  const labelChargeHit = nativeAtomLabelChargeHit(molecule, point);
+  if (labelChargeHit) {
+    return labelChargeHit;
+  }
+
   const bondHit = findNearestBondHit({
     atoms: molecule.atoms,
     bonds: molecule.bonds,
@@ -9245,6 +9274,79 @@ export function findNativeMoleculeDeleteHit(
     terminalAtomId: bondHit.nearestTerminalAtomId,
     distanceToPointer: bondHit.distance
   };
+}
+
+/**
+ * A terminal ammonium's sign drawn clear of its bond (H3N+ on a left end) can lie outside its atom's hit
+ * circle. It is still that atom's label, so a point on it picks the atom, before any bond: the same box the
+ * canvas draws as the atom's hit target (layout-engine's `nativeAtomLabelChargeHitBoxes`). The distance is
+ * the pointer's to the atom itself, so a nearer part of another molecule still wins the cross-molecule sort.
+ * The boxes are measured in the label font the canvas paints (`nativeMoleculeAsPainted`).
+ */
+function nativeAtomLabelChargeHit(molecule: MoleculeObject, point: PagePoint): NativeMoleculeDeleteHit | undefined {
+  // Cached per molecule and empty for nearly every one: a miss costs no walk over the atoms.
+  const boxes = nativeAtomLabelChargeHitBoxes(nativeMoleculeAsPainted(molecule));
+  let best: NativeMoleculeDeleteHit | undefined;
+  for (const box of boxes) {
+    if (point.x < box.x || point.x > box.x + box.width || point.y < box.y || point.y > box.y + box.height) continue;
+    const atom = molecule.atoms.find((candidate) => candidate.id === box.atomId);
+    if (!atom) continue;
+    const distanceToPointer = Math.hypot(point.x - atom.x, point.y - atom.y);
+    if (!best || distanceToPointer < best.distanceToPointer) best = { kind: "atom", atomId: atom.id, distanceToPointer };
+  }
+  return best;
+}
+
+// The display copy `nativeMoleculeCanvasFontFallback` makes of each molecule (the molecule itself when it has
+// no handwriting label font), kept per immutable molecule object so the sign boxes measured on it stay cached.
+const nativeMoleculeCanvasFontFallbacks = new WeakMap<MoleculeObject, MoleculeObject>();
+
+/**
+ * The molecule in the label font the canvas paints it with. `useCanvasHandwritingFont` draws a handwriting
+ * label in its sans fallback (`canvasFontFallback`) until the bundled face has loaded, and for good if it never
+ * does, so a sign laid out in the stored face would sit somewhere other than the painted one.
+ */
+function nativeMoleculeAsPainted(molecule: MoleculeObject): MoleculeObject {
+  let fallback = nativeMoleculeCanvasFontFallbacks.get(molecule);
+  if (!fallback) {
+    fallback = nativeMoleculeCanvasFontFallback(molecule);
+    nativeMoleculeCanvasFontFallbacks.set(molecule, fallback);
+  }
+  return fallback === molecule || canvasHandwritingFaceLoaded() ? molecule : fallback;
+}
+
+/**
+ * `canvasFontFallback` of the molecule, each atom's own label face included. That copy substitutes a
+ * handwriting face under the `atomLabelFontFamily` key, but `style.atomLabelFontFamilies` keys its faces by
+ * atom id: an atom set to the handwriting face there is just as unloaded, and the browser paints its glyphs in
+ * the stack's next family, sans. Each such entry gets the substitution the molecule-wide face gets.
+ */
+function nativeMoleculeCanvasFontFallback(molecule: MoleculeObject): MoleculeObject {
+  const fallback = canvasFontFallback(molecule);
+  const families = fallback.style.atomLabelFontFamilies;
+  if (!families || typeof families !== "object" || Array.isArray(families)) {
+    return fallback;
+  }
+  let changed = false;
+  const substituted = Object.fromEntries(Object.entries(families).map(([atomId, family]) => {
+    const next = canvasFontFallback({ atomLabelFontFamily: family }).atomLabelFontFamily;
+    changed ||= next !== family;
+    return [atomId, next];
+  }));
+  return changed ? { ...fallback, style: { ...fallback.style, atomLabelFontFamilies: substituted } } : fallback;
+}
+
+/**
+ * Whether the handwriting label face has loaded, the state in which `useCanvasHandwritingFont` paints it rather
+ * than its fallback: that hook loads it through `loadCanvasHandwritingFont` and keeps the fallback while no face
+ * is loaded (no FontFaceSet, still loading, or failed). Read synchronously from the document's font set.
+ */
+function canvasHandwritingFaceLoaded(): boolean {
+  let loaded = false;
+  globalThis.document?.fonts?.forEach((face) => {
+    loaded ||= face.status === "loaded" && isPatrickHandFont(face.family);
+  });
+  return loaded;
 }
 
 // Within this along-bond distance of an endpoint the ATOM wins (spiro); beyond it the BOND
