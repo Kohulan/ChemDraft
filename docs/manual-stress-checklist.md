@@ -2111,11 +2111,22 @@ lossy and a lossless WebP, an SVG with gradients and `<use href="#id">`, a BMP, 
   ruler and over each scrollbar: the picture lands just inside the drawable area, never under the
   ruler or scrollbar. Move the window between displays with different scaling and drop again: the
   picture still lands under the pointer.
-- Several files: drop five PNGs at once. They cascade down and to the right from the drop point in
-  one "Insert Image" undo entry, all selected. Undo removes all five; Redo restores them exactly.
-  The first Cmd/Ctrl+Z after the drop undoes the drop. Drop five near the bottom-right corner: they
-  cascade up and to the left, none on top of another. Drop fifty small pictures: every one has its
-  own position on the page.
+- Several files: drop five PNGs at once, of clearly different sizes, the largest last. The first is
+  centred at the pointer, and where there is room each following top-left corner steps 24 page
+  pixels down and to the right, so every earlier picture stays reachable along its top and left
+  edges and each can be clicked on its own. They land in one "Insert Image" undo entry, all
+  selected. Undo removes all five; Redo restores them exactly. The first Cmd/Ctrl+Z after the drop
+  undoes the drop. Drop five near the bottom-right corner: they cascade up and to the left, and each
+  can still be clicked on its own. Drop fifty small pictures: every one has its own position on the
+  page.
+- Mixed sizes: drop a page-sized picture together with two small ones. The large one shrinks into
+  the margin box, keeping its margin on every side, and the small ones sit at their own cascaded
+  positions above it, starting from its top-left corner. Then, on an 800 × 600 page, drop three
+  pictures 160 × 960, 320 × 960 and 1200 × 960 together near the right edge: they shrink to 80, 160
+  and 600 wide, 480 high, and each can be clicked on its own (the 600 wide one is painted at the
+  back, the 160 above it, the 80 on top). Drop the same three near the bottom-right corner: each
+  can still be clicked on its own. After every drop all the pictures are selected, in the order
+  dropped.
 - Mixed: drop a PNG and a `.cdxml` together. The picture lands in the current tab and the document
   opens in its own tab; that tab's status names both files, "Inserted picture mixed.png; Opened
   mixed.cdxml as …", worded as the open itself words it (with its warnings count, if any, and no
