@@ -294,3 +294,34 @@ describe("MOL quoted fields and base equivalence, round 4 (C-00 C5)", () => {
     expect(graph.bonds.map((bond) => [bond.fromAtomId, bond.toAtomId])).toEqual([["atom_100", "atom_001"]]);
   });
 });
+
+// Round 5: a quoted atom type that opens a query list but never closes it is unreadable. Base split
+// it on whitespace and skipped the line; it must never be stored as a literal element.
+describe("MOL unclosed quoted query list, round 5 (C-00 C5)", () => {
+  const atoms = [...ethanolAtoms, "10 \"NOT [C,N\" 2 1 0 0"];
+
+  it("refuses a bond to an atom whose quoted query list has no closing bracket, saying why", () => {
+    expect(() => parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 3", "3 1 3 10"])))
+      .toThrow("V3000 bond 3 refers to atom 10, but atom 10's line could not be read: "
+        + "its quoted atom type \"NOT [C,N\" opens a query atom list that is never closed.");
+  });
+
+  it("skips an unbonded atom whose quoted query list has no closing bracket, with a warning", () => {
+    const graph = parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 3"]));
+    expect(graph.atoms.map((atom) => [atom.id, atom.element])).toEqual([
+      ["atom_001", "C"], ["atom_002", "C"], ["atom_003", "O"]
+    ]);
+    expect(graph.warnings).toContainEqual({
+      code: "clipboard.v3000_atom_skipped",
+      message: "Skipped unsupported V3000 atom line: 10 \"NOT [C,N\" 2 1 0 0"
+    });
+  });
+
+  it("does the same for an unclosed list without NOT", () => {
+    const plain = [...ethanolAtoms, "10 \"[C,N\" 2 1 0 0"];
+    expect(parseMolfileGraph(v3000Atoms(plain, ["1 1 1 2", "2 1 2 3"])).atoms).toHaveLength(3);
+    expect(() => parseMolfileGraph(v3000Atoms(plain, ["1 1 1 2", "2 1 3 10"])))
+      .toThrow("V3000 bond 2 refers to atom 10, but atom 10's line could not be read: "
+        + "its quoted atom type \"[C,N\" opens a query atom list that is never closed.");
+  });
+});

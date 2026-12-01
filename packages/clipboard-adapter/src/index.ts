@@ -1535,6 +1535,11 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
       const x = Number(xField);
       const y = Number(yField);
       if (unreadable === undefined && element === "") unreadable = "its atom type is blank";
+      // A quoted type that opens a query list ("NOT [C,N") but never closes it is unreadable, as
+      // base (which split it on whitespace) found it; it must not be stored as a literal element.
+      if (unreadable === undefined && quotedType && /^(?:NOT\s*)?\[/i.test(element) && !element.endsWith("]")) {
+        unreadable = `its quoted atom type "${element}" opens a query atom list that is never closed`;
+      }
       if (unreadable === undefined && !Number.isFinite(x)) unreadable = unreadableV3000Field("x coordinate", xField);
       if (unreadable === undefined && !Number.isFinite(y)) unreadable = unreadableV3000Field("y coordinate", yField);
       if (!Number.isInteger(index) || unreadable !== undefined) {
