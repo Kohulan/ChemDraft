@@ -4362,7 +4362,10 @@ export function MainWindow({
     artStylePreviewRef.current = null;
     moleculeInspectorPreviewRef.current = null;
     const previewDocument = documentRef.current;
-    const present = previewDocument === session.startDocument ? undefined : prepareDocumentCommit(previewDocument, session.undoLabel);
+    // Prepared from the session's start, as the preview's own commit is: marks the edit did not
+    // move stay free (`carryElectronMarksWithMovedAtoms`).
+    const present = previewDocument === session.startDocument ? undefined
+      : prepareDocumentCommit(previewDocument, session.undoLabel, undefined, session.startDocument, chemistry);
     // A style preview must not change chemistry either; a refused one is withdrawn, unrecorded. The
     // check runs before the typing checkpoint, so a refusal leaves no "Edit Text" entry either: the
     // undo stack is exactly as it was.
@@ -10426,7 +10429,10 @@ export function MainWindow({
 
     moleculeInspectorPreviewRef.current = { startDocument, undoLabel: result.message, commandKey: palettePreviewCommandKey(commandId), commandId,
       chemistry: result.chemistry };
-    replacePresentDocument(result.document, true);
+    // Shown as a commit would record it (`prepareDocumentCommit` from `startDocument`): a mark the
+    // edit did not move stays free even when an atom moves next to it, so a settled preview records
+    // exactly what a click records.
+    replacePresentDocument(carryElectronMarksWithMovedAtoms(startDocument, result.document, result.chemistry), true);
   }, [applyMoleculeInspectorCommandToDocument, replacePresentDocument, settleOtherPalettePreview]);
 
   const commitMoleculeInspectorPreview = useCallback((commandId: string) => {
