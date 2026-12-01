@@ -188,11 +188,12 @@ describe("C-00 molecule-only resize/rotate cancellation", () => {
       dispatchPointer(pageElement(), "pointermove", end, pointerId);
       await new Promise(resolve => window.setTimeout(resolve, 10));
     });
-    // Prove the drag is live: either a preview is shown or the document changed.
-    const live = container.querySelector('[data-art-transform-preview="true"]') !== null
-      || container.querySelector('[data-object-move-preview="true"]') !== null
-      || JSON.stringify(snapshotDocument()) !== JSON.stringify(before);
-    expect(live).toBe(true);
+    // Prove the gesture-specific drag is live: its own readout is shown and the preview changed the document.
+    const readoutSelector = gesture === "resize"
+      ? '[data-object-resize-readout="true"]'
+      : '[data-rotate-readout="true"]';
+    expect(container.querySelector(readoutSelector)).not.toBeNull();
+    expect(snapshotDocument()).not.toEqual(before);
 
     await act(async () => {
       if (cancel === "escape") {
