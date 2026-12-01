@@ -313,6 +313,131 @@ describe("verify-toplevel-move: checks beyond the 34 kinds", () => {
   });
 });
 
+describe("verify-toplevel-move: round-two regressions", () => {
+  const LEAF = `${SPLIT_DIR}/leaf.ts`;
+  const LEAF_IMPORT = 'import { leaf } from "./documentWindow/leaf";';
+  const LEAF_EXPORT = "export { leaf };";
+  const COMPONENT = "export function MainWindow() { return null; }";
+  const DECLARATION = "export function leaf() { return 1; }";
+  const main = (...blocks: string[]): Tree => new Map([[MAIN, join(...blocks, COMPONENT)]]);
+  const before = () => main(DECLARATION);
+  const after = () => withFile(main(LEAF_IMPORT, LEAF_EXPORT), LEAF, join(DECLARATION));
+
+  it("A1 rejects swapping two used imports from an earlier split", () => {
+    const tree = goodTree();
+    const [, glyphs, angles] = SPLIT_IMPORTS.split("\n");
+    expect(verify(tree, swap(tree, MAIN, glyphs, angles)).errors.join("\n"))
+      .toContain(`existing split imports of ${MAIN} changed`);
+  });
+
+  it("A2 rejects moving the second initializer into an imported module that evaluates first", () => {
+    const first = 'const first = console.log("first");';
+    const leaf = 'export const leaf = console.log("second");';
+    const head = withFile(main(LEAF_IMPORT, first, LEAF_EXPORT), LEAF, join(leaf));
+    expect(verify(main(first, leaf), head).errors.join("\n")).toContain("module evaluation order changed");
+  });
+
+  it.each([
+    ["no import", []],
+    ["an unused import", [LEAF_IMPORT]],
+    ["only a type import", [LEAF_IMPORT.replace("import ", "import type ")]]
+  ])("A2 rejects a move that leaves an initializer with %s", (_, wiring) => {
+    const leaf = 'const leaf = console.log("second");';
+    const head = withFile(main(...wiring), LEAF, join(exported(leaf)));
+    expect(verify(main(leaf), head).errors.join("\n")).toContain("effectful declaration is unreachable from");
+  });
+
+  it("A2 accepts two initializers whose order is preserved through a transitive import", () => {
+    const first = 'export const first = console.log("first");';
+    const leaf = 'export const leaf = console.log("second", first);';
+    const head = withFile(
+      withFile(main(LEAF_IMPORT, "export { first, leaf };"), LEAF, join('import { first } from "./first";', leaf)),
+      `${SPLIT_DIR}/first.ts`, join(first)
+    );
+    // Re-export first through a direct import placed after leaf. Its dependency from leaf runs first.
+    const wired = edit(head, MAIN, LEAF_IMPORT, `${LEAF_IMPORT}\nimport { first } from "./documentWindow/first";`);
+    expect(verify(main(first, leaf), wired).errors).toEqual([]);
+    expect(verify(main(leaf, first), wired).errors.join("\n")).toContain("module evaluation order changed");
+  });
+
+  it("A2 compares the order of a side-effect import and a dependency carried into a new module", () => {
+    const logging = 'import { log } from "./log";';
+    const setup = 'import "./setup";';
+    const leaf = 'export const leaf = log("leaf");';
+    const head = withFile(main(logging, setup, LEAF_IMPORT, LEAF_EXPORT), LEAF, join(logging.replace("./log", "../log"), leaf));
+    expect(verify(main(logging, setup, leaf), head).errors.join("\n")).toContain("module evaluation order changed");
+    expect(verify(main(setup, logging, leaf), withFile(head, MAIN, join(setup, logging, LEAF_IMPORT, LEAF_EXPORT, COMPONENT))).errors)
+      .toEqual([]);
+  });
+
+  it("A2 rejects a move that changes which module awaits at top level", () => {
+    const leaf = "export const leaf = await Promise.resolve(1);";
+    const head = edit(after(), LEAF, DECLARATION, leaf);
+    expect(verify(main(leaf), head).errors.join("\n")).toContain("module evaluation order cannot be proved across top-level await");
+  });
+
+  it.each([
+    ["an explicit .tsx when the only file is .ts", () => edit(after(), MAIN, "./documentWindow/leaf", "./documentWindow/leaf.tsx"), "does not name a split source"],
+    ["a bare specifier that looks like a repo path", () => edit(after(), MAIN, "./documentWindow/leaf", `${SPLIT_DIR}/leaf`), "older imports"],
+    ["an extensionless import shadowed by .js", () => withFile(after(), LEAF.replace(/\.ts$/, ".js"), 'export const leaf = "different";\n'), "resolves to non-source file"],
+    ["a JavaScript test file", () => withFile(after(), `${SPLIT_DIR}/foo.test.js`, ""), "test or declaration file in the split folder"]
+  ])("A3 rejects %s", (_, head, expected) => {
+    expect(verify(before(), head()).errors.join("\n")).toContain(expected);
+  });
+
+  it("A3 resolves a .js specifier to TypeScript when there is no .js file", () => {
+    const head = edit(after(), MAIN, "./documentWindow/leaf", "./documentWindow/leaf.js");
+    expect(verify(before(), head).errors).toEqual([]);
+  });
+
+  it("A3 resolves a directory index and gives a sibling file priority", () => {
+    const index = `${SPLIT_DIR}/leaf/index.ts`;
+    const head = withFile(without(after(), LEAF), index, join(DECLARATION));
+    expect(verify(before(), head).errors).toEqual([]);
+    const shadowed = withFile(head, LEAF.replace(/\.ts$/, ".mjs"), "export const leaf = 1;\n");
+    expect(verify(before(), shadowed).errors.join("\n")).toContain("resolves to non-source file");
+  });
+
+  it("A4 rejects an empty named import from MainWindow in a split source", () => {
+    const head = edit(after(), LEAF, DECLARATION, `import {} from "../MainWindow";\n\n${DECLARATION}`);
+    expect(verify(before(), head).errors.join("\n")).toContain(`imports ${MAIN}`);
+  });
+
+  it("A4 rejects moving a function with a computed dynamic import", () => {
+    const leaf = 'export function leaf() { return import("./" + "local"); }';
+    const head = edit(after(), LEAF, DECLARATION, leaf);
+    expect(verify(main(leaf), head).errors.join("\n")).toContain("moved declaration uses a computed dynamic import");
+  });
+
+  it.each(['export * from "./api";', "console.log(1);"])("A5 rejects deleting %s", statement => {
+    expect(verify(main(statement), main()).errors.join("\n")).toContain(`other top-level statements of ${MAIN} changed`);
+    expect(verify(main(statement), main(statement)).errors).toEqual([]);
+  });
+
+  it.each([
+    [LEAF_IMPORT, "duplicate import binding"],
+    [LEAF_EXPORT, "duplicate export list entry"]
+  ])("A6 rejects duplicating %s", (statement, expected) => {
+    const head = edit(after(), MAIN, statement, `${statement}\n${statement}`);
+    expect(verify(before(), head).errors.join("\n")).toContain(expected);
+  });
+
+  it("A6 rejects a generated export list that duplicates a kept exported declaration", () => {
+    expect(verify(before(), main(DECLARATION, LEAF_EXPORT)).errors.join("\n")).toContain("duplicate export list entry");
+  });
+
+  it.each([
+    ["after the last declaration", (tree: Tree) => withFile(tree, MAIN, tree.get(MAIN)! + "\n// Keep the footer.\n")],
+    ["before an export list", (tree: Tree) => edit(tree, MAIN, LEAF_EXPORT, `// Keep the export note.\n${LEAF_EXPORT}`)],
+    ["inside an export list", (tree: Tree) => edit(tree, MAIN, LEAF_EXPORT, "export { /* Keep the export note. */ leaf };")]
+  ])("A7 rejects deleting a comment %s", (_, addComment) => {
+    const tree = after();
+    const commented = addComment(tree);
+    expect(verify(commented, tree).errors.join("\n")).toContain("comments outside declarations changed");
+    expect(verify(commented, commented).errors).toEqual([]);
+  });
+});
+
 describe("verify-toplevel-move: command line", () => {
   const KEYS = ["moved", "movedLines", "mainLinesBefore", "mainLinesAfter", "declarations", "splitFiles", "orphanedImports", "errors"];
   let roots: { base: string; good: string; broken: string } | undefined;

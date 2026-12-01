@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Proves that a change only MOVED top-level declarations out of apps/desktop/src/MainWindow.tsx into
-// apps/desktop/src/documentWindow/: every declaration keeps its text and the comments above it,
-// every name it uses resolves to the same binding, MainWindow.tsx keeps its older imports and its
-// export surface, files that already existed are untouched, and nothing in the split folder imports
-// MainWindow.tsx. Needs only node and the repository's `typescript` package. It shares no code with
+// apps/desktop/src/documentWindow/: declarations and comments are conserved, bindings and module
+// evaluation order stay the same, MainWindow.tsx keeps its imports and export surface, files that
+// already existed are untouched, and nothing in the split folder imports MainWindow.tsx.
+// Needs only node and the repository's `typescript` package. It shares no code with
 // the generator that produces the moves (scripts/split/move-toplevel.mjs): the two meet only in the
 // TypeScript parser.
 //
@@ -24,11 +24,12 @@ import { fileURLToPath } from "node:url";
 export const MAIN = "apps/desktop/src/MainWindow.tsx";
 export const SPLIT_DIR = "apps/desktop/src/documentWindow";
 
-const MAIN_MODULE = MAIN.replace(/\.tsx?$/, "");
+const VITE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
+const isTestOrDeclaration = file => /\.(test|spec)\.(?:[cm]?[jt]s|[jt]sx)$|\.d\.[cm]?ts$/.test(file);
 
 /** The rule of mainWindowSourceFiles() in apps/desktop/src/testSupport/mainWindowSources.ts. */
 export function isSplitSource(name) {
-  return /\.tsx?$/.test(name) && !/\.(test|spec)\.tsx?$/.test(name) && !/\.d\.ts$/.test(name);
+  return /\.tsx?$/.test(name) && !isTestOrDeclaration(name);
 }
 
 class InputError extends Error {
@@ -47,6 +48,7 @@ const withoutExtension = file => file.replace(/\.tsx?$/, "");
 const isRelative = specifier =>
   specifier === "." || specifier === ".." || specifier.startsWith("./") || specifier.startsWith("../");
 const firstLine = text => String(text ?? "").trim().split(/\r?\n/)[0] ?? "";
+const sameSequence = (before, after) => before.length === after.length && before.every((item, i) => item === after[i]);
 
 function loadTypeScript(dir) {
   const from = path.resolve(dir ?? process.cwd());
@@ -173,21 +175,40 @@ function analyse(ts, files) {
     getNewLine: () => "\n", getDirectories: () => []
   };
   const program = ts.createProgram([...byName.keys()], options, host);
-  const moduleToFile = new Map();
+  const modules = new Set();
   const duplicateModules = [];
   for (const file of paths) {
     const module = withoutExtension(file);
-    if (moduleToFile.has(module)) duplicateModules.push(module);
-    else moduleToFile.set(module, file);
+    if (modules.has(module)) duplicateModules.push(module);
+    modules.add(module);
   }
-  return { ts, files, sources, program, checker: program.getTypeChecker(), moduleToFile, duplicateModules };
+  return { ts, files, sources, program, checker: program.getTypeChecker(), duplicateModules };
 }
 
 const repoPathOf = sf => sf.fileName.slice(1);
 
-/** A relative specifier as a repo path without .ts/.tsx; a package specifier verbatim. */
-function resolveSpecifier(fromFile, specifier) {
-  return isRelative(specifier) ? withoutExtension(path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), specifier))) : specifier;
+/** Resolve relative requests into the corpus with Vite's file, TS substitution, and index order. */
+function resolveImport(side, fromFile, specifier) {
+  if (!isRelative(specifier)) return { target: specifier, identity: `bare:${specifier}` };
+  const [pathname] = specifier.split(/[?#]/, 1);
+  const requested = path.posix.join(path.posix.dirname(fromFile), pathname).replace(/\/$/, "");
+  const split = inSplitTarget(requested);
+  const candidates = [requested];
+  const extension = path.posix.extname(requested);
+  if ([".js", ".jsx", ".mjs", ".cjs"].includes(extension)) {
+    const stem = requested.slice(0, -extension.length);
+    candidates.push(stem + extension.replace("js", "ts"));
+    if (extension === ".js") candidates.push(stem + ".tsx");
+  }
+  candidates.push(...VITE_EXTENSIONS.map(ext => requested + ext));
+  // The corpus cannot resolve package entry points or rule out a sibling of the split root.
+  if (requested !== SPLIT_DIR && !side.files.has(`${requested}/package.json`)) {
+    candidates.push(...VITE_EXTENSIONS.map(ext => `${requested}/index${ext}`));
+  }
+  const postfix = specifier.slice(pathname.length);
+  const resolved = candidates.find(candidate => side.files.has(candidate));
+  const target = (resolved ?? requested) + postfix;
+  return { target, identity: `relative:${target}`, split, resolved, postfix };
 }
 
 const modifiersOf = (ts, st) => (ts.canHaveModifiers?.(st) ? ts.getModifiers(st) : st.modifiers) ?? [];
@@ -196,6 +217,23 @@ const hasModifier = (ts, st, kind) => modifiersOf(ts, st).some(m => m.kind === k
 function isDeclaration(ts, st) {
   return ts.isFunctionDeclaration(st) || ts.isVariableStatement(st) || ts.isTypeAliasDeclaration(st) ||
     ts.isInterfaceDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st);
+}
+
+const isNamedExportList = (ts, st) => ts.isExportDeclaration(st) && !st.moduleSpecifier &&
+  st.exportClause && ts.isNamedExports(st.exportClause);
+
+function hasExecution(ts, st) {
+  if (hasModifier(ts, st, ts.SyntaxKind.DeclareKeyword)) return false;
+  if (ts.isVariableStatement(st)) return st.declarationList.declarations.some(d => d.initializer);
+  return !ts.isFunctionDeclaration(st) && !ts.isTypeAliasDeclaration(st) && !ts.isInterfaceDeclaration(st) &&
+    !ts.isExportDeclaration(st) && !ts.isEmptyStatement(st);
+}
+
+function hasTopLevelAwait(ts, st) {
+  const visit = node => ts.isAwaitExpression(node) || (ts.isForOfStatement(node) && node.awaitModifier) ||
+    (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing) ||
+    ts.forEachChild(node, child => ts.isFunctionLike(node) && child === node.body ? undefined : visit(child));
+  return !!visit(st);
 }
 
 function bindingNames(ts, name, out = []) {
@@ -221,16 +259,26 @@ function meaningsOf(ts, st) {
  * `export ` modifier is dropped, and the path inside the quotes of a relative `import("…")` or
  * `import("…")` type argument becomes the repo path it names. Quotes and every other byte stay.
  */
-function normalisedText(ts, st, sf, file) {
+function declarationText(side, st, sf, file) {
+  const { ts } = side;
   const start = st.getStart(sf);
-  const edits = [];
+  const edits = [], relativeImports = [];
+  let computedImport = false, unsafeImportMeta = false;
   const visit = node => {
     let literal;
-    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) literal = node.arguments[0];
-    else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) literal = node.argument.literal;
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      literal = node.arguments[0];
+      if (!literal || !ts.isStringLiteralLike(literal)) computedImport = true;
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      literal = node.argument.literal;
+    } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword &&
+        !(ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === "env")) {
+      unsafeImportMeta = true;
+    }
     if (literal && ts.isStringLiteralLike(literal) && isRelative(literal.text)) {
       const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), literal.text));
       edits.push([literal.getStart(sf) + 1 - start, literal.end - 1 - start, `<repo>/${target}`]);
+      relativeImports.push(resolveImport(side, file, literal.text).identity);
     }
     ts.forEachChild(node, visit);
   };
@@ -239,7 +287,7 @@ function normalisedText(ts, st, sf, file) {
   for (const [from, to, replacement] of edits.sort((a, b) => b[0] - a[0])) text = text.slice(0, from) + replacement + text.slice(to);
   const first = modifiersOf(ts, st)[0];
   if (first?.kind === ts.SyntaxKind.ExportKeyword && text.startsWith("export ")) text = text.slice("export ".length);
-  return text;
+  return { text, relativeImports, computedImport, unsafeImportMeta };
 }
 
 /**
@@ -248,10 +296,11 @@ function normalisedText(ts, st, sf, file) {
  * any comment after the declaration on its own last line.
  */
 function attachedComments(ts, st, sf) {
-  const slice = ranges => (ranges ?? []).map(r => sf.text.slice(r.pos, r.end));
-  const before = st.pos === 0 ? slice(ts.getLeadingCommentRanges(sf.text, 0))
-    : [...slice(ts.getTrailingCommentRanges(sf.text, st.pos)), ...slice(ts.getLeadingCommentRanges(sf.text, st.pos))];
-  return JSON.stringify([before, slice(ts.getTrailingCommentRanges(sf.text, st.end))]);
+  const before = [
+    ...(st.pos === 0 ? [] : ts.getTrailingCommentRanges(sf.text, st.pos) ?? []),
+    ...(ts.getLeadingCommentRanges(sf.text, st.pos) ?? [])
+  ];
+  return [before, ts.getTrailingCommentRanges(sf.text, st.end) ?? []];
 }
 
 const lineOf = (sf, pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
@@ -260,26 +309,27 @@ const lineOf = (sf, pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 function inventory(side) {
   const { ts } = side;
   const decls = new Map(), byNode = new Map(), order = new Map(), imports = new Map(), importByNode = new Map();
-  const importStatements = new Map();
+  const importStatements = new Map(), otherStatements = new Map();
   const declsByFileName = new Map(), problems = [], counts = new Map();
   for (const [file, sf] of side.sources) {
     order.set(file, []);
-    const fileImports = [], fileStatements = [];
+    const fileImports = [], fileStatements = [], other = [];
     imports.set(file, fileImports);
     importStatements.set(file, fileStatements);
+    otherStatements.set(file, other);
     for (const st of sf.statements) {
       if (ts.isImportDeclaration(st)) {
         const specifier = ts.isStringLiteralLike(st.moduleSpecifier) ? st.moduleSpecifier.text : st.moduleSpecifier.getText(sf);
         const clause = st.importClause;
-        const statement = { node: st, file, specifier, target: resolveSpecifier(file, specifier), typeOnly: !!clause?.isTypeOnly, bindings: [] };
+        const request = resolveImport(side, file, specifier);
+        const statement = { node: st, file, specifier, request, typeOnly: !!clause?.isTypeOnly, bindings: [] };
         const add = (local, imported, typeOnly, node) => {
-          const binding = { local, imported, typeOnly, node, statement, target: statement.target };
+          const binding = { local, imported, typeOnly, node, statement };
           statement.bindings.push(binding);
           fileImports.push(binding);
           importByNode.set(node, binding);
         };
-        if (!clause) problems.push(`${file}: side-effect import "${specifier}"`);
-        else {
+        if (clause) {
           if (clause.name) add(clause.name.text, "default", clause.isTypeOnly, clause);
           const named = clause.namedBindings;
           if (named && ts.isNamespaceImport(named)) add(named.name.text, "*", clause.isTypeOnly, named);
@@ -298,11 +348,13 @@ function inventory(side) {
         counts.set(baseKey, n + 1);
         const key = n ? `${baseKey}#${n}` : baseKey;
         const start = st.getStart(sf);
+        const commentRanges = attachedComments(ts, st, sf);
         const record = {
           key, file, names, space, meanings: meaningsOf(ts, st), node: st, sf,
           exported: hasModifier(ts, st, ts.SyntaxKind.ExportKeyword),
           isDefault: hasModifier(ts, st, ts.SyntaxKind.DefaultKeyword),
-          text: normalisedText(ts, st, sf, file), comments: attachedComments(ts, st, sf),
+          ...declarationText(side, st, sf, file), commentRanges,
+          comments: JSON.stringify(commentRanges.map(group => group.map(r => sf.text.slice(r.pos, r.end)))),
           lines: lineOf(sf, st.end) - lineOf(sf, start) + 1,
           mutable: ts.isVariableStatement(st) && !(st.declarationList.flags & ts.NodeFlags.Const)
         };
@@ -313,14 +365,16 @@ function inventory(side) {
           const index = `${file}\0${name}`;
           declsByFileName.set(index, [...(declsByFileName.get(index) ?? []), record]);
         }
-      } else if (ts.isExportDeclaration(st) || ts.isExportAssignment(st)) {
-        if (file !== MAIN) problems.push(`${file}: export statement in a split file (declare names with \`export\` instead)`);
-      } else {
-        problems.push(`${file}:${lineOf(sf, st.getStart(sf))}: top-level statement that is neither an import nor a declaration`);
+      } else if (file !== MAIN) {
+        problems.push(ts.isExportDeclaration(st) || ts.isExportAssignment(st)
+          ? `${file}: export statement in a split file (declare names with \`export\` instead)`
+          : `${file}:${lineOf(sf, st.getStart(sf))}: top-level statement that is neither an import nor a declaration`);
+      } else if (!isNamedExportList(ts, st)) {
+        other.push({ key: `statement ${other.length + 1}`, file, node: st, sf, text: st.getText(sf) });
       }
     }
   }
-  return { decls, byNode, order, imports, importStatements, importByNode, declsByFileName, problems };
+  return { decls, byNode, order, imports, importStatements, otherStatements, importByNode, declsByFileName, problems };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,15 +417,15 @@ const topStatement = node => { while (node.parent && node.parent.parent) node = 
 /** What an import binding names, in the given meaning. */
 function describeImport(side, inv, binding, meaning) {
   const note = meaning === "value" && binding.typeOnly ? " (type-only import)" : "";
-  if (inSplitTarget(binding.target)) {
-    const file = side.moduleToFile.get(binding.target);
-    if (!file) return [`missing:${binding.target}#${binding.imported}${note}`];
+  const { split, resolved: file, target, identity } = binding.statement.request;
+  if (split) {
+    if (!side.sources.has(file)) return [`missing:${target}#${binding.imported}${note}`];
     const found = (inv.declsByFileName.get(`${file}\0${binding.imported}`) ?? []).filter(d => d.meanings.has(spaceOfUse(meaning)));
     if (!found.length) return [`missing:${file}#${binding.imported}${note}`];
     return found.map(d => `decl:${d.key}${d.exported ? "" : " (not exported)"}${note}`);
   }
-  if (binding.target === MAIN_MODULE) return [`mainwindow:${binding.imported}`];
-  return [`ext:${binding.target}#${binding.imported}${note}`];
+  if (file === MAIN) return [`mainwindow:${binding.imported}`];
+  return [`ext:${identity}#${binding.imported}${note}`];
 }
 
 /** One entry per identifier use in a declaration, in source order: { text, binding, meaning, imports }. */
@@ -421,31 +475,37 @@ function exportSurface(side, inv, report) {
   const surface = new Map();
   const add = (name, target) => surface.set(name, [...(surface.get(name) ?? []), target]);
   const mainImports = new Map(inv.imports.get(MAIN).map(b => [b.local, b]));
+  const exportedDeclarations = new Set([...inv.decls.values()]
+    .filter(d => d.file === MAIN && d.exported && !d.isDefault).flatMap(d => d.names));
+  const namedExports = new Set();
   for (const st of sf.statements) {
     const record = inv.byNode.get(st);
     if (record?.exported && !record.isDefault) {
       for (const name of record.names) for (const meaning of record.meanings) add(`${name} (${meaning})`, `decl:${record.key}`);
     }
-    if (!ts.isExportDeclaration(st) || st.moduleSpecifier || !st.exportClause || !ts.isNamedExports(st.exportClause)) continue;
+    if (!isNamedExportList(ts, st)) continue;
     for (const element of st.exportClause.elements) {
       const local = (element.propertyName ?? element.name).text;
       const exported = element.name.text;
       const typeOnly = st.isTypeOnly || element.isTypeOnly;
+      if (namedExports.has(exported) || exportedDeclarations.has(exported)) report?.(`${MAIN}: duplicate export list entry "${exported}"`);
+      namedExports.add(exported);
       const localDecls = inv.declsByFileName.get(`${MAIN}\0${local}`);
       const binding = mainImports.get(local);
+      const request = binding?.statement.request;
       let targets = [];
       if (localDecls) targets = localDecls.map(d => ({ decl: d, file: MAIN }));
-      else if (binding && inSplitTarget(binding.target)) {
-        const file = side.moduleToFile.get(binding.target);
+      else if (request?.split) {
+        const file = request.resolved;
         const found = file ? inv.declsByFileName.get(`${file}\0${binding.imported}`) ?? [] : [];
         if (!found.length) {
-          add(`${exported} (unresolved)`, `missing:${binding.target}#${binding.imported}`);
-          report?.(`${MAIN}: export list entry "${exported}" names "${binding.imported}", which ${file ?? binding.target} does not declare`);
+          add(`${exported} (unresolved)`, `missing:${request.target}#${binding.imported}`);
+          report?.(`${MAIN}: export list entry "${exported}" names "${binding.imported}", which ${request.target} does not declare`);
           continue;
         }
         targets = found.map(d => ({ decl: d, file, typeOnlyImport: binding.typeOnly }));
       } else if (binding) {
-        add(`${exported} (external)`, `ext:${binding.target}#${binding.imported}${typeOnly || binding.typeOnly ? " (type-only)" : ""}`);
+        add(`${exported} (external)`, `ext:${request.identity}#${binding.imported}${typeOnly || binding.typeOnly ? " (type-only)" : ""}`);
         continue;
       } else {
         add(`${exported} (unresolved)`, "unresolved");
@@ -469,7 +529,7 @@ function exportSurface(side, inv, report) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Comments in an import block
+// Comments
 
 /** Every comment range of a file that starts before `limit`, in order. */
 function commentsBefore(ts, sf, limit) {
@@ -493,6 +553,94 @@ function commentsBefore(ts, sf, limit) {
 
 const lastImportEnd = (ts, sf) => sf.statements.filter(ts.isImportDeclaration).reduce((end, st) => Math.max(end, st.end), -1);
 
+/** Comments outside the text and the attached trivia of the declarations already compared. */
+function otherComments(ts, sf, inv) {
+  const covered = new Set();
+  const comments = new Map();
+  const add = range => comments.set(range.pos, sf.text.slice(range.pos, range.end));
+  const scan = (start, end) => {
+    const scanner = ts.createScanner(ts.ScriptTarget.ESNext, false, ts.LanguageVariant.Standard, sf.text, undefined, start, end - start);
+    for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+      if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia ||
+          token === ts.SyntaxKind.ShebangTrivia) add({ pos: scanner.getTokenPos(), end: scanner.getTextPos() });
+    }
+  };
+  let end = 0;
+  for (const st of sf.statements) {
+    const start = st.getStart(sf);
+    scan(end, start);
+    const record = inv.byNode.get(st);
+    if (record) {
+      for (const group of record.commentRanges) for (const range of group) covered.add(range.pos);
+    } else if (ts.isImportDeclaration(st) || isNamedExportList(ts, st)) {
+      scan(start, st.end);
+    }
+    end = st.end;
+  }
+  scan(end, sf.text.length);
+  return [...comments].filter(([pos]) => !covered.has(pos)).map(([, text]) => text);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Module evaluation
+
+/** The named imports that survive the TypeScript transform, including value re-exports. */
+function valueImports(side, inv) {
+  const { ts } = side;
+  const used = new Set();
+  for (const record of [...inv.decls.values(), ...inv.otherStatements.get(MAIN)]) {
+    if (hasModifier(ts, record.node, ts.SyntaxKind.DeclareKeyword)) continue;
+    for (const use of bindingSequence(side, inv, record)) {
+      if (use.meaning === "value") for (const binding of use.imports) if (!binding.typeOnly) used.add(binding.statement);
+    }
+  }
+  const byLocal = new Map(inv.imports.get(MAIN).map(x => [x.local, x]));
+  for (const st of side.sources.get(MAIN).statements) {
+    if (!isNamedExportList(ts, st) || st.isTypeOnly) continue;
+    for (const element of st.exportClause.elements) {
+      const binding = element.isTypeOnly ? undefined : byLocal.get((element.propertyName ?? element.name).text);
+      if (binding && !binding.typeOnly) used.add(binding.statement);
+    }
+  }
+  return used;
+}
+
+/** Follow static requests in source order, then evaluate the importing module's body. */
+function evaluationOrder(side, inv, used) {
+  const { ts } = side;
+  const events = [], dependencies = new Map(), external = new Set();
+  let asynchronous = false;
+  const visit = file => {
+    if (dependencies.has(file)) return;
+    const targets = [];
+    dependencies.set(file, targets);
+    const sf = side.sources.get(file);
+    const requests = new Map(inv.importStatements.get(file)
+      .filter(s => !s.node.importClause || used.has(s)).map(s => [s.node, s.request]));
+    for (const st of sf.statements) {
+      const request = ts.isExportDeclaration(st) && st.moduleSpecifier && !st.isTypeOnly
+        ? resolveImport(side, file, st.moduleSpecifier.text)
+        : requests.get(st);
+      if (!request) continue;
+      targets.push(request.identity);
+      if (!request.postfix && side.sources.has(request.resolved)) visit(request.resolved);
+      else if (!external.has(request.identity)) {
+        external.add(request.identity);
+        events.push(`module ${request.identity}`);
+      }
+    }
+    const other = new Map(inv.otherStatements.get(file).map(record => [record.node, record]));
+    for (const st of sf.statements) {
+      if (!hasExecution(ts, st)) continue;
+      const record = inv.byNode.get(st) ?? other.get(st);
+      if (record) events.push(record.key);
+      asynchronous ||= hasTopLevelAwait(ts, st);
+    }
+  };
+  visit(MAIN);
+  return { events, dependencies, asynchronous };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The proof
 
@@ -514,7 +662,7 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
 
   // 0. Folder hygiene, syntax, JSX only in .tsx, pragmas, and comments in import blocks.
   for (const file of [...headFiles.keys()].filter(inSplitFolder).sort(compare)) {
-    if (/\.tsx?$/.test(file) && !isSplitSource(file)) fail(`${file}: test or declaration file in the split folder`);
+    if (isTestOrDeclaration(file)) fail(`${file}: test or declaration file in the split folder`);
   }
   for (const [side, name] of [[base, "base"], [head, "head"]]) {
     for (const [file, sf] of side.sources) {
@@ -543,12 +691,18 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
     if (JSON.stringify(before) !== JSON.stringify(after)) fail(`${MAIN}: comment before or between imports changed`);
   }
 
-  // Tightening 3: MainWindow.tsx exports only through plain named lists and exported declarations.
+  // Unrecognised statements are frozen in MainWindow.tsx. Only plain export lists can be generated.
+  const otherBefore = b.otherStatements.get(MAIN), otherAfter = h.otherStatements.get(MAIN);
+  if (!sameSequence(otherBefore.map(s => s.text), otherAfter.map(s => s.text))) {
+    fail(`other top-level statements of ${MAIN} changed`);
+  }
+  const oldOther = new Set(otherBefore.map(s => s.text));
   for (const st of head.sources.get(MAIN).statements) {
-    const plainList = ts.isExportDeclaration(st) && !st.moduleSpecifier && st.exportClause && ts.isNamedExports(st.exportClause);
+    const text = () => st.getText(head.sources.get(MAIN));
     const defaultDeclaration = isDeclaration(ts, st) && hasModifier(ts, st, ts.SyntaxKind.DefaultKeyword);
-    if ((ts.isExportDeclaration(st) && !plainList) || ts.isExportAssignment(st) || defaultDeclaration) {
-      fail(`${MAIN}: export declaration other than a plain named list: ${firstLine(st.getText(head.sources.get(MAIN)))}`);
+    const otherExport = (ts.isExportDeclaration(st) && !isNamedExportList(ts, st)) || ts.isExportAssignment(st);
+    if (defaultDeclaration || (otherExport && !oldOther.has(text()))) {
+      fail(`${MAIN}: export declaration other than a plain named list: ${firstLine(text())}`);
     }
   }
   for (const d of h.decls.values()) if (d.file !== MAIN && d.isDefault) fail(`${d.file}: default export in a split file (${d.key})`);
@@ -567,21 +721,27 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   }
 
   // 1. Conservation: the same declarations, with the same text and the same comments.
+  for (const [file, sf] of head.sources) {
+    if (file !== MAIN && base.sources.has(file)) continue;
+    const was = base.sources.get(file);
+    if (!sameSequence(was ? otherComments(ts, was, b) : [], otherComments(ts, sf, h))) {
+      fail(`${file}: comments outside declarations changed`);
+    }
+  }
   const moved = [];
   for (const [key, was] of b.decls) {
     const now = h.decls.get(key);
     if (!now) { fail(`deleted or renamed: ${key} (${was.file})`); continue; }
     if (was.text !== now.text) fail(`text changed: ${key} (${was.file} -> ${now.file})`);
     if (was.comments !== now.comments) fail(`comment changed or detached: ${key} (${was.file} -> ${now.file})`);
+    if (!sameSequence(was.relativeImports, now.relativeImports)) {
+      fail(`relative import resolves differently: ${key} (${was.file} -> ${now.file})`);
+    }
     if (was.file !== now.file) {
       if (was.file !== MAIN) fail(`moved out of a split file: ${key} (${was.file} -> ${now.file})`);
       moved.push({ key, from: was.file, to: now.file, lines: now.lines });
-      const meta = node => {
-        if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword &&
-          !(ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === "env")) return true;
-        return ts.forEachChild(node, meta) ?? false;
-      };
-      if (meta(was.node)) fail(`moved declaration uses import.meta other than import.meta.env: ${key} (${was.file} -> ${now.file})`);
+      if (was.unsafeImportMeta) fail(`moved declaration uses import.meta other than import.meta.env: ${key} (${was.file} -> ${now.file})`);
+      if (was.computedImport) fail(`moved declaration uses a computed dynamic import: ${key} (${was.file} -> ${now.file})`);
     }
     if (was.file === now.file && was.exported !== now.exported && was.file !== MAIN) fail(`export changed without a move: ${key}`);
   }
@@ -614,55 +774,85 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   }
 
   // 3. Bindings: every identifier use resolves to the same thing as before, use by use.
-  for (const [key, was] of b.decls) {
-    const now = h.decls.get(key);
-    if (!now || was.text !== now.text) continue;
+  const checkBindings = (was, now) => {
+    if (!now || was.text !== now.text) return;
+    const { key } = was;
     const before = bindingSequence(base, b, was), after = bindingSequence(head, h, now);
-    if (before.length !== after.length) { fail(`binding changed in ${key}: the identifiers no longer correspond`); continue; }
+    if (before.length !== after.length) { fail(`binding changed in ${key}: the identifiers no longer correspond`); return; }
     const seen = new Set();
     for (let i = 0; i < before.length; i++) {
       if (before[i].binding === after[i].binding) continue;
       const message = `binding changed in ${key}: "${before[i].text}" was ${before[i].binding}, is ${after[i].binding}`;
       if (!seen.has(message)) { seen.add(message); fail(message); }
     }
-  }
+  };
+  for (const [key, was] of b.decls) checkBindings(was, h.decls.get(key));
+  for (const [i, was] of otherBefore.entries()) checkBindings(was, otherAfter[i]);
 
   // 4. Imports: MainWindow.tsx's older imports frozen, split imports after them, nothing new from
   // outside, every split import names an exported declaration, no way back to MainWindow.tsx, no cycle.
-  const olderImports = side => (side === base ? b : h).importStatements.get(MAIN)?.filter(s => !inSplitTarget(s.target)) ?? [];
+  const olderImports = inv => inv.importStatements.get(MAIN).filter(s => !s.request.split);
   {
-    const was = olderImports(base).map(s => s.node.getText(base.sources.get(MAIN)));
-    const now = olderImports(head).map(s => s.node.getText(head.sources.get(MAIN)));
-    if (was.length !== now.length || was.some((text, i) => text !== now[i])) {
+    const was = olderImports(b).map(s => s.node.getText(base.sources.get(MAIN)));
+    const now = olderImports(h).map(s => s.node.getText(head.sources.get(MAIN)));
+    if (!sameSequence(was, now)) {
       const i = was.findIndex((text, j) => text !== now[j]);
-      const at = i < 0 ? now.length : i;
+      const at = i < 0 ? was.length : i;
       fail(`older imports of ${MAIN} changed: statement ${at + 1} was ${JSON.stringify(firstLine(was[at] ?? "(none)"))}, is ${JSON.stringify(firstLine(now[at] ?? "(none)"))}`);
     }
   }
-  const mainTargets = (h.importStatements.get(MAIN) ?? []).map(s => s.target);
-  if (mainTargets.some((target, i) => !inSplitTarget(target) && mainTargets.slice(0, i).some(inSplitTarget))) {
-    fail(`${MAIN}: an import from the split folder comes before an older import (module evaluation order would change)`);
+  const splitImports = inv => inv.importStatements.get(MAIN).filter(s => s.request.split)
+    .map(s => JSON.stringify([s.node.getText(), s.request.identity]));
+  const oldSplit = splitImports(b);
+  let next = 0;
+  for (const text of splitImports(h)) if (text === oldSplit[next]) next++;
+  if (next !== oldSplit.length) fail(`existing split imports of ${MAIN} changed`);
+
+  let seenSplit = false;
+  for (const statement of h.importStatements.get(MAIN)) {
+    if (statement.request.split) seenSplit = true;
+    else if (seenSplit) {
+      fail(`${MAIN}: an import from the split folder comes before an older import (module evaluation order would change)`);
+      break;
+    }
   }
-  for (const [file, bindings] of h.imports) {
-    const known = new Set([...(b.imports.get(MAIN) ?? []), ...(b.imports.get(file) ?? [])].map(x => `${x.local}=${x.target}#${x.imported}`));
-    for (const x of bindings) {
-      if (file !== MAIN && x.target === MAIN_MODULE) { fail(`${file} imports ${MAIN} ("${x.local}")`); continue; }
-      if (inSplitTarget(x.target)) {
-        const target = head.moduleToFile.get(x.target);
-        if (!target) { fail(`${file}: import "${x.statement.specifier}" does not name a split source`); continue; }
-        if (x.imported === "default" || x.imported === "*") { fail(`${file}: default or namespace import from ${target}`); continue; }
-        const found = h.declsByFileName.get(`${target}\0${x.imported}`) ?? [];
-        if (!found.length) fail(`${file}: imports "${x.imported}", which ${target} does not declare`);
-        else if (!found.some(d => d.exported)) fail(`${file}: imports "${x.imported}", which ${target} does not export`);
-      } else if (x.target !== MAIN_MODULE && !known.has(`${x.local}=${x.target}#${x.imported}`)) {
-        fail(`${file}: new outside import ${x.local} from ${x.target}`);
+  const bindingKey = x => JSON.stringify([x.local, x.statement.request.identity, x.imported]);
+  for (const [file, statements] of h.importStatements) {
+    const known = new Set([...b.imports.get(MAIN), ...(b.imports.get(file) ?? [])].map(bindingKey));
+    const seen = new Set();
+    for (const statement of statements) {
+      const { node, specifier, request, bindings } = statement;
+      const { split, resolved, target, postfix } = request;
+      if (file !== MAIN && resolved === MAIN) { fail(`${file} imports ${MAIN} ("${specifier}")`); continue; }
+      if (!bindings.length && (file !== MAIN || split)) {
+        fail(`${file}: ${node.importClause ? "empty named" : "side-effect"} import "${specifier}"`);
+      }
+      if (split && (!resolved || postfix)) {
+        fail(`${file}: import "${specifier}" does not name a split source`);
+        continue;
+      }
+      if (split && !head.sources.has(resolved)) {
+        fail(`${file}: import "${specifier}" resolves to non-source file ${resolved}`);
+        continue;
+      }
+      for (const x of bindings) {
+        if (seen.has(x.local)) fail(`${file}: duplicate import binding "${x.local}"`);
+        seen.add(x.local);
+        if (split) {
+          if (x.imported === "default" || x.imported === "*") { fail(`${file}: default or namespace import from ${resolved}`); continue; }
+          const found = h.declsByFileName.get(`${resolved}\0${x.imported}`) ?? [];
+          if (!found.length) fail(`${file}: imports "${x.imported}", which ${resolved} does not declare`);
+          else if (!found.some(d => d.exported)) fail(`${file}: imports "${x.imported}", which ${resolved} does not export`);
+        } else if (!known.has(bindingKey(x))) {
+          fail(`${file}: new outside import ${x.local} from ${target}`);
+        }
       }
     }
   }
   const graph = new Map();
-  for (const [file, bindings] of h.imports) {
+  for (const [file, statements] of h.importStatements) {
     if (file === MAIN) continue;
-    graph.set(file, [...new Set(bindings.map(x => head.moduleToFile.get(x.target)).filter(t => t && t !== MAIN))].sort(compare));
+    graph.set(file, [...new Set(statements.map(s => s.request.resolved).filter(t => t !== MAIN && head.sources.has(t)))]);
   }
   const state = new Map();
   const walk = (file, trail) => {
@@ -673,6 +863,25 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
     state.set(file, 2);
   };
   for (const file of [...graph.keys()].sort(compare)) walk(file, []);
+
+  const usedBefore = valueImports(base, b), usedAfter = valueImports(head, h);
+  const evalBefore = evaluationOrder(base, b, usedBefore);
+  const evalAfter = evaluationOrder(head, h, usedAfter);
+  for (const { key, to } of moved) {
+    if (hasExecution(ts, h.decls.get(key).node) && !evalAfter.dependencies.has(to)) {
+      fail(`effectful declaration is unreachable from ${MAIN}: ${key} (${to})`);
+    }
+  }
+  // Postorder alone cannot prove scheduling across a changed async module graph.
+  if ((evalBefore.asynchronous || evalAfter.asynchronous) &&
+      JSON.stringify([...evalBefore.dependencies]) !== JSON.stringify([...evalAfter.dependencies])) {
+    fail("module evaluation order cannot be proved across top-level await with changed imports");
+  }
+  if (!sameSequence(evalBefore.events, evalAfter.events)) {
+    const prefix = evalBefore.events.findIndex((event, i) => event !== evalAfter.events[i]);
+    const at = prefix < 0 ? evalBefore.events.length : prefix;
+    fail(`module evaluation order changed: was ${evalBefore.events[at] ?? "(end)"}, is ${evalAfter.events[at] ?? "(end)"}`);
+  }
 
   // 5. MainWindow.tsx exports the same names, in the same space, bound to the same declarations.
   const surfaceBefore = exportSurface(base, b), surfaceAfter = exportSurface(head, h, fail);
@@ -685,28 +894,9 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   for (const d of h.decls.values()) if (d.mutable && d.exported) fail(`${d.file}: exported mutable binding ${d.names.join(", ")}`);
 
   // Orphaned older imports: a value use in base MainWindow.tsx and none in head (a report, not an error).
-  const valueUsed = (side, inv) => {
-    const used = new Set();
-    for (const d of inv.decls.values()) {
-      if (d.file !== MAIN) continue;
-      for (const use of bindingSequence(side, inv, d)) {
-        if (use.meaning === "value") for (const binding of use.imports) if (!binding.typeOnly) used.add(binding.statement);
-      }
-    }
-    const byLocal = new Map(inv.imports.get(MAIN).map(x => [x.local, x]));
-    for (const st of side.sources.get(MAIN).statements) {
-      if (!ts.isExportDeclaration(st) || st.isTypeOnly || st.moduleSpecifier || !st.exportClause || !ts.isNamedExports(st.exportClause)) continue;
-      for (const element of st.exportClause.elements) {
-        const binding = element.isTypeOnly ? undefined : byLocal.get((element.propertyName ?? element.name).text);
-        if (binding && !binding.typeOnly) used.add(binding.statement);
-      }
-    }
-    return used;
-  };
-  const usedBefore = valueUsed(base, b), usedAfter = valueUsed(head, h);
-  const headOlder = olderImports(head);
+  const headOlder = olderImports(h);
   const orphaned = [];
-  for (const statement of olderImports(base)) {
+  for (const statement of olderImports(b)) {
     if (statement.typeOnly || !usedBefore.has(statement)) continue;
     const text = statement.node.getText(base.sources.get(MAIN));
     const now = headOlder.find(s => s.node.getText(head.sources.get(MAIN)) === text);
