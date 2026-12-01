@@ -1009,7 +1009,9 @@ export interface PluginPatchApplicationRequest {
    * The embedding host must recheck before committing a deferred write. */
   signal?: AbortSignal;
   /** Host-only: call with the document this write committed, as it commits. The host grants the write's
-   * insertions by the identity of the objects actually inserted there, never by bare id. */
+   * insertions by the identity of the objects actually inserted there, never by bare id. Preferred. Without
+   * it, an ordinary command's insertions are pinned from one `getActiveDocument` read made as soon as this
+   * write returns; that read must answer with this commit's document, even if it settles later. */
   onCommitted?: (document: ChemDraftDocument) => void;
 }
 
@@ -1255,6 +1257,26 @@ async function waitForPageChoice<T>(choice: Promise<T>, signal: AbortSignal): Pr
     const answer = await Promise.race([unanswered, choice]);
     return signal.aborted ? "unanswered" : answer;
   } finally { signal.removeEventListener("abort", cancel); }
+}
+
+/**
+ * A deferred post-commit read (`committedDocumentAfterWrite`): its document, or nothing once `signal`
+ * aborts (the command ended or its plugin unregistered) or the read rejects. The abort releases the wait
+ * at once, without waiting for the embedder, and a read settling afterwards is ignored.
+ */
+async function committedReadUntilAbort(read: PromiseLike<ChemDraftDocument | undefined>,
+  signal: AbortSignal): Promise<ChemDraftDocument | undefined> {
+  let release!: () => void;
+  try {
+    const released = new Promise<undefined>(resolve => {
+      release = () => resolve(undefined);
+      signal.addEventListener("abort", release, { once: true });
+      if (signal.aborted) release();
+    });
+    // The rejection is consumed here, also when the race is already decided.
+    const document = await Promise.race([released, Promise.resolve(read).then(value => value, () => undefined)]);
+    return signal.aborted ? undefined : document;
+  } finally { signal.removeEventListener("abort", release); }
 }
 
 export function isRequestToolContext(context: PluginCommandContext, requestId: string): boolean {
@@ -2620,7 +2642,14 @@ export class PluginHost {
       // this write or an earlier one) now pins that insertion instead.
       const takenIds = new Set(checked.pages.flatMap(page => page.objects.map(object => object.id)));
       const inserted = parsedReceipt.objectIds.filter(id => insertedIds.has(id) || !takenIds.has(id));
-      const pins = insertionPins(checked, inserted.length ? committed ?? this.committedDocumentAfterWrite(invocation) : undefined, inserted);
+      let after = inserted.length ? committed ?? this.committedDocumentAfterWrite(invocation, signal) : undefined;
+      if (after && "then" in after) {
+        // Only an ordinary command's post-commit read is deferred (see committedDocumentAfterWrite). Check
+        // the command and its document again here, as the scope is published.
+        const settled = await after;
+        after = settled && this.postCommitReadCurrent(invocation, signal) ? settled : undefined;
+      }
+      const pins = insertionPins(checked, after, inserted);
       for (const id of pins.keys()) invocation.writeScope.add(id);
       invocation.writeScopePages = withPins(invocation.writeScopePages, pins);
       invocation.onAppliedPatch?.(parsedReceipt, pins);
@@ -2630,13 +2659,47 @@ export class PluginHost {
 
   /**
    * For an embedder that does not report the document its write committed (`onCommitted`): the active
-   * document right after the write returned, when it is still the invocation's document and can be read
-   * without waiting. Otherwise nothing, so the write's insertions get no grant (fail closed).
+   * document read once, immediately after the write returned, while the invocation still runs on its own
+   * document. The embedder must answer that read with the state of this commit, even when it settles the
+   * promise later; the host never polls a later snapshot and never retries the write.
+   *
+   * A synchronous answer is used as it is, with no extra wait. A promise is awaited for an ordinary
+   * command only (the legacy assistant tool path keeps its 0.1.26 behaviour: no deferred grant), and only
+   * until the command ends or its plugin unregisters; the caller checks `postCommitReadCurrent` again
+   * once it settles. Any mismatch, abort, missing document, or a throw or rejection while reading the key
+   * or the document makes the grant unavailable: nothing, so the write's insertions get no scope (fail
+   * closed), and its committed receipt still stands.
    */
-  private committedDocumentAfterWrite(invocation: ActiveCommandInvocation): ChemDraftDocument | undefined {
-    if (this.getActiveDocumentKey && this.getActiveDocumentKey() !== invocation.documentKey) return undefined;
-    const current = this.getActiveDocument?.();
-    return current && !("then" in current) ? current : undefined;
+  private committedDocumentAfterWrite(invocation: ActiveCommandInvocation, signal: AbortSignal):
+    ChemDraftDocument | undefined | Promise<ChemDraftDocument | undefined> {
+    if (!this.postCommitReadCurrent(invocation, signal)) return undefined;
+    let read: ChemDraftDocument | undefined | Promise<ChemDraftDocument | undefined>;
+    try {
+      read = this.getActiveDocument?.();
+    } catch {
+      return undefined;
+    }
+    if (!read || !("then" in read)) return read && this.postCommitReadCurrent(invocation, signal) ? read : undefined;
+    if (invocation.tool) {
+      // Discarded: consume a rejection so it is never reported as unhandled.
+      Promise.resolve(read).catch(() => {});
+      return undefined;
+    }
+    return committedReadUntilAbort(read, signal);
+  }
+
+  /**
+   * Whether a post-commit read may still grant: the invocation is on the document it was invoked on and,
+   * for an ordinary command, has not ended (its signal aborts on command end and on unregister). The
+   * legacy assistant tool path keeps its key-only check. A throw while reading the key counts as a change.
+   */
+  private postCommitReadCurrent(invocation: ActiveCommandInvocation, signal: AbortSignal): boolean {
+    if (!invocation.tool && signal.aborted) return false;
+    try {
+      return !this.getActiveDocumentKey || this.getActiveDocumentKey() === invocation.documentKey;
+    } catch {
+      return false;
+    }
   }
 
   /**
