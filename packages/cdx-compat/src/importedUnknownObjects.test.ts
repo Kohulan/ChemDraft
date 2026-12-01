@@ -173,6 +173,33 @@ describe("legacy CurveType bitfield on <curve>", () => {
     expect(graphicBySourceId(requireDocument(result), "c4").data.pathClosed).toBe(true);
   });
 
+  describe("arrow bits against the per-end Arrowhead attributes", () => {
+    const curve = (attributes: string) => `<CDXML><page id="p1"><curve id="k1" ${attributes} CurvePoints="100 100 120 80 140 100 120 120"/></page></CDXML>`;
+    const ignoredWarnings = (attributes: string) => openChemDraftPayload(curve(attributes)).warnings
+      .filter(warning => warning.code === "cdxml.curve_type_flags_ignored");
+
+    it("reports the end arrow bit when only ArrowheadType is present", () => {
+      const warnings = ignoredWarnings('CurveType="8" ArrowheadType="Solid"');
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0].message).toContain("arrow at end");
+    });
+
+    it("reports the start arrow bit when only ArrowheadHead is present", () => {
+      const warnings = ignoredWarnings('CurveType="16" ArrowheadHead="Full"');
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0].message).toContain("arrow at start");
+    });
+
+    it("does not report the end arrow bit when ArrowheadHead is present", () => {
+      expect(ignoredWarnings('CurveType="8" ArrowheadHead="Full"')).toEqual([]);
+    });
+
+    it("lets ArrowheadHead=None and ArrowheadTail override their own ends", () => {
+      expect(ignoredWarnings('CurveType="8" ArrowheadHead="None"')).toEqual([]);
+      expect(ignoredWarnings('CurveType="16" ArrowheadTail="Full"')).toEqual([]);
+    });
+  });
+
   it("keeps the source CurveType and closed/filled state through a visible CDXML round trip", () => {
     const document = requireDocument(openChemDraftPayload(source));
     // No embedded payload, so the reopened curves are read back from the visible CDXML alone.
@@ -362,5 +389,93 @@ describe("unknown objects in a payload-stripped codec-v1 visible layer", () => {
     const bracket = unknownBySourceId(document, "g9");
     expect(bracket.sourceObjectType).toBe("graphic");
     expect(frameOf(bracket)).toEqual(frame(100, 200, 110, 300));
+  });
+
+  const groupOf = (document: ChemDraftDocument, id: string) => {
+    const group = document.pages[0].objects.find(object => object.type === "group" && object.compatibility?.originalId === id);
+    expect(group, `group for source id ${id}`).toBeDefined();
+    return group as Extract<DocumentObject, { type: "group" }>;
+  };
+  const expectGroupFrameIsMemberUnion = (document: ChemDraftDocument, id: string, memberCount: number) => {
+    const group = groupOf(document, id);
+    const members = group.childObjectIds.map(childId => {
+      const member = document.pages[0].objects.find(object => object.id === childId);
+      expect(member, `member ${childId}`).toBeDefined();
+      return member!;
+    });
+    expect(members).toHaveLength(memberCount);
+    const left = Math.min(...members.map(member => member.x));
+    const top = Math.min(...members.map(member => member.y));
+    const right = Math.max(...members.map(member => member.x + member.width));
+    const bottom = Math.max(...members.map(member => member.y + member.height));
+    const actual = frameOf(group);
+    expect(actual.x).toBeCloseTo(left);
+    expect(actual.y).toBeCloseTo(top);
+    expect(actual.width).toBeCloseTo(right - left);
+    expect(actual.height).toBeCloseTo(bottom - top);
+  };
+
+  it("gives a group of two x-first rectangles the union of its members' frames", () => {
+    const document = requireDocument(openChemDraftPayload(v1(`<group id="g7">
+      <graphic id="r1" GraphicType="Rectangle" BoundingBox="100 200 140 260"/>
+      <graphic id="r2" GraphicType="Rectangle" BoundingBox="300 220 360 240"/>
+    </group>`)));
+    expectTransposedAtoms(document);
+    expectGroupFrameIsMemberUnion(document, "g7", 2);
+  });
+
+  it("gives a group of a fragment and a rectangle the union of its members' frames", () => {
+    const document = requireDocument(openChemDraftPayload(v1(`<group id="g8">
+      <fragment id="f9">
+        <n id="a9" p="400 150"/>
+        <n id="a10" p="400 186"/>
+        <b id="b9" B="a9" E="a10" Order="1"/>
+      </fragment>
+      <graphic id="r3" GraphicType="Rectangle" BoundingBox="100 200 140 260"/>
+    </group>`)));
+    expectTransposedAtoms(document);
+    expectGroupFrameIsMemberUnion(document, "g8", 2);
+  });
+});
+
+describe("a byte-authored binary CDX group of unknown objects, without a native envelope", () => {
+  // Little-endian object/property format as in cdxBinary.test.ts. Binary rectangles are
+  // top/left/bottom/right; the importer reads them as left/top/right/bottom. This is synthetic
+  // coverage of the binary input path, not a file produced by another program.
+  const u16 = (value: number) => [value & 255, value >>> 8 & 255];
+  const u32 = (value: number) => [...u16(value), ...u16(value >>> 16)];
+  const ascii = (text: string) => [...new TextEncoder().encode(text)];
+  const header = [...ascii("VjCD0100"), 4, 3, 2, 1, ...Array(10).fill(0)];
+  const property = (tag: number, bytes: number[]) => [...u16(tag), ...u16(bytes.length), ...bytes];
+  const object = (tag: number, id: number, ...inner: number[][]) => [...u16(tag), ...u32(id), ...inner.flat(), 0, 0];
+  const coord = (value: number) => u32(Math.round(value * 65536));
+  const rectangle = (top: number, left: number, bottom: number, right: number) => property(0x0204, [top, left, bottom, right].flatMap(coord));
+
+  const bytes = new Uint8Array([...header, ...object(0x8000, 0,
+    object(0x8001, 1, rectangle(0, 0, 612, 792),
+      object(0x8002, 10,
+        object(0x8025, 11, rectangle(40, 100, 100, 180)),
+        object(0x8009, 12, rectangle(150, 220, 170, 400)))))]);
+
+  it("places each child at its own asymmetric frame, with the group on their union and one warning per child", () => {
+    const result = importCdx(bytes);
+    expect(result.source).not.toBe("native-payload");
+    const document = requireDocument(result);
+    const bioshape = unknownBySourceId(document, "11");
+    const embedded = unknownBySourceId(document, "12");
+    expect(bioshape.sourceObjectType).toBe("bioshape");
+    expect(embedded.sourceObjectType).toBe("embeddedobject");
+    expect(frameOf(bioshape)).toEqual(frame(100, 40, 180, 100));
+    expect(frameOf(embedded)).toEqual(frame(220, 150, 400, 170));
+    const group = document.pages[0].objects.find(object => object.type === "group" && object.compatibility?.originalId === "10");
+    expect(group).toBeDefined();
+    const expectedGroup = frame(100, 40, 400, 170);
+    const actualGroup = frameOf(group!);
+    for (const key of ["x", "y", "width", "height"] as const) expect(actualGroup[key]).toBeCloseTo(expectedGroup[key]);
+    const unsupported = result.warnings.filter(warning => warning.code === "cdxml.object_import_unsupported");
+    expect(unsupported.map(warning => warning.message)).toEqual([
+      'Imported unsupported CDX object "bioshape" as an unknown compatibility object.',
+      'Imported unsupported CDX object "embeddedobject" as an unknown compatibility object.'
+    ]);
   });
 });

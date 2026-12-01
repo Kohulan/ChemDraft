@@ -4540,10 +4540,25 @@ function applyImportTransformToPageObjects(
     return page;
   }
 
-  return {
-    ...page,
-    objects: page.objects.map((object) => transposeImportedObject(object))
-  };
+  // A group's frame was the union of its members before the transpose. Members tagged x-first are not
+  // swapped, so the swapped group box no longer encloses them. Members precede their group in page
+  // order (a nested group included), so each group takes the union of its already transformed members.
+  const transformedById = new Map<string, DocumentObject>();
+  const objects = page.objects.map((source) => {
+    let object = transposeImportedObject(source);
+    if (object.type === "group") {
+      const bounds = unionObjectBounds(object.childObjectIds.flatMap((id) => {
+        const member = transformedById.get(id);
+        return member === undefined ? [] : [member];
+      }));
+      if (bounds !== undefined) {
+        object = { ...object, ...bounds };
+      }
+    }
+    transformedById.set(object.id, object);
+    return object;
+  });
+  return { ...page, objects };
 }
 
 /**
@@ -6192,9 +6207,11 @@ function ignoredCdxCurveTypeFlags(attributes: Record<string, string>): string[] 
   if (attributes.LineType === undefined) {
     for (const [bit, name] of CDX_CURVE_TYPE_LINE_FLAGS) if (curveType & bit) ignored.push(name);
   }
-  // Arrowheads are read from ArrowheadHead/ArrowheadTail/ArrowheadType; with none of those the bits would be lost.
-  if (["ArrowheadHead", "ArrowheadTail", "ArrowheadType"].every(name => attributes[name] === undefined)) {
-    for (const [bit, name] of CDX_CURVE_TYPE_ARROW_FLAGS) if (curveType & bit) ignored.push(name);
+  // Heads are read per end: ArrowheadHead is the end head and ArrowheadTail the start head, and ArrowheadType
+  // alone draws neither. An end's bits are lost unless that end's own attribute is present (even as None).
+  for (const [bit, name] of CDX_CURVE_TYPE_ARROW_FLAGS) {
+    const attribute = name.endsWith("at end") ? "ArrowheadHead" : "ArrowheadTail";
+    if (curveType & bit && attributes[attribute] === undefined) ignored.push(name);
   }
   if (curveType & CDX_CURVE_TYPE_DOUBLED) ignored.push("doubled");
   const unknown = curveType & ~CDX_CURVE_TYPE_KNOWN & 0xffff;
