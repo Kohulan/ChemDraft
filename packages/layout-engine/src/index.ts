@@ -2090,17 +2090,7 @@ function planNativeMoleculeGraphSvg(
   // Per-labeled-atom depth weight, derived from the incident bonds' baked weights (the SAME
   // derivation the live overlay runs), so labels depth-cue in lock-step with the bonds and the
   // flatten-on-release commit changes nothing visually.
-  const incidentBondWeights = new Map<string, (number | undefined)[]>();
-  for (const bond of object.bonds) {
-    for (const atomId of [bond.fromAtomId, bond.toAtomId]) {
-      const list = incidentBondWeights.get(atomId) ?? [];
-      list.push(bond.display?.depthWeight);
-      incidentBondWeights.set(atomId, list);
-    }
-  }
-  const labelDepthWeightByAtomId = new Map<string, number | undefined>(
-    atomLabels.map((plan) => [plan.atom.id, averageDefinedDepthWeights(incidentBondWeights.get(plan.atom.id) ?? [])])
-  );
+  const labelDepthWeightByAtomId = moleculeLabelDepthWeights(object, atomLabels.map((plan) => plan.atom.id));
   const fillRings = nativeMoleculeRings(object);
   const fillUnderlayFragments = moleculeFillUnderlayFragments(object, fillRings);
   // Paint labels far → near so a nearer heteroatom's glyph sits over a farther one where the 3D
@@ -2164,16 +2154,34 @@ function planNativeMoleculeGraphSvg(
     ]);
   });
   const indicatorFragments = moleculeStructureIndicatorFragments(object, drawingStyle, moleculeStrokeOpacity);
-  const atomHitFragments = object.atoms.map((atom) =>
-    elementFragment("circle", `atom-hit-${object.id}-${atom.id}`, {
-      class: "native-atom-hit-target",
-      "data-hit-target": "atom",
-      "data-atom-id": atom.id,
-      cx: atom.x,
-      cy: atom.y,
-      r: 8
-    })
-  );
+  // A terminal ammonium's sign drawn clear of its bond can lie outside its atom's circle; it is still that
+  // atom's label, so it gets a target of its own: the same box the coordinate lookup reads
+  // (`nativeAtomLabelChargeHitBoxes`). Under the atom circles, so a circle keeps any point both cover.
+  const chargeHitBoxes = atomLabelChargeHitBoxes(object, atomLabels, labelDepthWeightByAtomId);
+  if (!atomLabelChargeHitBoxCache.has(object)) atomLabelChargeHitBoxCache.set(object, chargeHitBoxes);
+  const atomHitFragments = [
+    ...chargeHitBoxes.map((box) =>
+      elementFragment("rect", `atom-charge-hit-${object.id}-${box.atomId}`, {
+        class: "native-atom-hit-target",
+        "data-hit-target": "atom",
+        "data-atom-id": box.atomId,
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height
+      })
+    ),
+    ...object.atoms.map((atom) =>
+      elementFragment("circle", `atom-hit-${object.id}-${atom.id}`, {
+        class: "native-atom-hit-target",
+        "data-hit-target": "atom",
+        "data-atom-id": atom.id,
+        cx: atom.x,
+        cy: atom.y,
+        r: 8
+      })
+    )
+  ];
   const effectSource = moleculeEffectSourceFragment(
     object,
     effects,
@@ -6889,6 +6897,10 @@ export function planMoleculeAtomLabels(
   resolution: NativeBondOrderResolution = nativeBondOrderResolution(object.atoms, object.bonds)
 ): AtomLabelPlan[] {
   const drawingStyle = nativeDrawingStyleFromObjectStyle(object.style);
+  // Derived once per molecule, on the first moved sign: one pass over the bonds, not one per sign.
+  let depthWeights: ReadonlyMap<string, number | undefined> | undefined;
+  const depthWeightOf = (atomId: string) =>
+    (depthWeights ??= moleculeLabelDepthWeights(object, object.atoms.map((candidate) => candidate.id))).get(atomId);
   return object.atoms.flatMap((atom) => {
     const atomLabelStyle = nativeMoleculeAtomLabelStyle(object, atom.id, drawingStyle);
     const plan = planAtomLabel(
@@ -6904,10 +6916,109 @@ export function planMoleculeAtomLabels(
     const strokes = clearOf ? terminalAmmoniumBondStrokes(object, atom, drawingStyle) : undefined;
     // A terminal ammonium's sign clears every stroke its bond draws. `labelAnchor` stays what
     // `nonElementAtomLabelPlacement` gave, as the live Spin 3D overlay sees it.
-    return [strokes?.length
+    const planned = strokes?.length
       ? { ...plan, layout: atomLabelLayout(plan.label, plan.drawingStyle, { ...plan.labelAnchor!, chargeClearOfBond: { ...clearOf!, strokes } }) }
-      : plan];
+      : plan;
+    return [withDepthCuedChargeBounds(planned, depthWeightOf)];
   });
+}
+
+/**
+ * A terminal ammonium's sign drawn clear of its bond (`AtomLabelLayout.chargeBounds`) can sit outside its
+ * atom's hit circle, and its fill is scaled about the label anchor by the depth cue (`depthCuedLabelScale`)
+ * while selection reads the unscaled `bounds`. So `bounds` here also encloses the sign's run box as it is
+ * drawn, scaled; `bodyBounds`, which the bond is clipped against, stays the body's alone. Every other plan,
+ * and any drawn at scale 1, is returned as it was.
+ */
+function withDepthCuedChargeBounds(plan: AtomLabelPlan, depthWeightOf: (atomId: string) => number | undefined): AtomLabelPlan {
+  const { bounds, chargeBounds } = plan.layout;
+  if (!chargeBounds) return plan;
+  const scale = depthCuedLabelScale(depthWeightOf(plan.atom.id));
+  if (scale === 1) return plan;
+  const x = Math.min(bounds.x, chargeBounds.x * scale);
+  const y = Math.min(bounds.y, chargeBounds.y * scale);
+  const right = Math.max(bounds.x + bounds.width, (chargeBounds.x + chargeBounds.width) * scale);
+  const bottom = Math.max(bounds.y + bounds.height, (chargeBounds.y + chargeBounds.height) * scale);
+  return { ...plan, layout: { ...plan.layout, bounds: { x, y, width: right - x, height: bottom - y } } };
+}
+
+/**
+ * Per labelled atom, the depth weight its label is cued with: the average of its incident bonds' baked
+ * weights, the same derivation the live Spin 3D overlay runs, so labels depth-cue in lock-step with the
+ * bonds and flattening on release changes nothing visually.
+ */
+function moleculeLabelDepthWeights(object: MoleculeObject, atomIds: Iterable<string>): Map<string, number | undefined> {
+  const incidentBondWeights = new Map<string, (number | undefined)[]>();
+  for (const bond of object.bonds) {
+    for (const atomId of [bond.fromAtomId, bond.toAtomId]) {
+      const list = incidentBondWeights.get(atomId) ?? [];
+      list.push(bond.display?.depthWeight);
+      incidentBondWeights.set(atomId, list);
+    }
+  }
+  return new Map<string, number | undefined>(
+    [...atomIds].map((atomId) => [atomId, averageDefinedDepthWeights(incidentBondWeights.get(atomId) ?? [])])
+  );
+}
+
+/** A terminal ammonium's moved sign as an atom hit box, in the molecule's own (unrotated) page coordinates. */
+export interface NativeAtomLabelChargeHitBox {
+  atomId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * The box a terminal ammonium's sign drawn clear of its bond is hit by: its run box
+ * (`AtomLabelLayout.chargeBounds`) scaled about the label anchor by the depth cue, as the fill is drawn.
+ * Undefined for every label whose sign was not moved, which keeps the atom circle as its only target.
+ */
+function atomLabelChargeHitBox(plan: AtomLabelPlan, depthWeight: number | undefined): NativeAtomLabelChargeHitBox | undefined {
+  const box = plan.layout.chargeBounds;
+  if (!box) return undefined;
+  const scale = depthCuedLabelScale(depthWeight);
+  return {
+    atomId: plan.atom.id,
+    x: plan.anchor.x + box.x * scale,
+    y: plan.anchor.y + box.y * scale,
+    width: box.width * scale,
+    height: box.height * scale
+  };
+}
+
+function atomLabelChargeHitBoxes(
+  object: MoleculeObject,
+  plans: readonly AtomLabelPlan[],
+  depthWeights?: ReadonlyMap<string, number | undefined>
+): readonly NativeAtomLabelChargeHitBox[] {
+  const moved = plans.filter((plan) => plan.layout.chargeBounds);
+  if (moved.length === 0) return [];
+  const weights = depthWeights ?? moleculeLabelDepthWeights(object, moved.map((plan) => plan.atom.id));
+  return moved.flatMap((plan) => {
+    const box = atomLabelChargeHitBox(plan, weights.get(plan.atom.id));
+    return box ? [box] : [];
+  });
+}
+
+// Molecule objects are immutable, so a pointer move reads the boxes the canvas render computed.
+const atomLabelChargeHitBoxCache = new WeakMap<MoleculeObject, readonly NativeAtomLabelChargeHitBox[]>();
+
+/**
+ * Every terminal ammonium sign in the molecule that is drawn clear of its bond, as the atom hit boxes the
+ * canvas draws for it (`native-atom-hit-target` rects): the editor's coordinate lookup uses the same boxes,
+ * so a click on the visible sign picks its atom with or without a hit-target hint. Empty for a molecule with
+ * no such label. Cached per molecule object. The boxes are measured in `object`'s own label font, so pass the
+ * molecule as it is painted: while the canvas draws a handwriting label in its sans fallback, that copy.
+ */
+export function nativeAtomLabelChargeHitBoxes(object: MoleculeObject): readonly NativeAtomLabelChargeHitBox[] {
+  let boxes = atomLabelChargeHitBoxCache.get(object);
+  if (!boxes) {
+    boxes = atomLabelChargeHitBoxes(object, planMoleculeAtomLabels(object));
+    atomLabelChargeHitBoxCache.set(object, boxes);
+  }
+  return boxes;
 }
 
 /**
@@ -8882,7 +8993,9 @@ function nativeBoldBondPolygons(object: MoleculeObject, segment: PageMoleculeBon
     let from = start, to = end;
     for (const label of planMoleculeAtomLabels(object, resolution)) {
       if (![segment.bond.fromAtomId, segment.bond.toAtomId].includes(label.atom.id)) continue;
-      const box = label.layout.bounds;
+      // The label body, as every other bond clip reads it (`atomLabelBoundsRelativeToAtom`): a terminal
+      // ammonium's sign sits clear of this bond, and `bounds` (selection) also holds its depth-scaled ink.
+      const box = label.layout.bodyBounds ?? label.layout.bounds;
       const projections = [box.x, box.x + box.width].flatMap(x => [box.y, box.y + box.height]
         .map(y => project({ x: label.atom.x + x, y: label.atom.y + y })));
       if (label.atom.id === segment.bond.fromAtomId) from = Math.max(from, ...projections);
