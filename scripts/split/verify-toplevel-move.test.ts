@@ -313,7 +313,7 @@ describe("verify-toplevel-move: checks beyond the 34 kinds", () => {
   });
 });
 
-describe("verify-toplevel-move: round-two regressions", () => {
+describe("verify-toplevel-move: round-two and round-three regressions", () => {
   const LEAF = `${SPLIT_DIR}/leaf.ts`;
   const LEAF_IMPORT = 'import { leaf } from "./documentWindow/leaf";';
   const LEAF_EXPORT = "export { leaf };";
@@ -435,6 +435,94 @@ describe("verify-toplevel-move: round-two regressions", () => {
     const commented = addComment(tree);
     expect(verify(commented, tree).errors.join("\n")).toContain("comments outside declarations changed");
     expect(verify(commented, commented).errors).toEqual([]);
+  });
+
+  it("rejects value imports of declare targets and permits a type-only import", () => {
+    const ambient = [
+      "export declare const leaf: number;",
+      "export declare function readLeaf(): number;",
+      "export declare class Leaf {}"
+    ];
+    const typeOnly = "declare class LeafType {}";
+    const useType = "function asLeafType(value: LeafType) { return value; }";
+    const head = withFile(main(
+      'import { leaf, readLeaf, Leaf, type LeafType } from "./documentWindow/leaf";',
+      useType, "export { leaf, readLeaf, Leaf };"
+    ), LEAF, join(...ambient, exported(typeOnly)));
+    expect(verify(main(...ambient, typeOnly, useType), head).errors).toEqual(
+      ["leaf", "readLeaf", "Leaf"].map(name => `${MAIN}: imports "${name}" as a value, but ${LEAF} only exports a declare declaration for it`)
+    );
+  });
+
+  it("accepts pure consts moved across effects and split imports in reverse order", () => {
+    const first = 'const first = console.log("first");';
+    const scalars = 'export const scalars = [1, "text", 2n, true, false, null, `plain`];';
+    const arrow = "export const arrow = async () => await Promise.resolve(1);";
+    const nested = 'export const nested = ({ data: [1, { flag: true }], wrap: function () { return 1; } } as const) satisfies object;';
+    const asserted = 'export const asserted = "text" as string;';
+    const head = withFile(withFile(main(
+      'import { nested, asserted } from "./documentWindow/nested";',
+      'import { scalars, arrow } from "./documentWindow/leaf";',
+      first, "export { scalars, arrow, nested, asserted };"
+    ), LEAF, join(scalars, arrow)), `${SPLIT_DIR}/nested.ts`, join(nested, asserted));
+    const result = verify(main(first, scalars, arrow, nested, asserted), head);
+    expect(result.errors).toEqual([]);
+    expect(result.summary.moved).toBe(4);
+  });
+
+  it.each([
+    ["a call", 'console.log("leaf")'],
+    ["an identifier read", "source"],
+    ["a member read", "source.value"],
+    ["an element read", 'source["value"]'],
+    ["new", "new Date()"],
+    ["an object spread", "{ ...{ value: 1 } }"],
+    ["an array spread", "[...[1]]"],
+    ["a template substitution", "`value: ${1}`"],
+    ["a tagged template", "String.raw`value`"],
+    ["a nested read inside a type assertion", "([{ value: source }] as const) satisfies object"],
+    ["a computed key", '{ ["value"]: 1 }'],
+    ["a getter", "{ get value() { return 1; } }"],
+    ["a setter", "{ set value(next: number) {} }"],
+    ["a class expression", "class {}"],
+    ["a regex literal", "/leaf/"],
+    ["a bare undefined", "undefined"],
+    ["a unary expression", "-1"],
+    ["a binary expression", "1 + 1"],
+    ["a conditional expression", "true ? 1 : 2"],
+    ["void", "void 0"],
+    ["typeof", "typeof 1"],
+    ["delete", "delete ({ value: 1 }).value"]
+  ])("rejects moving a const initialized with %s ahead of an earlier effect", (_, initializer) => {
+    const sourceImport = 'import { source } from "./source";';
+    const first = 'const first = console.log("first");';
+    const leaf = `export const leaf = ${initializer};`;
+    const head = withFile(main(sourceImport, LEAF_IMPORT, first, LEAF_EXPORT), LEAF,
+      join(sourceImport.replace("./source", "../source"), leaf));
+    expect(verify(main(sourceImport, first, leaf), head).errors).toEqual([
+      "module evaluation order changed: was value:first, is value:leaf"
+    ]);
+  });
+
+  it("keeps const destructuring with a default value in evaluation order", () => {
+    const first = 'const first = console.log("first");';
+    const leaf = 'export const { leaf = console.log("leaf") } = {};';
+    const head = withFile(main(LEAF_IMPORT, first, LEAF_EXPORT), LEAF, join(leaf));
+    expect(verify(main(first, leaf), head).errors).toEqual([
+      "module evaluation order changed: was value:first, is value:leaf"
+    ]);
+  });
+
+  it("rejects aliasing the same split export twice in one or two statements", () => {
+    for (const imports of [
+      'import { leaf, leaf as leaf2 } from "./documentWindow/leaf";',
+      `${LEAF_IMPORT}\nimport { leaf as leaf2 } from "./documentWindow/leaf.js";`
+    ]) {
+      const head = edit(after(), MAIN, LEAF_IMPORT, imports);
+      expect(verify(before(), head).errors).toEqual([
+        `${MAIN}: duplicate import of "leaf" from ${LEAF} (as "leaf2")`
+      ]);
+    }
   });
 });
 

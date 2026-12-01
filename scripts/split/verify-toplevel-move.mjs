@@ -222,9 +222,42 @@ function isDeclaration(ts, st) {
 const isNamedExportList = (ts, st) => ts.isExportDeclaration(st) && !st.moduleSpecifier &&
   st.exportClause && ts.isNamedExports(st.exportClause);
 
+/** Allow only expressions that build a value without evaluating code or reading a binding. */
+function isPureInitializer(ts, node) {
+  switch (node.kind) {
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.StringLiteral:
+    case ts.SyntaxKind.BigIntLiteral:
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+    case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+    case ts.SyntaxKind.ArrowFunction:
+    case ts.SyntaxKind.FunctionExpression:
+      return true;
+    case ts.SyntaxKind.ParenthesizedExpression:
+    case ts.SyntaxKind.AsExpression:
+    case ts.SyntaxKind.SatisfiesExpression:
+    case ts.SyntaxKind.TypeAssertionExpression:
+      return isPureInitializer(ts, node.expression);
+    case ts.SyntaxKind.ArrayLiteralExpression:
+      return node.elements.every(element => isPureInitializer(ts, element));
+    case ts.SyntaxKind.ObjectLiteralExpression:
+      return node.properties.every(property => ts.isPropertyAssignment(property) &&
+        !ts.isComputedPropertyName(property.name) && isPureInitializer(ts, property.initializer));
+    default:
+      return false;
+  }
+}
+
 function hasExecution(ts, st) {
   if (hasModifier(ts, st, ts.SyntaxKind.DeclareKeyword)) return false;
-  if (ts.isVariableStatement(st)) return st.declarationList.declarations.some(d => d.initializer);
+  if (ts.isVariableStatement(st)) {
+    const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    // Destructuring can execute code through property reads, iterators, or defaults.
+    return st.declarationList.declarations.some(d => d.initializer &&
+      (!isConst || !ts.isIdentifier(d.name) || !isPureInitializer(ts, d.initializer)));
+  }
   return !ts.isFunctionDeclaration(st) && !ts.isTypeAliasDeclaration(st) && !ts.isInterfaceDeclaration(st) &&
     !ts.isExportDeclaration(st) && !ts.isEmptyStatement(st);
 }
@@ -820,6 +853,7 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   for (const [file, statements] of h.importStatements) {
     const known = new Set([...b.imports.get(MAIN), ...(b.imports.get(file) ?? [])].map(bindingKey));
     const seen = new Set();
+    const seenSplitExports = new Set();
     for (const statement of statements) {
       const { node, specifier, request, bindings } = statement;
       const { split, resolved, target, postfix } = request;
@@ -836,13 +870,25 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
         continue;
       }
       for (const x of bindings) {
-        if (seen.has(x.local)) fail(`${file}: duplicate import binding "${x.local}"`);
+        const duplicateLocal = seen.has(x.local);
+        if (duplicateLocal) fail(`${file}: duplicate import binding "${x.local}"`);
         seen.add(x.local);
         if (split) {
           if (x.imported === "default" || x.imported === "*") { fail(`${file}: default or namespace import from ${resolved}`); continue; }
-          const found = h.declsByFileName.get(`${resolved}\0${x.imported}`) ?? [];
+          const exportKey = `${resolved}\0${x.imported}`;
+          if (!duplicateLocal && seenSplitExports.has(exportKey)) {
+            fail(`${file}: duplicate import of "${x.imported}" from ${resolved} (as "${x.local}")`);
+          }
+          seenSplitExports.add(exportKey);
+          const found = h.declsByFileName.get(exportKey) ?? [];
           if (!found.length) fail(`${file}: imports "${x.imported}", which ${resolved} does not declare`);
           else if (!found.some(d => d.exported)) fail(`${file}: imports "${x.imported}", which ${resolved} does not export`);
+          else if (!x.typeOnly) {
+            const values = found.filter(d => d.exported && d.meanings.has("value"));
+            if (values.length && values.every(d => hasModifier(ts, d.node, ts.SyntaxKind.DeclareKeyword))) {
+              fail(`${file}: imports "${x.imported}" as a value, but ${resolved} only exports a declare declaration for it`);
+            }
+          }
         } else if (!known.has(bindingKey(x))) {
           fail(`${file}: new outside import ${x.local} from ${target}`);
         }
