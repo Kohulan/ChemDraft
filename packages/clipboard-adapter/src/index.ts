@@ -1144,6 +1144,19 @@ function parseV2000Molfile(molfile: string): ParsedMolfileGraph {
     if (!Number.isInteger(fromIndex) || !Number.isInteger(toIndex)) {
       throw new Error(`V2000 bond ${index + 1} has invalid atom references.`);
     }
+    // A bond naming an atom the file does not have cannot be inserted; dropping it would silently
+    // change the structure (C-00 C5), so the whole molfile is refused.
+    for (const end of [fromIndex, toIndex]) {
+      if (end < 1) {
+        throw new Error(`V2000 bond ${index + 1} refers to atom ${end}, but atom numbers start at 1.`);
+      }
+      if (end > atoms.length) {
+        throw new Error(`V2000 bond ${index + 1} refers to atom ${end}, but the molfile has ${atoms.length} atoms.`);
+      }
+    }
+    if (fromIndex === toIndex) {
+      throw new Error(`V2000 bond ${index + 1} joins atom ${fromIndex} to itself.`);
+    }
 
     // Some writers use the V3000 coordination type in V2000 bond blocks. Preserve its dative
     // meaning exactly as the V3000 reader does, because treating it as an ordinary single bond
@@ -1455,6 +1468,7 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
   let section: "atom" | "bond" | undefined;
   const atoms: ParsedClipboardAtom[] = [];
   const bonds: ParsedClipboardBond[] = [];
+  const bondEnds: { number: number; fromIndex: number; toIndex: number }[] = [];
   const valences = new Map<string, StatedValence>();
 
   for (const line of lines) {
@@ -1541,6 +1555,7 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
       // display style, and a dative bond carries no wedge/hash stereo (CFG stays with real types).
       const bondStyle = orderCode === 9 ? "dashed" : cfg === 1 ? "wedge" : cfg === 3 ? "hashed"
         : cfg === 2 && orderCode === 1 ? "wavy" : undefined;
+      bondEnds.push({ number: index, fromIndex, toIndex });
       bonds.push({
         id: bondId(index),
         fromAtomId: atomId(fromIndex),
@@ -1549,6 +1564,25 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
         ...(orderCode === 2 && cfg === 2 ? { stereo: "either" as const } : {}),
         ...(bondStyle ? { bondStyle } : {})
       });
+    }
+  }
+
+  // Checked once both blocks are read: V3000 atom numbers need not run 1..N, and a bond naming an
+  // atom the file does not define would otherwise be dropped on insert (C-00 C5).
+  const atomNumbers = new Set(atoms.map((atom) => atom.id));
+  for (const { number, fromIndex, toIndex } of bondEnds) {
+    for (const end of [fromIndex, toIndex]) {
+      if (end < 1) {
+        throw new Error(`V3000 bond ${number} refers to atom ${end}, but atom numbers start at 1.`);
+      }
+      if (!atomNumbers.has(atomId(end))) {
+        throw new Error(
+          `V3000 bond ${number} refers to atom ${end}, but the molfile has no atom ${end} (it has ${atoms.length} atoms).`
+        );
+      }
+    }
+    if (fromIndex === toIndex) {
+      throw new Error(`V3000 bond ${number} joins atom ${fromIndex} to itself.`);
     }
   }
 

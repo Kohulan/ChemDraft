@@ -5237,8 +5237,16 @@ export function createNativeMolfileMolecule(
     ...(atom.hydrogenCount === undefined ? {} : { hydrogenCount: atom.hydrogenCount })
   })) satisfies MoleculeAtom[];
   const atomIds = new Set(atoms.map((atom) => atom.id));
+  // The reader refuses a bond naming a missing atom; one that still arrives here must refuse the
+  // paste, never be filtered away, which silently changed the structure (C-00 C5).
   const bonds = graph.bonds
-    .filter((bond) => atomIds.has(bond.fromAtomId) && atomIds.has(bond.toAtomId))
+    .map((bond) => {
+      const missing = [bond.fromAtomId, bond.toAtomId].find((id) => !atomIds.has(id));
+      if (missing !== undefined) {
+        throw new Error(`MOL bond ${bond.id} refers to atom ${missing}, which the structure does not contain.`);
+      }
+      return bond;
+    })
     .map((bond) => ({
       id: bond.id,
       fromAtomId: bond.fromAtomId,
