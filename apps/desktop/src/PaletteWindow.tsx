@@ -552,8 +552,31 @@ export function PaletteWindow({
   // after a checkbox/slider/select click. Command buttons keep the document's keyboard.
   useEffect(() => {
     const shell = shellRef.current;
-    if (shell) return installPaletteInputFocus(shell, platform,
+    if (!shell) return;
+    const uninstallLease = installPaletteInputFocus(shell, platform,
       (event) => !!paletteMenuShortcut(event, shortcutRegistryRef.current));
+    // Return in an inspector number field commits (React's handler, which runs first and
+    // prevents the default) and then ends the edit, like Return in a text field (C-00 8c).
+    // Moving focus from the field to the shell is a focus change with a destination, so the
+    // lease finishes synchronously and asks native code to hand the keyboard back to the
+    // document window on macOS and Windows alike. A plain blur would wait for the settled-blur
+    // check, and a one-key tool shortcut already queued behind Return would find the lease
+    // still pending and be dropped. Then leave the shell too, as a settled blur does.
+    const releaseNumberOnReturn = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (event.key !== "Enter" || event.isComposing || !event.defaultPrevented ||
+        !(target instanceof HTMLInputElement) || target.type !== "number" ||
+        !target.hasAttribute("data-palette-number-draft") || !shell.contains(target) ||
+        document.activeElement !== target) return;
+      shell.focus({ preventScroll: true });
+      if (document.activeElement === shell) shell.blur();
+      else target.blur();
+    };
+    window.addEventListener("keydown", releaseNumberOnReturn);
+    return () => {
+      window.removeEventListener("keydown", releaseNumberOnReturn);
+      uninstallLease();
+    };
   }, [platform]);
 
   useEffect(() => {
