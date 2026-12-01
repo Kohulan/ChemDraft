@@ -8,7 +8,8 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
+import { applyPatch, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { phase4Timestamp } from "@chemdraft/document-workflow-core";
 import { transformPointForObject } from "@chemdraft/layout-engine";
 import { depictSmiles2D, ensureOclResources } from "@chemdraft/ocl-adapter";
 import { ensureRdkit, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
@@ -20,6 +21,7 @@ import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { KEYBINDING_STORAGE_KEY } from "./keybindingSettings";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 import { MemoryStorage } from "./testSupport/memoryStorage";
+import { dropMark, electronMarkDropFixture } from "./testSupport/electronMarkDropFixture";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 
@@ -337,35 +339,170 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     expect(molecules()[0]!.atoms.find(atom => atom.id === atomId)!.formalCharge).toBe(1);
   }
 
-  // Review of the C-00 fix: Undo pressed while the Bond tool's press is still held undid the live
-  // preview frame, so the never-committed bond went onto the redo stack and Redo brought it back
-  // under the previous entry's label. Undo must abandon the gesture and step the committed history.
-  it.each([{ moved: false }, { moved: true }])("Undo during a held Bond press (moved: $moved) abandons the bond", async ({ moved }) => {
-    await mount(insertNativeSingleBondMolecule(createPhase4Document("C-00 held undo"), { x: 300, y: 300 }));
+  // Review of the C-00 fix, round 2: Undo or Redo pressed while a pointer gesture was still held
+  // moved history under the gesture, and the release then committed on top of it (a held bond's Redo
+  // rewrote a committed legacy charge; an atom-started bond sprouted after its Undo and cleared the
+  // redo stack; a fresh drawing's held bond lost its preview and still committed). While any drag is
+  // held, Undo and Redo, from the menu and from the shortcut, now do nothing but say so; the release
+  // then commits exactly the gesture.
+  const BLOCKED = "Finish or cancel the current drag first";
+  const undoShortcut: KeyboardEventInit = { key: "z", code: "KeyZ", metaKey: platform === "macos", ctrlKey: platform === "windows" };
+  const redoShortcut: KeyboardEventInit = platform === "macos"
+    ? { key: "z", code: "KeyZ", metaKey: true, shiftKey: true }
+    : { key: "y", code: "KeyY", ctrlKey: true };
+  /** The platform's Undo or Redo keys on the focused canvas; true when the app claimed the key. */
+  async function shortcut(init: KeyboardEventInit) {
+    canvas().focus();
+    let claimed = false;
+    await act(async () => { claimed = !key("keydown", init, canvas()); key("keyup", init, canvas()); });
+    stubGeometry();
+    return claimed;
+  }
+  /**
+   * Undo and Redo, by shortcut and then by menu command, during the held gesture: nothing moves. The
+   * shortcut registry binds a direction only while it has an entry (the desktop menu delivers the
+   * rest as the menu command), so `entries` says which shortcut the app must claim, and block.
+   */
+  async function expectHistoryBlocked(entries: { undo: boolean; redo: boolean }) {
+    const held = snapshot();
+    const preview = page().innerHTML;
+    expect(status()).not.toBe(BLOCKED);
+    const check = (name: string) => {
+      expect(snapshot(), name).toEqual(held);
+      expect(page().innerHTML, `${name} left the gesture's preview`).toBe(preview);
+    };
+    for (const direction of ["undo", "redo"] as const) {
+      const before = status();
+      expect(await shortcut(direction === "undo" ? undoShortcut : redoShortcut), `shortcut ${direction} claimed`)
+        .toBe(entries[direction]);
+      expect(status(), `shortcut ${direction}`).toBe(entries[direction] ? BLOCKED : before);
+      check(`shortcut ${direction}`);
+    }
+    for (const direction of ["undo", "redo"] as const) {
+      await command(`edit.${direction}`);
+      expect(status(), `menu ${direction}`).toBe(BLOCKED);
+      check(`menu ${direction}`);
+    }
+  }
+  /** Undo then Redo through the whole history, checking each label and each restored drawing. */
+  async function expectHistory(steps: Array<{ label: string; before: unknown; after: unknown }>) {
+    for (const step of [...steps].reverse()) {
+      await command("edit.undo");
+      expect(status()).toBe(`Undid ${step.label}`);
+      expect(objects()).toEqual(step.before);
+    }
+    await command("edit.undo");
+    expect(status()).toBe("Nothing to undo");
+    for (const step of steps) {
+      await command("edit.redo");
+      expect(status()).toBe(`Redid ${step.label}`);
+      expect(objects()).toEqual(step.after);
+    }
+    await command("edit.redo");
+    expect(status()).toBe("Nothing to redo");
+  }
+
+  it("(a) Redo during a held bond changes nothing; a distant legacy atom-anchored charge stays as committed", async () => {
+    // An older file: the + is stored on N by an atom anchor but sits far from it (never normalized).
+    const fixture = electronMarkDropFixture();
+    const mark = dropMark(fixture.document);
+    const legacy = applyPatch(fixture.document, { op: "updateObject", objectId: mark.id, changes: { x: 591, y: 491 } },
+      { now: phase4Timestamp });
+    expect(dropMark(legacy).anchor).toMatchObject({ kind: "atom" });
+    await mount(legacy);
+    const start = objects();
+    const legacyMark = () => objects().find(object => object.id === mark.id);
+    const startMark = legacyMark();
+
+    await pointer("pointermove", { x: 300, y: 450 });
+    await pointer("pointerdown", { x: 300, y: 450 });
+    await pointer("pointermove", { x: 340, y: 450 });
+    await pointer("pointerup", { x: 340, y: 450 });
+    expect(molecules()).toHaveLength(2);
+    await command("edit.undo");
+    expect(status()).toBe("Undid Add Bond");
+    expect(objects()).toEqual(start);
+
+    await pointer("pointermove", { x: 300, y: 120 });
+    await pointer("pointerdown", { x: 300, y: 120 });
+    await pointer("pointermove", { x: 340, y: 120 });
+    await expectHistoryBlocked({ undo: false, redo: true });
+    await pointer("pointerup", { x: 340, y: 120 });
+    const after = objects();
+    expect(molecules()).toHaveLength(2);
+    expect(after.slice(0, start.length)).toEqual(start);
+    expect(legacyMark()).toEqual(startMark);
+
+    await expectHistory([{ label: "Add Bond", before: start, after }]);
+    expect(legacyMark()).toEqual(startMark);
+  });
+
+  it("(b) Undo during a held Bond press on an atom changes nothing; the release sprouts exactly one bond", async () => {
+    await mount(insertNativeSingleBondMolecule(createPhase4Document("C-00 held atom bond"), { x: 300, y: 300 }));
     const beforeCharge = objects();
     await chargeFirstAtom();
     const afterCharge = objects();
     await command("tool.bond");
-    await pointer("pointermove", { x: 560, y: 470 });
-    await pointer("pointerdown", { x: 560, y: 470 });
-    if (moved) await pointer("pointermove", { x: 600, y: 470 });
+    const molecule = molecules()[0]!;
+    const point = atomPoint(molecule, molecule.atoms[1]!.id);
+    await pointer("pointermove", point, visual(molecule.id));
+    await pointer("pointerdown", point, visual(molecule.id));
+    await expectHistoryBlocked({ undo: true, redo: false });
+    await pointer("pointerup", point, visual(molecule.id));
+    expect(molecules()).toHaveLength(1);
+    expect(molecules()[0]!.bonds).toHaveLength(2);
+    expect(molecules()[0]!.atoms[0]!.formalCharge).toBe(1);
+    const sprouted = objects();
+
+    await expectHistory([
+      { label: "Add Charge", before: beforeCharge, after: afterCharge },
+      { label: "Add Bond", before: afterCharge, after: sprouted }
+    ]);
+  });
+
+  it.each([{ moved: false }, { moved: true }])("(c) a held bond on a fresh drawing keeps its preview and commits on release (moved: $moved)",
+    async ({ moved }) => {
+      await mount();
+      await pointer("pointermove", { x: 300, y: 300 });
+      await pointer("pointerdown", { x: 300, y: 300 });
+      if (moved) await pointer("pointermove", { x: 340, y: 300 });
+      await expectHistoryBlocked({ undo: false, redo: false });
+      await pointer("pointerup", { x: moved ? 340 : 300, y: 300 });
+      expect(molecules()).toHaveLength(1);
+      expect(molecules()[0]!.bonds).toHaveLength(1);
+      await expectHistory([{ label: "Add Bond", before: [], after: objects() }]);
+    });
+
+  it("Undo and Redo work again, by menu and by shortcut, as soon as the drag ends", async () => {
+    await mount();
+    await pointer("pointermove", { x: 300, y: 300 });
+    await pointer("pointerdown", { x: 300, y: 300 });
+    await pointer("pointermove", { x: 340, y: 300 });
+    await command("edit.undo");
+    expect(status()).toBe(BLOCKED);
+    await pointer("pointerup", { x: 340, y: 300 });
+    const first = objects();
+    expect(molecules()).toHaveLength(1);
+
+    await shortcut(undoShortcut);
+    expect(status()).toBe("Undid Add Bond");
+    expect(objects()).toEqual([]);
+    await shortcut(redoShortcut);
+    expect(status()).toBe("Redid Add Bond");
+    expect(objects()).toEqual(first);
+
+    await pointer("pointermove", { x: 300, y: 450 });
+    await pointer("pointerdown", { x: 300, y: 450 });
+    await pointer("pointermove", { x: 340, y: 450 });
+    await pointer("pointerup", { x: 340, y: 450 });
+    const second = objects();
     expect(molecules()).toHaveLength(2);
-
     await command("edit.undo");
-    expect(status()).toBe("Undid Add Charge");
-    expect(objects()).toEqual(beforeCharge);
-    await pointer("pointerup", { x: moved ? 600 : 560, y: 470 });
-    expect(objects()).toEqual(beforeCharge);
-
+    expect(status()).toBe("Undid Add Bond");
+    expect(objects()).toEqual(first);
     await command("edit.redo");
-    expect(status()).toBe("Redid Add Charge");
-    expect(objects()).toEqual(afterCharge);
-    await command("edit.redo");
-    expect(status()).toBe("Nothing to redo");
-    await command("edit.undo");
-    expect(status()).toBe("Undid Add Charge");
-    await command("edit.undo");
-    expect(status()).toBe("Nothing to undo");
+    expect(status()).toBe("Redid Add Bond");
+    expect(objects()).toEqual(second);
   });
 
   // Review of the C-00 fix: a ring placed on a chain atom was labelled "Add Spiro Ring" although it

@@ -10647,6 +10647,17 @@ export function MainWindow({
   ]);
 
   const restoreDocumentHistory = useCallback((direction: "undo" | "redo") => {
+    // A held pointer gesture previews from its own start document and commits on release. Moving
+    // history under it lets that release commit on top of (or rewrite) the entry it moved to, so
+    // while any drag is held, Undo and Redo (menu, shortcut and panel alike) leave the document,
+    // both stacks, the preview and the gesture exactly as they are (C-00 review, round 2). A marquee
+    // or lasso counts once it drags; a bare press on the page previews nothing and commits nothing.
+    const heldGestures = [...snapshotDragRefs, nativeBondDragRef, tapeMeasureDragRef, mechanismArrowDragRef,
+      bezierArtNodeDragRef, spin3dTugDragRef];
+    if (heldGestures.some(ref => ref.current) || selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging) {
+      setStatus("Finish or cancel the current drag first");
+      return;
+    }
     if (cancelSpin3dSession(openSpin3dViewCanceledStatus())) {
       return;
     }
@@ -10659,11 +10670,6 @@ export function MainWindow({
     finishActiveNativeTextEdit();
     let nextHistory: DocumentHistory | undefined;
     let undoLabel: string | undefined;
-    // A held drag shows its preview frame in place of the present entry, and that frame was never
-    // committed. Put the entry back first (as Escape does), so the preview never reaches the redo
-    // stack; the navigation below then disarms the drag, and its release commits nothing.
-    const liveDrag = snapshotDragRefs.find(ref => ref.current)?.current;
-    if (liveDrag) replacePresentDocument(liveDrag.startDocument);
     installDocumentHistory((history) => {
       const recordedAfter = assistantRecordedAfterRef.current.get(history.present);
       const currentHistory = { ...history,
@@ -10724,7 +10730,7 @@ export function MainWindow({
           : "Redid document change"
     );
   }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, cancelSpin3dSession, finishActiveNativeTextEdit, installDocumentHistory,
-    openSpin3dViewCanceledStatus, replacePresentDocument, snapshotDragRefs]);
+    openSpin3dViewCanceledStatus, snapshotDragRefs]);
 
   const cancelDocumentTabSessions = useCallback(() => {
     // Settle chooser edits before choosing a rollback snapshot. Otherwise the
