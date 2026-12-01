@@ -163,4 +163,95 @@ describe.each(["macos", "windows"] as const)("C-00 8c: Return in Target bond len
     expect(input.value).toBe("30");
     expect(sendPaletteCommandCommit).toHaveBeenCalledOnce();
   });
+
+  async function mountAt(length: number) {
+    await act(async () => root.render(createElement(PaletteWindow, { toolsetId: "core.drawnStructureSettings", platform })));
+    await flush();
+    await snapshot(length);
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Target bond length"]')!;
+    expect(input.disabled).toBe(false);
+    return input;
+  }
+
+  // Every document snapshot is a fresh model, as a deserialised broadcast is, even when the
+  // value it reports did not change.
+  async function snapshot(length: number) {
+    await act(async () => {
+      await broadcastToolsetTextStyle(createToolsetTextStylePayload(
+        DefaultNativeTextStyle, "normal", undefined, "fill", lengthModel(length)));
+    });
+  }
+
+  async function typeAndReturn(input: HTMLInputElement, text: string) {
+    await act(async () => input.focus());
+    await flush();
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new InputEvent("input", { inputType: "insertText", bubbles: true }));
+    });
+    const enter = await keydown(input, "Enter");
+    expect(enter.defaultPrevented).toBe(true);
+    expect(document.activeElement).not.toBe(input);
+  }
+
+  it.each([
+    // Rejecting 30 and clamping it back to 22 look the same to the field: a fresh snapshot of 22.
+    { outcome: "rejects the edit or clamps it back to 22", acknowledged: 22 },
+    { outcome: "clamps it to another value", acknowledged: 26 }
+  ])("shows the document's value when it $outcome, and a retry of 30 applies again", async ({ acknowledged }) => {
+    const input = await mountAt(22);
+    await typeAndReturn(input, "30");
+    expect(sendPaletteCommandCommit).toHaveBeenCalledExactlyOnceWith(moleculeStructureBondLengthCommandId(30));
+    expect(input.value).toBe("30");
+
+    // The document answers this commit with a fresh snapshot that does not carry 30.
+    await snapshot(acknowledged);
+    expect(input.value).toBe(String(acknowledged));
+    expect(document.activeElement).not.toBe(input);
+
+    // The field no longer believes 30 is outstanding: submitting 30 again applies it again.
+    await typeAndReturn(input, "30");
+    expect(sendPaletteCommandCommit).toHaveBeenCalledTimes(2);
+    expect(sendPaletteCommandCommit).toHaveBeenLastCalledWith(moleculeStructureBondLengthCommandId(30));
+    expect(input.value).toBe("30");
+  });
+
+  it("still keeps the applied value through an unrelated re-render before the acknowledgement", async () => {
+    const input = await mountAt(22);
+    await typeAndReturn(input, "30");
+    // A render that carries no new document snapshot must not drop the pending value.
+    await act(async () => root.render(createElement(PaletteWindow, { toolsetId: "core.drawnStructureSettings", platform })));
+    await flush();
+    expect(input.value).toBe("30");
+    await snapshot(30);
+    expect(input.value).toBe("30");
+    expect(sendPaletteCommandCommit).toHaveBeenCalledOnce();
+  });
+
+  it("forwards a t that arrives after Return blurs the field but before the settled-blur check", async () => {
+    const input = await mountAt(22);
+    await act(async () => input.focus());
+    await flush();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "30");
+      input.dispatchEvent(new InputEvent("input", { inputType: "insertText", bubbles: true }));
+    });
+    // Return and the queued t are dispatched back to back: no timer runs between them.
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    const t = new KeyboardEvent("keydown", { key: "t", bubbles: true, cancelable: true });
+    act(() => {
+      input.dispatchEvent(enter);
+      (document.activeElement ?? document.body).dispatchEvent(t);
+    });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(t.defaultPrevented).toBe(true);
+    expect(sendPaletteCommand).toHaveBeenCalledExactlyOnceWith("tool.text");
+    await flush();
+    expect(sendPaletteCommandCommit).toHaveBeenCalledExactlyOnceWith(moleculeStructureBondLengthCommandId(30));
+    expect(document.activeElement).not.toBe(input);
+    expect(leases().map((lease) => lease.editing)).toEqual([true, false]);
+    expect(leases().at(-1)).toMatchObject({ editing: false, returnFocus: true });
+    expect(input.value).toBe("30");
+  });
 });

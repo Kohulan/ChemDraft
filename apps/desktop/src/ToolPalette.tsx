@@ -955,11 +955,13 @@ function TextToolbarStyleControls() {
 const MOLECULE_INSPECTOR_TABS = ["structure", "atom-labels", "templates"] as const;
 
 function MoleculeInspectorNumericControl({
-  label, value, mixed, range, commandId, disabled, onCommit, onPreview, onCancel
+  label, value, mixed, snapshot, range, commandId, disabled, onCommit, onPreview, onCancel
 }: {
   label: string;
   value: number | null | undefined;
   mixed: boolean | undefined;
+  /** The document snapshot the value came from; a new object for every snapshot received. */
+  snapshot: unknown;
   range: { min: number; max: number; step: number };
   commandId: (value: number) => string;
   disabled: boolean;
@@ -994,6 +996,22 @@ function MoleculeInspectorNumericControl({
     }
     if (!dirty.current && !ownEcho) setDraft(null);
   }, [value, mixed]);
+  const reconciledSnapshot = useRef(snapshot);
+  useEffect(() => {
+    // Runs after the value effect above, which already settles an echo that changed the value.
+    if (reconciledSnapshot.current === snapshot) return;
+    reconciledSnapshot.current = snapshot;
+    // Once Return (or a click away) has ended the edit, the next document snapshot answers the
+    // commit even if its value did not change: the document rejected the edit or clamped it
+    // back. Show the document's value and forget the outstanding commit, so the same value
+    // can be submitted again. A focused field keeps its pending value: during a held arrow,
+    // snapshots arrive late and out of order and must not pull the field back.
+    if (pendingCommit.current === undefined || dirty.current ||
+      (inputRef.current && inputRef.current.ownerDocument.activeElement === inputRef.current)) return;
+    pendingCommit.current = undefined;
+    committedValues.current.clear();
+    setDraft(null);
+  }, [snapshot]);
   useEffect(() => {
     // Snapshots can acknowledge this gesture's previews late or out of order.
     // Keep the latest draft and pending commit until release in either case.
@@ -1458,6 +1476,7 @@ function MoleculeInspectorControls({ ringOnly = false }: { ringOnly?: boolean })
         label={label}
         value={value}
         mixed={mixed}
+        snapshot={currentMoleculeInspector}
         range={range}
         commandId={commandId}
         disabled={disabled}
