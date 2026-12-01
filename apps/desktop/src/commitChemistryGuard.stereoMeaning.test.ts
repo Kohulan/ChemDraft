@@ -71,6 +71,7 @@ const exact = (before: ChemDraftDocument, after: ChemDraftDocument, stereoEngine
     markAtoms: workflow.committedElectronMarkAtoms, operation: "move", stereoEngine });
 
 const prefix = `Cannot move without changing the chemistry of molecule "${M}": `;
+const STARTING = `Cannot move yet: checking the stereochemistry of molecule "${M}" is still starting; try again in a moment.`;
 
 describe("stereo is judged by what it means, not by which bond carries the wedge", () => {
   it("accepts a wedge moved to another bond of the same centre that keeps its configuration", () => {
@@ -131,6 +132,106 @@ describe("stereo is judged by what it means, not by which bond carries the wedge
     const either = editBonds(before, (bond) => bond.id === "b5" ? { ...bond, stereo: "either" } : bond);
     expect(canonical(either)).toBe("CC=CN[C@H](F)Cl");
     expect(exact(before, either, STEREO_ENGINE_LOADING)).toEqual([`${prefix}its bond "b5" would have unspecified (either) E/Z instead of the drawn geometry.`]);
+  });
+});
+
+// PR #528 fix round 2: `layoutKeepsStereo` skipped the read-back for every orientation-preserving
+// affine map, also a non-uniform scale and a shear. Those keep the side of every line each atom is on,
+// but not the angles, and the engine has angle thresholds: a substituent within about 0.08 rad of its
+// double bond's line reads as unassigned E/Z. Only maps that keep every angle (translation, rotation,
+// uniform scale, and under Flip their mirror images) may skip it now. Each case asserts from the
+// canonical isomeric SMILES read back, never from a hard-coded factor.
+const mapAtoms = (document: ChemDraftDocument, update: (atom: MoleculeAtom) => MoleculeAtom) =>
+  applyPatch(document, { op: "updateObject", objectId: M, changes: { atoms: moleculeById(document, M).atoms.map(update) } },
+    { now: phase4Timestamp });
+const changedStereo = /^Cannot move without changing the chemistry of molecule "stereo_mol": its (double bond between atoms "c2" and "c3"|atom "c1") /;
+
+describe("a squash or a shear is read back, not assumed safe", () => {
+  const cases = (): [string, ChemDraftDocument][] => {
+    const before = fixture();
+    return [
+      ...[0.05, 0.02, 0.005].map((s): [string, ChemDraftDocument] =>
+        [`squash y by ${s}`, mapAtoms(before, (atom) => ({ ...atom, y: 300 + (atom.y - 300) * s }))]),
+      ...[5, 20].map((k): [string, ChemDraftDocument] =>
+        [`shear x by ${k} y`, mapAtoms(before, (atom) => ({ ...atom, x: atom.x + k * (atom.y - 300) }))])
+    ];
+  };
+
+  it("refuses exactly the squashes and shears whose canonical SMILES differ, naming the double bond or the centre", () => {
+    const before = fixture();
+    expect(canonical(before)).toBe("C/C=C/N[C@H](F)Cl");
+    let differing = 0;
+    for (const [name, after] of cases()) {
+      const refusals = exact(before, after);
+      if (canonical(after) === canonical(before)) {
+        expect(refusals, name).toEqual([]);
+      } else {
+        differing++;
+        expect(refusals, `${name}: ${canonical(after)}`).toHaveLength(1);
+        expect(refusals[0], name).toMatch(changedStereo);
+        expect(refusals[0].startsWith(prefix), name).toBe(true);
+      }
+    }
+    // Measured with this engine: a squash to 0.02 or 0.005 of the height reads E as unassigned.
+    expect(differing).toBeGreaterThan(0);
+  });
+
+  it("never skips the read-back for a squash or a shear: without the engine each one waits for it", () => {
+    const before = fixture();
+    for (const [name, after] of cases()) expect(exact(before, after, STEREO_ENGINE_LOADING), name).toEqual([STARTING]);
+  });
+
+  it("a uniform scale by 0.01 keeps the canonical SMILES and commits without the engine", () => {
+    const before = fixture();
+    const scaled = workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 0.01, 0.01);
+    expect(moleculeById(scaled, M).atoms).not.toEqual(moleculeById(before, M).atoms);
+    expect(canonical(scaled)).toBe(canonical(before));
+    expect(exact(before, scaled, STEREO_ENGINE_LOADING)).toEqual([]);
+    expect(exact(before, scaled)).toEqual([]);
+  });
+});
+
+describe("a plane tilt is always read back", () => {
+  const tilt = (document: ChemDraftDocument, degrees: number) =>
+    workflow.tiltNativeMoleculeProjectedPlane(document, M, { x: 330, y: 300 }, 0, degrees * Math.PI / 180).document;
+
+  it("refuses a tilt exactly when the canonical SMILES differ, naming c1; without the engine it waits", () => {
+    const before = fixture();
+    // Measured: 60 degrees keeps C/C=C/N[C@H](F)Cl; 120 degrees (past edge-on) draws the mirror
+    // image of c1, C/C=C/N[C@@H](F)Cl, and is refused.
+    const measured: [number, string][] = [[60, "C/C=C/N[C@H](F)Cl"], [120, "C/C=C/N[C@@H](F)Cl"]];
+    for (const [degrees, reading] of measured) {
+      const tilted = tilt(before, degrees);
+      expect(moleculeById(tilted, M).atoms.some((atom) => (atom.z ?? 0) !== 0), `${degrees}`).toBe(true);
+      expect(canonical(tilted), `${degrees}`).toBe(reading);
+      const refusals = exact(before, tilted);
+      if (canonical(tilted) === canonical(before)) {
+        expect(refusals, `${degrees}`).toEqual([]);
+      } else {
+        expect(refusals, `${degrees}`).toEqual([`${prefix}its atom "c1" would read as stereocentre S instead of stereocentre R.`]);
+      }
+      expect(exact(before, tilted, STEREO_ENGINE_LOADING), `${degrees}`).toEqual([STARTING]);
+    }
+  });
+
+  it("documents the limit of the 2D oracle: depth alone, with no wedge, writes the same perception molfile", () => {
+    // The perception molfile is written by the 2D writer, which emits z = 0 for every atom, so the
+    // comparison judges the drawing, not a conformer: negating one ligand's depth on a wedge-free
+    // centre changes nothing the read-back sees. This pins present behaviour; it does not say the
+    // depth carries assigned stereo. A 3D import must judge handedness from its own conformer
+    // before it is flattened into the drawing.
+    const flat = editBonds(fixture(), plain);
+    const front = mapAtoms(flat, (atom) => atom.id === "f" ? { ...atom, z: 15 } : atom);
+    const back = mapAtoms(flat, (atom) => atom.id === "f" ? { ...atom, z: -15 } : atom);
+    const frontMolfile = stereoPerceptionMolfile(moleculeById(front, M));
+    const backMolfile = stereoPerceptionMolfile(moleculeById(back, M));
+    expect(backMolfile).toBe(frontMolfile);
+    expect(canonical(front)).toBe("C/C=C/NC(F)Cl");
+    expect(canonical(back)).toBe("C/C=C/NC(F)Cl");
+    // With the engine: the same reading, so the guard passes it.
+    expect(exact(front, back)).toEqual([]);
+    // Without it: z changed, so the read-back is needed and the commit waits.
+    expect(exact(front, back, STEREO_ENGINE_LOADING)).toEqual([STARTING]);
   });
 });
 

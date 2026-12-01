@@ -321,7 +321,7 @@ describe("layout and transform commands that keep chemistry still commit", () =>
     const reference = canonical(before);
     const moved = workflow.moveDocumentObjects(before, [M], 37.5, -12.25);
     const rotated = workflow.rotateDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 73);
-    const scaled = workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 1.7, 0.6);
+    const scaled = workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 1.7, 1.7);
     const selected = { ...before, selection: { ...before.selection, pageId: before.pages[0].id, objectIds: [M, OTHER] } };
     const aligned = workflow.alignSelectedDocumentObjects(selected, "left");
     for (const [name, after] of [["move", moved], ["rotate", rotated], ["scale", scaled], ["align", aligned]] as const) {
@@ -331,6 +331,16 @@ describe("layout and transform commands that keep chemistry still commit", () =>
       // These never need the read-back, so they never wait for the engine.
       expect(funnel(before, after, PRESERVE_CHEMISTRY, STEREO_ENGINE_LOADING), name).toEqual([]);
     }
+  });
+
+  it("a non-uniform resize of a stereo molecule commits after the read-back, and waits for the engine at startup", () => {
+    // PR #528 fix round 2: a non-uniform scale keeps sides but not angles, so it is read back (a
+    // strong squash can read E as unassigned); in the first moments after launch it waits like a re-layout.
+    const before = fixture();
+    const scaled = workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 1.7, 0.6);
+    expect(canonical(scaled)).toBe(canonical(before));
+    expect(funnel(before, scaled, selectionTransformChemistry("scale"))).toEqual([]);
+    expect(exact(before, scaled, STEREO_ENGINE_LOADING)).toEqual([STARTING]);
   });
 
   it("a flip of an achiral molecule commits", () => {

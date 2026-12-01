@@ -1136,13 +1136,16 @@ function hasStereoContent(scan: StereoScan): boolean {
 }
 
 /**
- * Whether `after`'s atom positions are an orientation-preserving affine image of `before`'s
- * (translation, rotation, uniform or non-uniform positive scaling, shear), with z unchanged. Such
- * a map keeps the cyclic order of every atom's neighbours and the side of every line each atom is
- * on, so the drawn tetrahedral and E/Z configuration is unchanged; the read-back is then skipped.
- * With `mirrorAllowed` (Flip only, `flipChemistry`), an orientation-reversing affine image (a mirror) is accepted too: it
- * draws the mirror image, which is what that command means. Exact to floating-point tolerance;
- * anything else (a mirror under any other commit, a partial drag, a re-layout) falls to the read-back.
+ * Whether `after`'s atom positions are a similarity image of `before`'s that keeps orientation
+ * (translation, rotation, uniform positive scaling), with z unchanged. Such a map keeps every angle
+ * and the side of every line each atom is on, so the drawn tetrahedral and E/Z configuration reads
+ * back unchanged; the read-back is then skipped. With `mirrorAllowed` (Flip only, `flipChemistry`),
+ * a mirror with uniform scale is accepted too: it draws the mirror image, which is what that command
+ * means. A non-uniform scale and a shear are not accepted: they keep sides but not angles, and the
+ * engine also decides by angle thresholds (a substituent close to its double bond's line reads as
+ * unassigned E/Z), so a squash can change the reading. Exact to floating-point tolerance; anything
+ * else (a squash, a shear, a mirror under any other commit, a partial drag, a re-layout, a tilt)
+ * falls to the read-back.
  */
 function layoutKeepsStereo(before: MoleculeObject, after: MoleculeObject, beforeAtoms: ReadonlyMap<string, MoleculeAtom>,
   mirrorAllowed: boolean): boolean {
@@ -1173,8 +1176,15 @@ function layoutKeepsStereo(before: MoleculeObject, after: MoleculeObject, before
   if (!(det > 1e-12 * (sxx + syy) * (sxx + syy))) return false;
   const m00 = (axx * syy - axy * sxy) / det, m01 = (axy * sxx - axx * sxy) / det;
   const m10 = (ayx * syy - ayy * sxy) / det, m11 = (ayy * sxx - ayx * sxy) / det;
+  const norm = m00 * m00 + m01 * m01 + m10 * m10 + m11 * m11;
   const orientation = m00 * m11 - m01 * m10;
-  if (!((mirrorAllowed ? Math.abs(orientation) : orientation) > 1e-9 * (m00 * m00 + m01 * m01 + m10 * m10 + m11 * m11))) return false;
+  if (!((mirrorAllowed ? Math.abs(orientation) : orientation) > 1e-9 * norm)) return false;
+  // Only a similarity keeps every angle: m00 = m11 and m01 = -m10 (orientation kept), or, under Flip,
+  // m00 = -m11 and m01 = m10 (a mirror). A non-uniform scale or a shear goes to the read-back.
+  const similar = 1e-7 * Math.sqrt(norm);
+  const rotation = Math.abs(m00 - m11) <= similar && Math.abs(m01 + m10) <= similar;
+  const mirror = mirrorAllowed && Math.abs(m00 + m11) <= similar && Math.abs(m01 - m10) <= similar;
+  if (!rotation && !mirror) return false;
   let afterExtent = 1;
   for (const [, atom] of pairs) afterExtent = Math.max(afterExtent, Math.abs(atom.x - qx), Math.abs(atom.y - qy));
   const fit = 1e-7 * Math.max(extent, afterExtent);

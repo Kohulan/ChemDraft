@@ -124,13 +124,18 @@ describe("while the stereo engine is still loading", () => {
     const cases: [string, ChemDraftDocument, CommitChemistryPolicy][] = [
       ["move", workflow.moveDocumentObjects(before, [M], 37.5, -12.25), selectionTransformChemistry("move")],
       ["rotate", workflow.rotateDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 73), selectionTransformChemistry("rotate")],
-      ["scale", workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 1.7, 0.6), selectionTransformChemistry("resize")]
+      ["scale", workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 1.7, 1.7), selectionTransformChemistry("resize")]
     ];
     for (const [name, after] of cases) expect(canonical(after), name).toBe(reference);
     cases.push(["flip", workflow.flipDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, "horizontal"), flipChemistry()]);
     for (const [name, after, policy] of cases) {
       expect(funnel(before, after, policy, STEREO_ENGINE_LOADING), name).toEqual([]);
     }
+    // A non-uniform resize keeps sides but not angles (PR #528 fix round 2), so it is read back and,
+    // in the first moments after launch, waits for the engine like a re-layout.
+    const squashed = workflow.scaleDocumentObjectsAroundPoint(before, [M], { x: 330, y: 300 }, 1.7, 0.6);
+    expect(canonical(squashed)).toBe(reference);
+    expect(exact(before, squashed, STEREO_ENGINE_LOADING)).toEqual([STARTING]);
   });
 });
 
