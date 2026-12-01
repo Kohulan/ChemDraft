@@ -1102,8 +1102,12 @@ function MoleculeInspectorNumericControl({
         onBlur={(event) => {
           if (dirty.current) {
             commit(event.currentTarget.value);
+            revert();
+          } else if (pendingCommit.current === undefined) {
+            revert();
           }
-          revert();
+          // Otherwise an already-committed value (Return in a floating palette blurs the field)
+          // stays shown until the document acknowledges it, instead of flashing the old value.
         }}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
