@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readMainWindowSources } from "./testSupport/mainWindowSources";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
@@ -56,7 +56,7 @@ describe("desktop final MOL/SDF identity guard", () => {
     const writeText = vi.fn();
     const setStatus = vi.fn();
     // Exercise the actual command branch, including its await, write ordering and error handler.
-    const source = readFileSync(new URL("./MainWindow.tsx", import.meta.url), "utf8");
+    const source = readMainWindowSources();
     const command = flavor === "v2000" ? "molV2000" : "mol";
     const start = source.indexOf(`case "clipboard.copyAs.${command}": {`);
     const end = source.indexOf("\n      case ", start + 1);
