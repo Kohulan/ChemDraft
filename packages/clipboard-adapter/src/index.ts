@@ -1420,6 +1420,23 @@ function readStatedHydrogens(
 }
 
 /**
+ * Splits a V3000 record into fields on whitespace, keeping a double-quoted field whole and
+ * unquoted ("NOT [C,N]" is one atom type; a doubled quote inside it stands for one quote).
+ */
+function splitV3000Fields(line: string): string[] {
+  const fields: string[] = [];
+  const pattern = /"((?:[^"]|"")*)"|(\S+)/g;
+  for (const match of line.matchAll(pattern)) {
+    fields.push(match[1] !== undefined ? match[1].replace(/""/g, '"') : match[2]!);
+  }
+  return fields;
+}
+
+function unreadableV3000Field(name: string, value: string | undefined): string {
+  return value === undefined ? `it has no ${name}` : `its ${name} "${value}" is not a number`;
+}
+
+/**
  * Strip the "M  V30 " prefix and rejoin wrapped lines.
  *
  * V3000 keeps lines within 80 columns by ending a wrapped one with "-" and continuing it on the
@@ -1468,7 +1485,10 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
   let section: "atom" | "bond" | undefined;
   const atoms: ParsedClipboardAtom[] = [];
   const bonds: ParsedClipboardBond[] = [];
-  const bondEnds: { number: number; fromIndex: number; toIndex: number }[] = [];
+  const bondEnds: { number: number; fromIndex: number; toIndex: number; endpoints?: { text: string; atoms: number[] } }[] = [];
+  // Why an atom line with a readable atom number was skipped, so a bond naming that atom says the
+  // line could not be read instead of calling the atom missing (C-00 C5).
+  const unreadAtoms = new Map<number, string>();
   const valences = new Map<string, StatedValence>();
 
   for (const line of lines) {
@@ -1487,17 +1507,27 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
     }
 
     if (section === "atom") {
-      const fields = line.split(/\s+/);
+      const fields = splitV3000Fields(line);
       const index = Number(fields[0]);
       const element = fields[1] ?? "C";
       const x = Number(fields[2]);
       const y = Number(fields[3]);
       if (!Number.isInteger(index) || !Number.isFinite(x) || !Number.isFinite(y)) {
+        if (Number.isInteger(index)) {
+          unreadAtoms.set(index, !Number.isFinite(x) ? unreadableV3000Field("x coordinate", fields[2])
+            : unreadableV3000Field("y coordinate", fields[3]));
+        }
         warnings.push({
           code: "clipboard.v3000_atom_skipped",
           message: `Skipped unsupported V3000 atom line: ${line}`
         });
         continue;
+      }
+      // An atom list ("[C,N]", or "NOT [C,N]", quoted because of its space) is a query ChemDraft
+      // cannot represent; reading it as an element named "[C,N]", or skipping it, would both change
+      // the structure, so the molfile is refused naming the atom and its type (AGENTS.md §7).
+      if (/^(?:NOT\s*)?\[.*\]$/i.test(element)) {
+        throw new Error(`V3000 atom ${index} is a query atom list ("${element}"), which ChemDraft cannot represent.`);
       }
 
       const chargeMatch = line.match(/\bCHG=(-?\d+)\b/);
@@ -1536,7 +1566,7 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
     }
 
     if (section === "bond") {
-      const fields = line.split(/\s+/);
+      const fields = splitV3000Fields(line);
       const index = Number(fields[0]);
       const orderCode = Number(fields[1]);
       const fromIndex = Number(fields[2]);
@@ -1555,7 +1585,18 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
       // display style, and a dative bond carries no wedge/hash stereo (CFG stays with real types).
       const bondStyle = orderCode === 9 ? "dashed" : cfg === 1 ? "wedge" : cfg === 3 ? "hashed"
         : cfg === 2 && orderCode === 1 ? "wavy" : undefined;
-      bondEnds.push({ number: index, fromIndex, toIndex });
+      // ENDPTS=(n a1 … an) makes this a multi-centre (e.g. haptic) bond, checked with the others below.
+      let endpoints: { text: string; atoms: number[] } | undefined;
+      if (/\bENDPTS=/.test(line)) {
+        const match = line.match(/\bENDPTS=\(([^)]*)\)/);
+        const values = match ? match[1]!.trim().split(/\s+/) : [];
+        const numbers = values.map(Number);
+        if (!match || values.length < 2 || !numbers.every(Number.isInteger) || numbers[0] !== values.length - 1) {
+          throw new Error(`V3000 bond ${index} has an invalid ENDPTS list${match ? ` (ENDPTS=(${match[1]}))` : ""}.`);
+        }
+        endpoints = { text: `ENDPTS=(${match[1]!.trim()})`, atoms: numbers.slice(1) };
+      }
+      bondEnds.push({ number: index, fromIndex, toIndex, ...(endpoints ? { endpoints } : {}) });
       bonds.push({
         id: bondId(index),
         fromAtomId: atomId(fromIndex),
@@ -1570,19 +1611,28 @@ function parseV3000Molfile(molfile: string): ParsedMolfileGraph {
   // Checked once both blocks are read: V3000 atom numbers need not run 1..N, and a bond naming an
   // atom the file does not define would otherwise be dropped on insert (C-00 C5).
   const atomNumbers = new Set(atoms.map((atom) => atom.id));
-  for (const { number, fromIndex, toIndex } of bondEnds) {
-    for (const end of [fromIndex, toIndex]) {
-      if (end < 1) {
-        throw new Error(`V3000 bond ${number} refers to atom ${end}, but atom numbers start at 1.`);
-      }
-      if (!atomNumbers.has(atomId(end))) {
-        throw new Error(
-          `V3000 bond ${number} refers to atom ${end}, but the molfile has no atom ${end} (it has ${atoms.length} atoms).`
-        );
-      }
+  const checkAtom = (bond: string, end: number): void => {
+    if (end < 1) {
+      throw new Error(`${bond} refers to atom ${end}, but atom numbers start at 1.`);
     }
+    if (atomNumbers.has(atomId(end))) return;
+    const unread = unreadAtoms.get(end);
+    throw new Error(unread !== undefined
+      ? `${bond} refers to atom ${end}, but atom ${end}'s line could not be read: ${unread}.`
+      : `${bond} refers to atom ${end}, but the molfile has no atom ${end} (it has ${atoms.length} atoms).`);
+  };
+  for (const { number, fromIndex, toIndex, endpoints } of bondEnds) {
+    for (const end of [fromIndex, toIndex]) checkAtom(`V3000 bond ${number}`, end);
     if (fromIndex === toIndex) {
       throw new Error(`V3000 bond ${number} joins atom ${fromIndex} to itself.`);
+    }
+    if (endpoints) {
+      for (const end of endpoints.atoms) checkAtom(`V3000 bond ${number} ENDPTS`, end);
+      // A multi-centre bond joins one atom to a set of atoms; inserting it as the ordinary bond its
+      // atom fields name would silently change the structure, so it is refused.
+      throw new Error(
+        `V3000 bond ${number} is a multi-centre bond (${endpoints.text}), which ChemDraft cannot represent as an ordinary bond.`
+      );
     }
   }
 
@@ -2030,13 +2080,16 @@ function parseV2000AtomLine(line: string): {
 }
 
 function parseV2000BondLine(line: string): { fromIndex: number; toIndex: number; orderCode: number; stereoCode: number } {
-  // atom1[0,3) atom2[3,6) type[6,9) stereo[9,12), each a 3-char field.
-  const columnFrom = Number(line.slice(0, 3));
-  const columnTo = Number(line.slice(3, 6));
-  if (line.length >= 9 && Number.isInteger(columnFrom) && Number.isInteger(columnTo) && columnFrom > 0 && columnTo > 0) {
+  // atom1[0,3) atom2[3,6) type[6,9) stereo[9,12), each a 3-char field. A field that holds an
+  // integer is read by column even when it is 0 or negative: "  0100  1  0" is atoms 0 and 100
+  // (refused by the caller), and a whitespace split would merge it into atom 100 (C-00 C5). Only a
+  // line whose atom fields are not integers (blank, or an under-padded "1 2 1 0") is split.
+  const columnInteger = /^ *-?\d+ *$/;
+  const fromField = line.slice(0, 3), toField = line.slice(3, 6);
+  if (line.length >= 9 && columnInteger.test(fromField) && columnInteger.test(toField)) {
     return {
-      fromIndex: columnFrom,
-      toIndex: columnTo,
+      fromIndex: Number(fromField),
+      toIndex: Number(toField),
       orderCode: Number(line.slice(6, 9).trim() || "0"),
       stereoCode: Number(line.slice(9, 12).trim() || "0")
     };

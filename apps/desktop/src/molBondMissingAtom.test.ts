@@ -85,3 +85,52 @@ describe("MOL paste with a bond naming a missing atom (C-00 C5)", () => {
     )).toThrow("MOL bond bond_002 refers to atom atom_009, which the structure does not contain.");
   });
 });
+
+// Round 2 (review of fdfc9c56e): each refusal must reach the status line with no insert and no Undo.
+
+function v3000(atomLines: string[], bondLines: string[]): string {
+  return [
+    "query", "  ChemDraft", "",
+    "  0  0  0     0  0            999 V3000",
+    "M  V30 BEGIN CTAB",
+    `M  V30 COUNTS ${atomLines.length} ${bondLines.length} 0 0 0`,
+    "M  V30 BEGIN ATOM", ...atomLines.map((line) => `M  V30 ${line}`), "M  V30 END ATOM",
+    "M  V30 BEGIN BOND", ...bondLines.map((line) => `M  V30 ${line}`), "M  V30 END BOND",
+    "M  V30 END CTAB", "M  END", ""
+  ].join("\n");
+}
+
+function expectRefused(text: string, message: string) {
+  const { document, result } = paste(text);
+  expect(result.document).toBe(document);
+  expect(molecules(result)).toHaveLength(0);
+  expect(result.status).toContain(message);
+  expect(result.status).not.toContain("Pasted editable");
+}
+
+describe("MOL paste refusals, round 2 (C-00 C5)", () => {
+  it("refuses a 100-atom V2000 bond '  0100  1  0' as atom 0 instead of pasting a bond 100->1", () => {
+    const atoms = Array.from({ length: 100 }, (_, index) =>
+      `${(index * 1.5).toFixed(4).padStart(10)}    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0`);
+    const text = ["chain", "  ChemDraft", "", "100  1  0  0  0  0  0  0  0  0999 V2000", ...atoms, "  0100  1  0", "M  END", ""]
+      .join("\n");
+    expectRefused(text, "V2000 bond 1 refers to atom 0, but atom numbers start at 1.");
+  });
+
+  it("refuses a V3000 quoted atom list naming the atom and its type", () => {
+    expectRefused(v3000(["1 C 0 0 0 0", "2 \"NOT [C,N]\" 1.299 0.75 0 0"], ["1 1 1 2"]),
+      'V3000 atom 2 is a query atom list ("NOT [C,N]"), which ChemDraft cannot represent.');
+  });
+
+  it("refuses a V3000 ENDPTS bond with a missing endpoint and a complete multi-centre bond", () => {
+    expectRefused(v3000(["10 Fe 0 0 0 0", "30 C 1.299 0.75 0 0"], ["1 1 10 30 ENDPTS=(2 30 99) ATTACH=ANY"]),
+      "V3000 bond 1 ENDPTS refers to atom 99, but the molfile has no atom 99 (it has 2 atoms).");
+    expectRefused(v3000(["10 Fe 0 0 0 0", "20 C 1 1 0 0", "30 C 1.299 0.75 0 0"], ["1 1 10 30 ENDPTS=(2 20 30) ATTACH=ALL"]),
+      "V3000 bond 1 is a multi-centre bond (ENDPTS=(2 20 30)), which ChemDraft cannot represent as an ordinary bond.");
+  });
+
+  it("tells the user why the atom a bond names could not be read", () => {
+    expectRefused(v3000(["1 C 0 0 0 0", "10 C bad 0 0 0"], ["1 1 1 10"]),
+      'V3000 bond 1 refers to atom 10, but atom 10\'s line could not be read: its x coordinate "bad" is not a number.');
+  });
+});

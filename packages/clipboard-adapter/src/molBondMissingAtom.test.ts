@@ -105,3 +105,115 @@ describe("MOL bond naming a missing atom (C-00 C5)", () => {
       .toThrow("V3000 bond 2 joins atom 3 to itself.");
   });
 });
+
+// Round 2 (review of fdfc9c56e).
+
+function hundredAtomV2000(bondLine: string): string {
+  const atoms = Array.from({ length: 100 }, (_, index) =>
+    `${(index * 1.5).toFixed(4).padStart(10)}    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0`);
+  return ["chain", "  ChemDraft", "", "100  1  0  0  0  0  0  0  0  0999 V2000", ...atoms, bondLine, "M  END", ""].join("\n");
+}
+
+function v3000Atoms(atomLines: string[], bondLines: string[], eol = "\n"): string {
+  return [
+    "query", "  ChemDraft", "",
+    "  0  0  0     0  0            999 V3000",
+    "M  V30 BEGIN CTAB",
+    `M  V30 COUNTS ${atomLines.length} ${bondLines.length} 0 0 0`,
+    "M  V30 BEGIN ATOM",
+    ...atomLines.map((line) => `M  V30 ${line}`),
+    "M  V30 END ATOM",
+    "M  V30 BEGIN BOND",
+    ...bondLines.map((line) => `M  V30 ${line}`),
+    "M  V30 END BOND",
+    "M  V30 END CTAB",
+    "M  END",
+    ""
+  ].join(eol);
+}
+
+describe("MOL bond naming a missing atom, round 2 (C-00 C5)", () => {
+  it("reads a fixed-width V2000 bond to atom 100 by column", () => {
+    const graph = parseMolfileGraph(hundredAtomV2000("  1100  1  0"));
+    expect(graph.bonds.map((bond) => [bond.fromAtomId, bond.toAtomId, bond.order])).toEqual([
+      ["atom_001", "atom_100", "single"]
+    ]);
+  });
+
+  it("refuses the fixed-width V2000 bond '  0100  1  0' as atom 0, never merging it into atom 100", () => {
+    expect(() => parseMolfileGraph(hundredAtomV2000("  0100  1  0")))
+      .toThrow("V2000 bond 1 refers to atom 0, but atom numbers start at 1.");
+  });
+
+  it("still reads an under-padded whitespace V2000 bond line", () => {
+    const graph = parseMolfileGraph(v2000(["1 2 1 0", "  2  3  1  0"]));
+    expect(graph.bonds.map((bond) => [bond.fromAtomId, bond.toAtomId])).toEqual([
+      ["atom_001", "atom_002"], ["atom_002", "atom_003"]
+    ]);
+  });
+
+  it("refuses a V3000 atom list whose quoted type holds a space, naming the atom and its type", () => {
+    const molfile = v3000Atoms(["1 C 0 0 0 0", "2 \"NOT [C,N]\" 1.299 0.75 0 0"], ["1 1 1 2"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow('V3000 atom 2 is a query atom list ("NOT [C,N]"), which ChemDraft cannot represent.');
+  });
+
+  it("refuses an unquoted V3000 atom list the same way", () => {
+    const molfile = v3000Atoms(["1 C 0 0 0 0", "2 [C,N] 1.299 0.75 0 0"], ["1 1 1 2"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow('V3000 atom 2 is a query atom list ("[C,N]"), which ChemDraft cannot represent.');
+  });
+
+  it("reads a quoted V3000 field as one token without changing ordinary atoms", () => {
+    const graph = parseMolfileGraph(v3000Atoms(["1 C 0 0 0 0", "2 \"N\" 1.299 0.75 0 0 CHG=1"], ["1 1 1 2"]));
+    expect(graph.atoms.map((atom) => [atom.id, atom.element, atom.x, atom.formalCharge])).toEqual([
+      ["atom_001", "C", 0, 0], ["atom_002", "N", 1.299, 1]
+    ]);
+    expect(graph.bonds).toHaveLength(1);
+  });
+
+  it("refuses a V3000 ENDPTS bond naming a missing endpoint atom", () => {
+    const molfile = v3000Atoms(["10 Fe 0 0 0 0", "30 C 1.299 0.75 0 0"], ["1 1 10 30 ENDPTS=(2 30 99) ATTACH=ANY"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow("V3000 bond 1 ENDPTS refers to atom 99, but the molfile has no atom 99 (it has 2 atoms).");
+  });
+
+  it("refuses a V3000 multi-centre ENDPTS bond rather than reading it as an ordinary bond", () => {
+    const molfile = v3000Atoms(
+      ["10 Fe 0 0 0 0", "20 C 1 1 0 0", "30 C 1.299 0.75 0 0", "40 *  0.6 0.6 0 0"],
+      ["1 1 20 30", "2 1 10 40 ENDPTS=(2 20 30) ATTACH=ALL"]
+    );
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow("V3000 bond 2 is a multi-centre bond (ENDPTS=(2 20 30)), which ChemDraft cannot represent as an ordinary bond.");
+  });
+
+  it("says why an atom a bond names could not be read, instead of calling it missing", () => {
+    const molfile = v3000Atoms(["1 C 0 0 0 0", "10 C bad 0 0 0"], ["1 1 1 10"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow('V3000 bond 1 refers to atom 10, but atom 10\'s line could not be read: its x coordinate "bad" is not a number.');
+  });
+
+  it("refuses a V3000 bond naming a negative atom index", () => {
+    expect(() => parseMolfileGraph(v3000(["1 1 1 2", "2 1 2 -3"])))
+      .toThrow("V3000 bond 2 refers to atom -3, but atom numbers start at 1.");
+  });
+
+  it("reads V3000 sparse (non-contiguous) atom numbers and refuses a bond to a gap", () => {
+    const sparse = (bond: string) => v3000Atoms(["2 C 0 0 0 0", "5 C 1.299 0.75 0 0", "9 O 2.5981 0 0 0"], ["1 1 2 5", bond]);
+    const graph = parseMolfileGraph(sparse("2 1 5 9"));
+    expect(graph.atoms.map((atom) => atom.id)).toEqual(["atom_002", "atom_005", "atom_009"]);
+    expect(graph.bonds.map((bond) => [bond.fromAtomId, bond.toAtomId])).toEqual([
+      ["atom_002", "atom_005"], ["atom_005", "atom_009"]
+    ]);
+    expect(() => parseMolfileGraph(sparse("2 1 5 3")))
+      .toThrow("V3000 bond 2 refers to atom 3, but the molfile has no atom 3 (it has 3 atoms).");
+  });
+
+  it("reads V3000 with CRLF line ends identically and refuses the same missing atom", () => {
+    const atoms = ["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0"];
+    const lf = parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 3"]));
+    expect(parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 3"], "\r\n"))).toEqual(lf);
+    expect(() => parseMolfileGraph(v3000Atoms(atoms, ["1 1 1 2", "2 1 2 9"], "\r\n")))
+      .toThrow("V3000 bond 2 refers to atom 9, but the molfile has no atom 9 (it has 3 atoms).");
+  });
+});
