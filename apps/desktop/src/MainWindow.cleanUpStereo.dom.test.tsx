@@ -5,7 +5,7 @@
 import { act, createElement, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createEmptyDocument, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { createEmptyDocument, moleculeToMolfileV2000, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { createSmilesMolecule, moleculeSmiles, pastedStructureDepictionFromMolfile } from "@chemdraft/document-workflow-core";
 import * as ocl from "@chemdraft/ocl-adapter";
 import { generateSmiles2DMolfile } from "@chemdraft/rdkit-adapter";
@@ -157,7 +157,10 @@ describe("Clean Up 2D stereo guard in the window", () => {
 
     await cleanUp();
 
-    expect(status()).toBe("Cleaned up selected structure");
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(status()).toBe("Cleaned up selected structure");
+    });
     expect(objects()[0]!.atoms).not.toEqual(before[0]!.atoms);
   });
   it("keeps an alkene with a query bond as drawn on both the first and a repeated Clean Up", async () => {
@@ -422,4 +425,72 @@ describe("Clean Up 2D stereo guard in the window", () => {
     await expectKept(drawn, "C1=C\\C=C\\C=C\\C=C/1",
       "Clean Up left C8H8 unchanged: it would reverse the E/Z geometry of its C1=C2 double bond and reverse the E/Z geometry of its C3=C4 double bond.");
   }, 20_000);
+  function disconnectedCenter(document: ChemDraftDocument, styles: Readonly<Record<string, "wedge" | "hashed">>): MoleculeObject {
+    const carbonyl = molecule(document, "C=O", 150);
+    const center = placedByElement(molecule(document, "FC(Cl)(Br)I", 260), "same-id", INVERTED_CENTER, "C", styles);
+    return {
+      ...center,
+      structure: "C=O.FC(Cl)(Br)I",
+      atoms: [...carbonyl.atoms.map(atom => ({ ...atom, id: `carbonyl-${atom.id}` })), ...center.atoms],
+      bonds: [...carbonyl.bonds.map(bond => ({ ...bond, id: `carbonyl-${bond.id}`,
+        fromAtomId: `carbonyl-${bond.fromAtomId}`, toAtomId: `carbonyl-${bond.toAtomId}` })), ...center.bonds]
+    };
+  }
+
+  it.each([1, 2])("looks up, verifies, and commits the selected same-ID molecule on page %i", async pageNumber => {
+    const document = createEmptyDocument();
+    const plain = disconnectedCenter(document, {});
+    const wedged = disconnectedCenter(document, { F: "hashed", Cl: "wedge" });
+    document.pages[0]!.objects.push(plain);
+    document.pages.push({ ...document.pages[0]!, id: "page-2", objects: [wedged] });
+    const selectedPage = document.pages[pageNumber - 1]!;
+    document.selection = { pageId: selectedPage.id, objectIds: [plain.id] };
+
+    expect(await exported(plain)).toBe("C=O.FC(Cl)(Br)I");
+    expect(await exported(wedged)).toBe("C=O.F[C@@](Cl)(Br)I");
+    await render(document);
+    const onPage = (index: number) => current().pages[index]!.objects[0] as MoleculeObject;
+    const before = [onPage(0), onPage(1)];
+
+    await cleanUp();
+    const fluorine = wedged.atoms.find(atom => atom.element === "F")!;
+    const centerId = wedged.bonds.find(bond => bond.toAtomId === fluorine.id)!.fromAtomId;
+    const centerName = `C${wedged.atoms.findIndex(atom => atom.id === centerId) + 1}`;
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      if (pageNumber === 1) expect(status()).toBe("Cleaned up selected structure");
+      else expect(status()).toContain(`unchanged: it would invert the stereocenter at ${centerName}.`);
+    }, { timeout: 10_000 });
+
+    if (pageNumber === 1) expect(onPage(0).atoms).not.toEqual(before[0]!.atoms);
+    else expect(onPage(0)).toEqual(before[0]);
+    expect(onPage(1)).toEqual(before[1]);
+    expect(canUndo()).toBe(pageNumber === 1 ? "true" : "false");
+    expect(await exported(onPage(0))).toBe("C=O.FC(Cl)(Br)I");
+    expect(await exported(onPage(1))).toBe("C=O.F[C@@](Cl)(Br)I");
+  }, 20_000);
+
+  it.each(["hashed", "wedge"] as const)("refuses a type-8 bond drawn %s", async style => {
+    const document = createEmptyDocument();
+    const center = disconnectedCenter(document, { F: style });
+    const drawn: MoleculeObject = { ...center,
+      bonds: center.bonds.map(bond => bond.display?.bondStyle === style ? { ...bond, order: "unknown" } : bond) };
+    const queryIndex = drawn.bonds.findIndex(bond => bond.order === "unknown");
+    expect(drawn.bonds[queryIndex]?.display?.bondStyle).toBe(style);
+    const molblock = moleculeToMolfileV2000(drawn, { unknownBondOrders: "any", kekuleBondOrders: new Map() }).contents;
+    expect(molblock.split("\n")[4 + drawn.atoms.length + queryIndex]?.slice(6, 9)).toBe("  8");
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+    await render(document);
+    const before = current();
+
+    await cleanUp();
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(status()).toBe(`Clean Up left the 7-atom structure unchanged: ${QUERY_UNCHECKED}.`);
+    }, { timeout: 10_000 });
+    expect(current()).toEqual(before);
+    expect(canUndo()).toBe("false");
+  }, 20_000);
+
 });

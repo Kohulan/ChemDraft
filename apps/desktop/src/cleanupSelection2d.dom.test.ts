@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyPatch, createEmptyDocument, nativeDrawingStyleFromObjectStyle, sameBracketIdentity, type ChemDraftDocument, type ElectronMarkObject, type MoleculeBond, type MoleculeObject } from "@chemdraft/chem-core";
 import { createSmilesMolecule } from "@chemdraft/document-workflow-core";
 import * as ocl from "@chemdraft/ocl-adapter";
@@ -12,9 +12,12 @@ import * as workflow from "./documentWorkflow";
 import { toggleBracketRepeatUnit } from "./bracketCommands";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { MemoryStorage } from "./testSupport/memoryStorage";
+import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 
 vi.mock("@scena/react-ruler", () => ({ default: () => createElement("canvas") }));
+vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
+beforeAll(() => installDomRdkitLoader());
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 const rect = { x: 0, y: 0, left: 0, top: 0, right: 792, bottom: 612, width: 792, height: 612,
@@ -44,6 +47,12 @@ describe("Clean Up Selection command", () => {
   const status = () => container.querySelector("[role=status]")?.textContent;
   async function command(commandId: string) {
     await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId } })));
+    if (commandId === "structure.cleanup2d") {
+      await vi.waitFor(async () => {
+        await act(async () => {});
+        expect(status()).not.toMatch(/^Cleaning up selected /);
+      });
+    }
   }
   async function render(initialDocument: ChemDraftDocument) {
     await act(async () => root.render(createElement(StrictMode, null, createElement(MainWindow, {

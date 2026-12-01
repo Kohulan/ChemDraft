@@ -1,9 +1,8 @@
-import { moleculeToMolfileV2000, type MoleculeObject } from "@chemdraft/chem-core";
+import type { MoleculeObject } from "@chemdraft/chem-core";
 import {
   expandNativeMoleculeLabelGroups, moleculeSmiles, nativeMoleculeUnspellableLabels, nativeSingleBondGraphMetadata,
-  nativeSingleHeavyElementLabelValence, type ComputeStructureIdentifiers
+  type ComputeStructureIdentifiers
 } from "@chemdraft/document-workflow-core";
-import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
 
 /**
  * Clean Up's stereo guard (AGENTS.md section 7: Clean Up moves coordinates only).
@@ -20,10 +19,6 @@ import { nativeBondOrderResolution } from "@chemdraft/layout-engine";
  * reads the same SMILES. A structure whose stereo cannot be read that way (RDKit did not load, a
  * query bond, a structure RDKit cannot parse) is kept as drawn too, and the status says why. Atoms
  * are named as the canvas's "Show atom numbers" numbers them: element (or label) and 1-based index.
- *
- * Which structures need the reading is judged on the exported molecule too, never on the drawn
- * graph (`cleanUpExportCarriesStereo`): abbreviations written out, aromatic bonds as the Kekule
- * double bonds the export writes.
  */
 
 /** Why Clean Up kept a molecule as drawn: its stereo would change, its stereo could not be read,
@@ -191,109 +186,6 @@ function sameEntries<K>(a: ReadonlyMap<K, string>, b: ReadonlyMap<K, string>): b
   return a.size === b.size && [...a].every(([key, value]) => b.get(key) === value);
 }
 
-/**
- * The molblock Copy As SMILES hands RDKit for `molecule` (`moleculeSmiles`' engine route), written
- * the same way: abbreviations written out as their atoms, aromatic bonds as the Kekule orders the
- * export resolves, wedges, hashes, wavy bonds and crossed double bonds as bond stereo flags. The one
- * difference: a query bond is written as bond type 8 here, where the export refuses it (and the
- * reader then reports the structure unchecked). Throws when the export cannot be written at all.
- */
-export function cleanUpExportMolblock(molecule: MoleculeObject): string {
-  const expanded = expandNativeMoleculeLabelGroups(molecule);
-  const placeholderAtoms = new Map(expanded.placeholderAtoms);
-  for (const atom of expanded.molecule.atoms) {
-    const spelled = nativeSingleHeavyElementLabelValence(atom.element);
-    if ((atom.markRadicals ?? 0) > 0 && spelled && spelled.element !== atom.element) {
-      placeholderAtoms.set(atom.id, "it carries radical electrons, so its stated hydrogen count cannot be preserved");
-    }
-  }
-  return moleculeToMolfileV2000(expanded.molecule, {
-    unknownBondOrders: "any",
-    fromDocFrame: true,
-    warnings: [],
-    messageFormat: "SMILES",
-    spellLabel: nativeSingleHeavyElementLabelValence,
-    kekuleBondOrders: nativeBondOrderResolution(expanded.molecule.atoms, expanded.molecule.bonds).kekuleOrders,
-    placeholderAtoms
-  }).contents;
-}
-
-/** RDKit reads no cis/trans for a double bond in a ring of fewer atoms than this
- *  (its `minRingSizeForDoubleBondStereo`). */
-const RDKIT_MIN_RING_SIZE_FOR_DOUBLE_BOND_STEREO = 8;
-
-/**
- * True when RDKit could read stereo from the coordinates of the molblock Copy As SMILES exports for
- * `molecule` (`cleanUpExportMolblock`), so a layout could change it: the export has a bond stereo
- * flag (a wedge, a hash, a wavy bond or a crossed double bond), or a double bond (an aromatic bond
- * the export writes as a Kekule double bond included, and one it leaves aromatic for RDKit to
- * resolve) with another neighbor at each end, abbreviation atoms counted, outside every ring of
- * fewer than eight atoms. RDKit reads tetrahedral stereo from a 2D molblock only through bond stereo
- * flags and cis/trans only from such double bonds, so a structure with neither has nothing Clean Up
- * can change. Judged on the exported molecule, never on the drawn graph. When the export cannot be
- * written (more than 999 atoms or bonds), true unless the structure, abbreviations written out, has
- * no double, aromatic or query bond and no stereo bond style at all; the reading then decides, and
- * reports such a structure unchecked. Cached per molecule object.
- */
-export function cleanUpExportCarriesStereo(molecule: MoleculeObject): boolean {
-  let carries = exportCarriesStereo.get(molecule);
-  if (carries === undefined) {
-    carries = readExportCarriesStereo(molecule);
-    exportCarriesStereo.set(molecule, carries);
-  }
-  return carries;
-}
-
-const exportCarriesStereo = new WeakMap<MoleculeObject, boolean>();
-
-function readExportCarriesStereo(molecule: MoleculeObject): boolean {
-  let lines: string[];
-  try {
-    lines = cleanUpExportMolblock(molecule).split("\n");
-  } catch {
-    try {
-      return expandNativeMoleculeLabelGroups(molecule).molecule.bonds.some(bond => (bond.order !== "single" && bond.order !== "triple") ||
-        bond.stereo !== undefined || ["wedge", "hashed", "wavy"].includes(bond.display?.bondStyle ?? ""));
-    } catch {
-      return true;
-    }
-  }
-  const field = (line: string, column: number) => Number(line.slice(column * 3, column * 3 + 3));
-  const atomCount = field(lines[3] ?? "", 0), bondCount = field(lines[3] ?? "", 1);
-  if (!Number.isInteger(atomCount) || !Number.isInteger(bondCount)) return true;
-  const bonds = lines.slice(4 + atomCount, 4 + atomCount + bondCount)
-    .map(line => ({ from: field(line, 0) - 1, to: field(line, 1) - 1, type: field(line, 2), stereo: field(line, 3) }));
-  if (bonds.length !== bondCount || bonds.some(bond => ![bond.from, bond.to, bond.type, bond.stereo].every(Number.isInteger) ||
-    bond.from < 0 || bond.from >= atomCount || bond.to < 0 || bond.to >= atomCount)) return true;
-  if (bonds.some(bond => bond.stereo !== 0)) return true;
-  const neighbors = Array.from({ length: atomCount }, () => [] as number[]);
-  for (const bond of bonds) {
-    neighbors[bond.from]!.push(bond.to);
-    neighbors[bond.to]!.push(bond.from);
-  }
-  /** True when `from` and `to` are joined, without their own bond, by a path closing a ring of
-   *  fewer than eight atoms. */
-  const inSmallRing = (from: number, to: number) => {
-    const distance = new Map([[from, 0]]);
-    const queue = [from];
-    for (let i = 0; i < queue.length; i++) {
-      const atom = queue[i]!, steps = distance.get(atom)!;
-      if (steps + 2 >= RDKIT_MIN_RING_SIZE_FOR_DOUBLE_BOND_STEREO) continue;
-      for (const next of neighbors[atom]!) {
-        if (atom === from && next === to) continue;
-        if (next === to) return true;
-        if (!distance.has(next)) {
-          distance.set(next, steps + 1);
-          queue.push(next);
-        }
-      }
-    }
-    return false;
-  };
-  return bonds.some(bond => (bond.type === 2 || bond.type === 4) &&
-    neighbors[bond.from]!.length >= 2 && neighbors[bond.to]!.length >= 2 && !inSmallRing(bond.from, bond.to));
-}
-
 /** Each stereo element the two readings disagree on, as the end of a status sentence. */
 function stereoChangeDetail(was: CleanUpStereoReading, now: CleanUpStereoReading): string {
   const name = (index: number) => was.atomNames[index] ?? `atom ${index + 1}`;
@@ -400,7 +292,7 @@ export function cleanUpSkipStatus(skipped: readonly CleanUpSkip[], molecules: re
 /**
  * The reader Clean Up uses in the app: RDKit, loaded on first use (never at startup, AGENTS.md
  * section 13), through the same loader and identifier route as Copy As SMILES. Undefined when
- * RDKit cannot be loaded; the caller then keeps every structure that may carry stereo as drawn.
+ * RDKit cannot be loaded; the caller then keeps every proposed layout from replacing its drawing.
  */
 export async function loadCleanUpStereoReader(): Promise<CleanUpStereoReader | undefined> {
   try {

@@ -17,7 +17,7 @@ import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import * as w from "./documentWorkflow";
 import { PRESERVE_CHEMISTRY, policyChemistryRefusals } from "./commitChemistryGuard";
 import {
-  CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpExportCarriesStereo, cleanUpExportMolblock, cleanUpSkipStatus, cleanUpStereoVerdict,
+  CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpSkipStatus, cleanUpStereoVerdict,
   cleanUpStructureNames, loadCleanUpStereoReader, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoReading
 } from "./cleanUpStereoGuard";
 
@@ -198,7 +198,6 @@ describe("Clean Up 2D stereo guard", () => {
     for (const smiles of STEREO_SET) {
       const { d, m } = await drawn(smiles);
       expect(w.moleculeHasFusedRingSystem(m), smiles).toBe(false);
-      expect(w.cleanUpMayChangeStereo(m), `${smiles} has stereo the guard must see`).toBe(true);
       const before = await written(m);
       const { document, skipped } = await guardedCleanUp(d, [m.id]);
       const after = byId(committed(d, document), m.id);
@@ -221,15 +220,14 @@ describe("Clean Up 2D stereo guard", () => {
       `${STEREO_SET.length - cleaned - refused.length} already clean. Refused: ${refused.join(" ")}`);
   }, 240000);
 
-  it("cleans non-stereo molecules as before, without reading stereo or reporting a skip", async () => {
+  it("reads both drawings when cleaning a molecule without stereo", async () => {
     for (const smiles of NON_STEREO) {
       const pasted = await drawn(smiles);
       const d = scuffed(pasted.d, pasted.m.id);
       const m = byId(d, pasted.m.id);
-      expect(w.cleanUpMayChangeStereo(m), smiles).toBe(false);
       const { read, counted } = countingReader();
       const { document, skipped } = await guardedCleanUp(d, [m.id], counted);
-      expect(read, `${smiles}: no stereo reading`).toEqual([]);
+      expect(read, smiles).toEqual([m, byId(document, m.id)]);
       expect(skipped, smiles).toEqual([]);
       expect(document, smiles).toEqual(w.cleanUpNativeMolecules2d(d, [m.id]));
       expect(coordinates(byId(document, m.id)), smiles).not.toBe(coordinates(m));
@@ -459,7 +457,6 @@ describe("Clean Up compares every exported stereo element, judged on the exporte
     // On the drawn graph the double bond's far end has no other neighbor; in the export it has two.
     expect(m.bonds.find(b => b.order === "double")!.toAtomId).toBe(m.atoms[2]!.id);
     expect(m.bonds.filter(b => [b.fromAtomId, b.toAtomId].includes(m.atoms[2]!.id))).toHaveLength(1);
-    expect(cleanUpExportCarriesStereo(m)).toBe(true);
     expect((await written(byId(w.cleanUpNativeMolecules2d(d, [m.id]), m.id))).split(" ")[0]).toBe("C/C=C(/C)CC");
     await expectRefused(d, m.id, "it would give its C2=CMeEt3 double bond an E/Z geometry it is not drawn with", "C6H12 with CMeEt");
   });
@@ -468,28 +465,28 @@ describe("Clean Up compares every exported stereo element, judged on the exporte
     const { d, m } = await aromaticEightRing();
     expect(m.bonds.every(b => b.order === "aromatic")).toBe(true);
     expect((await written(m)).split(" ")[0]).toBe("C1=C\\C=C\\C=C\\C=C/1");
-    expect(cleanUpExportCarriesStereo(m)).toBe(true);
     expect((await written(byId(w.cleanUpNativeMolecules2d(d, [m.id]), m.id))).split(" ")[0]).toBe("C1=C\\C=C/C=C\\C=C/1");
     await expectRefused(d, m.id, "it would reverse the E/Z geometry of its C1=C2 double bond and reverse the E/Z geometry of its C3=C4 double bond", "C8H8");
   });
-
-  it("judges stereo on the very molblock Copy As SMILES hands RDKit, and reads none where it finds none", async () => {
-    const fixtures = [...await Promise.all([...STEREO_SET, ...NON_STEREO, "CC(=O)Oc1ccccc1C(=O)O", "C1CCC=CCCC1", "c1ccc2ccccc2c1"]
+  it("reads the same molblock as Copy As SMILES, including for drawings without stereo", async () => {
+    const nonStereo = [...NON_STEREO, "CC(=O)Oc1ccccc1C(=O)O", "c1ccc2ccccc2c1"];
+    const fixtures = [...await Promise.all([...STEREO_SET, ...nonStereo, "C1CCC=CCCC1"]
       .map(async smiles => ({ smiles, m: (await drawn(smiles)).m }))),
       { smiles: "C-C=CMeEt", m: (await abbreviatedAlkene()).m }, { smiles: "aromatic eight-ring", m: (await aromaticEightRing()).m }];
-    let without = 0;
     for (const { smiles, m } of fixtures) {
-      expect(cleanUpExportMolblock(m), smiles).toBe((await reading(m)).molblock);
-      if (cleanUpExportCarriesStereo(m)) continue;
-      without++;
-      // Coordinates cannot give such a structure stereo: scuffed any way, RDKit still reads none.
+      let exportedMolblock: string | undefined;
+      await moleculeSmiles(m, 0, [], (molblock, options) => {
+        exportedMolblock = molblock;
+        return computeStructureIdentifiers(molblock, options);
+      });
+      expect((await reading(m)).molblock, smiles).toBe(exportedMolblock);
+      if (!nonStereo.includes(smiles)) continue;
       for (const shift of [0, 1, 2]) {
         const moved = { ...m, atoms: m.atoms.map((a, i) => ({ ...a, x: a.x + ((i * (7 + shift)) % 11) - 5, y: a.y + ((i * (5 + shift)) % 13) - 6 })) };
         const read = await reading(moved);
         expect(read.centers.size + read.doubleBonds.size, smiles).toBe(0);
       }
     }
-    expect(without).toBeGreaterThanOrEqual(NON_STEREO.length);
   }, 120000);
 });
 
@@ -520,7 +517,6 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     const { d, m, bondId } = queried(pasted.d, pasted.m.id);
     expect(m.bonds.some(b => b.order === "unknown")).toBe(true);
     expect(m.bonds.some(b => b.display?.bondStyle === "wedge" || b.display?.bondStyle === "hashed")).toBe(false);
-    expect(w.cleanUpMayChangeStereo(m)).toBe(true);
     // Since 1.2.4 the layout keeps this alkene's E/Z (it used to flip it); the query bond alone
     // still means the guard cannot read the stereo, so the drawing is kept.
     const unguarded = byId(w.cleanUpNativeMolecules2d(d, [m.id]), m.id);
@@ -538,7 +534,6 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     for (const smiles of ["C/C=C/C(=O)O", "C/C=C\\C(=O)O", "OC(=O)/C=C/C(=O)O"]) {
       const pasted = await drawn(smiles);
       const { d, m } = queried(scuffed(pasted.d, pasted.m.id), pasted.m.id);
-      expect(w.cleanUpMayChangeStereo(m), smiles).toBe(true);
       expect(w.cleanUpNativeMolecules2d(d, [m.id]), `${smiles} has something to clean up`).not.toBe(d);
       const { document, skipped } = await guardedCleanUp(d, [m.id]);
       expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
@@ -551,7 +546,6 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
       const pasted = await drawn(smiles);
       const { d, m } = queried(scuffed(pasted.d, pasted.m.id), pasted.m.id);
       expect(m.bonds.some(b => b.display?.bondStyle === "wedge" || b.display?.bondStyle === "hashed"), smiles).toBe(true);
-      expect(w.cleanUpMayChangeStereo(m), smiles).toBe(true);
       expect(w.cleanUpNativeMolecules2d(d, [m.id]), `${smiles} has something to clean up`).not.toBe(d);
       const { document, skipped } = await guardedCleanUp(d, [m.id]);
       expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
@@ -559,20 +553,17 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     }
   }, 60000);
 
-  it("skips only the query-bond alkene in a mixed selection and still cleans a query-bond molecule without stereo", async () => {
+  it("keeps both query-bond molecules in a mixed selection, including the one without stereo", async () => {
     const first = await drawn("O=C(O)/C=C/c1ccccc1");
     const second = await drawn("CCCC(=O)O", first.d, { x: 600, y: 300 });
     const a = queried(second.d, first.m.id);
     const b = queried(scuffed(a.d, second.m.id), second.m.id);
     const d = b.d;
-    expect(w.cleanUpMayChangeStereo(b.m)).toBe(false);
     const { read, counted } = countingReader();
     const { document, skipped } = await guardedCleanUp(d, [a.m.id, b.m.id], counted);
-    expect(skipped).toEqual([{ objectId: a.m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
-    expect(byId(document, a.m.id)).toEqual(byId(d, a.m.id));
-    expect(coordinates(byId(document, b.m.id))).not.toBe(coordinates(byId(d, b.m.id)));
-    // The molecule without stereo marking is never read.
-    expect(read.every(m => m.id === a.m.id)).toBe(true);
+    expect(skipped).toEqual([a.m.id, b.m.id].map(objectId => ({ objectId, reason: "unchecked", detail: QUERY_UNCHECKED })));
+    expect(document).toBe(d);
+    expect(read.map(m => m.id)).toEqual([a.m.id, b.m.id]);
   }, 60000);
 });
 
@@ -692,7 +683,6 @@ describe("Clean Up 2D stereo guard on the engine re-layout (fused ring systems)"
       const d = scuffed(pasted.d, pasted.m.id);
       const m = byId(d, pasted.m.id);
       expect(w.moleculeHasFusedRingSystem(m), smiles).toBe(true);
-      expect(w.cleanUpMayChangeStereo(m), smiles).toBe(true);
       const unguarded = await unguardedEngineCleanUp(d, m.id);
       const { document, skipped } = await guardedEngineCleanUp(d, m.id);
       expect(skipped, smiles).toEqual([]);
@@ -704,15 +694,15 @@ describe("Clean Up 2D stereo guard on the engine re-layout (fused ring systems)"
     expect(cleaned).toBe(FUSED_STEREO.length);
   }, 180000);
 
-  it("cleans fused molecules without stereo as before, without reading stereo", async () => {
+  it("reads both drawings when cleaning a fused molecule without stereo", async () => {
     for (const smiles of ["Cc1ccc2ccccc2c1", "c1ccc2c(c1)CCC2", "O=C1CCCc2ccccc21", "CC(=O)c1ccc2ccccc2c1"]) {
       const pasted = await drawn(smiles);
       const d = scuffed(pasted.d, pasted.m.id);
       const m = byId(d, pasted.m.id);
-      expect(w.cleanUpMayChangeStereo(m), smiles).toBe(false);
       const { read, counted } = countingReader();
       const { document, skipped } = await guardedEngineCleanUp(d, m.id, counted);
-      expect(read, smiles).toEqual([]);
+      expect(read[0], smiles).toBe(m);
+      expect(read.at(-1), smiles).toBe(byId(document, m.id));
       expect(skipped, smiles).toEqual([]);
       expect(document, smiles).toEqual(await unguardedEngineCleanUp(d, m.id));
       expect(document, smiles).not.toBe(d);
@@ -812,7 +802,9 @@ describe("Clean Up Selection keeps the stereo of the recorded flips", () => {
     expect(byId(all, first.m.id)).not.toBe(byId(d, first.m.id));
     expect(byId(all, second.m.id)).not.toBe(byId(d, second.m.id));
     const drawnFirst = byId(d, first.m.id);
+    const secondLayouts: MoleculeObject[] = [];
     const suspicious: CleanUpStereoReader = async m => {
+      if (m.id === second.m.id && m !== byId(d, second.m.id)) secondLayouts.push(m);
       const result = await reader(m);
       return m.id === first.m.id && m !== drawnFirst && result.ok ? reversed(result) : result;
     };
@@ -821,6 +813,8 @@ describe("Clean Up Selection keeps the stereo of the recorded flips", () => {
     expect(skipped).toEqual([{ objectId: first.m.id, reason: "changed", detail: "it would reverse the E/Z geometry of its C2=C3 double bond" }]);
     expect(byId(guarded, first.m.id)).toEqual(byId(d, first.m.id));
     expect(byId(guarded, second.m.id)).toEqual(byId(all, second.m.id));
+    expect(secondLayouts).toHaveLength(2);
+    expect(secondLayouts[1]).toBe(byId(guarded, second.m.id));
   }, 60000);
 
   it("reads the layout it commits for the selections it keeps after refusing one, and refuses one that changes there", async () => {
@@ -830,7 +824,6 @@ describe("Clean Up Selection keeps the stereo of the recorded flips", () => {
     const second = await drawn("C/C=C/C(=O)O", first.d, { x: 600, y: 300 });
     const d = scuffed(scuffed(second.d, first.m.id), second.m.id);
     const drawnFirst = byId(d, first.m.id), drawnSecond = byId(d, second.m.id);
-    expect(w.cleanUpMayChangeStereo(drawnSecond)).toBe(true);
     const selected = [pick(drawnFirst), pick(drawnSecond)];
     const read: MoleculeObject[] = [];
     const refusesFirst: CleanUpStereoReader = async m => {

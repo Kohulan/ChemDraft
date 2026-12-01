@@ -267,7 +267,9 @@ describe("the untangling size limit", () => {
 
   it("cleans a 400-atom chain with a curled end, and keeps a 401-atom one naming the limit", async () => {
     const under = await curledChain(400);
+    const started = performance.now();
     const cleaned = await guardedCleanUp(under.d, under.id);
+    console.info(`Clean Up of a 400-atom chain with a curled end: ${(performance.now() - started).toFixed(0)} ms.`);
     expect(cleaned.skipped).toEqual([]);
     expect(cleaned.document).not.toBe(under.d);
     expect(geometry(byId(cleaned.document, under.id)).nearest).toBeGreaterThanOrEqual(ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS * geometry(byId(cleaned.document, under.id)).bondLength);
@@ -284,7 +286,6 @@ describe("the untangling size limit", () => {
     // Clean Up reads every structure whose export can carry stereo, whatever its size: here a
     // double bond drawn in the straight part of the chain, which the zigzag layout would give an E/Z.
     const chain = await curledChain(400, 199);
-    expect(w.cleanUpMayChangeStereo(byId(chain.d, chain.id))).toBe(true);
     const read: MoleculeObject[] = [];
     const counted: CleanUpStereoReader = molecule => { read.push(molecule); return reader(molecule); };
     const skipped: CleanUpSkip[] = [];

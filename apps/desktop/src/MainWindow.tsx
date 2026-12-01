@@ -637,10 +637,8 @@ import {
   type NativeMoleculeRelayoutEngine,
   carryElectronMarksWithMovedAtoms,
   type AtomMotion,
-  cleanUpNativeMolecules2d,
   cleanUpNativeMolecules2dGuarded,
   cleanUpMoleculeSelections2dGuarded,
-  cleanUpMayChangeStereo,
   moleculeHasFusedRingSystem,
   attachSpin3dModelFromConformer,
   conformerGraphSignature,
@@ -5690,6 +5688,8 @@ export function MainWindow({
   const cleanUpSelectedStructure = useCallback(() => {
     const currentDocument = documentRef.current;
     const selectedParts = selectedNativeMoleculePartsRef.current;
+    const selectedPage = currentDocument.pages.find(page => page.id === currentDocument.selection.pageId) ?? currentDocument.pages[0];
+    const targetOnSelectedPage = (objectId: string) => selectedPage?.objects.find(object => object.id === objectId);
     const fragments = nativeMoleculeFragmentSelections(selectedParts);
     const targetObjectIds = [
       ...new Set([
@@ -5715,7 +5715,7 @@ export function MainWindow({
     const targetLabel = targetObjectIds.length === 1 ? "structure" : "structures";
     const onlyDisconnectedAtoms = fragments.length > 0 && targetObjectIds.every(id =>
       fragments.some(fragment => fragment.objectId === id)) && fragments.every(fragment => {
-      const target = findDocumentObject(currentDocument, fragment.objectId);
+      const target = targetOnSelectedPage(fragment.objectId);
       if (target?.type !== "molecule" || !isNativeMoleculeGraph(target)) return false;
       const selected = cleanupSelectionAtomIds(target, fragment);
       return selected.size > 0 && !target.bonds.some(bond =>
@@ -5725,7 +5725,7 @@ export function MainWindow({
     // two isomers of one formula can be told apart); when nothing else changed, that is the
     // whole status rather than "already clean".
     const targetMolecules = targetObjectIds.flatMap(id => {
-      const target = findDocumentObject(currentDocument, id);
+      const target = targetOnSelectedPage(id);
       return target?.type === "molecule" ? [target] : [];
     });
     const cleanedStatus = (changed: boolean, warnings: readonly string[] = [], skipped: readonly CleanUpSkip[] = []) => {
@@ -5738,7 +5738,7 @@ export function MainWindow({
     const partialSelections = fragments.filter(fragment => {
       // The legacy store may include a part's host in objectIds. The part defines its scope;
       // a true whole-molecule pick clears that molecule's part in the selection policy.
-      const target = findDocumentObject(currentDocument, fragment.objectId);
+      const target = targetOnSelectedPage(fragment.objectId);
       if (target?.type !== "molecule" || !isNativeMoleculeGraph(target)) return false;
       const selected = cleanupSelectionAtomIds(target, fragment);
       return selected.size > 0 && selected.size < target.atoms.length;
@@ -5760,51 +5760,20 @@ export function MainWindow({
     // entry, and the engine's lazy load only happens when such a target exists.
     const engineTargetIds = targetObjectIds.filter((targetId) => {
       if (partialIds.has(targetId)) return false;
-      const target = findDocumentObject(currentDocument, targetId);
+      const target = targetOnSelectedPage(targetId);
       return target?.type === "molecule" && isNativeMoleculeGraph(target) && moleculeHasFusedRingSystem(target);
     });
     const nativeTargetIds = targetObjectIds.filter((targetId) => !engineTargetIds.includes(targetId) && !partialIds.has(targetId));
-    // Any target Clean Up could hand back as another stereoisomer is read before and after as
-    // Copy As SMILES exports it, which needs RDKit and is asynchronous. Whether a target could is
-    // judged on the molecule that export writes (abbreviations written out, aromatic bonds as Kekule
-    // doubles), never on the drawn graph: only a selection whose export has no wedge, hash, wavy or
-    // crossed bond and no double bond that can carry E/Z stays synchronous and engine-free.
-    const mayChangeStereo = (targetId: string) => {
-      const target = findDocumentObject(currentDocument, targetId);
-      return target?.type === "molecule" && isNativeMoleculeGraph(target) && cleanUpMayChangeStereo(target);
-    };
-    if (engineTargetIds.length === 0 && partialSelections.length === 0 && !nativeTargetIds.some(mayChangeStereo)) {
-      let assertMembership: ReturnType<typeof prepareCleanupRepeatUnits>["assertMembership"];
-      let skipped: CleanUpSkip[] = [];
-      try {
-        const changed = commitDocumentChangeWithPageFit((current) => {
-          // The commit may run this update more than once; report only the last run's skips.
-          skipped = [];
-          const cleaned = cleanUpNativeMolecules2d(current, nativeTargetIds, { skipped });
-          const result = prepareCleanupRepeatUnits(current, cleaned, nativeTargetIds);
-          assertNoNewCleanupMoleculeOverlaps(current, result.document, cleanupLabel);
-          assertMembership = result.assertMembership;
-          return result.document;
-        }, undefined, undefined, final => assertMembership?.(final));
-        resetCleanupChrome();
-        setStatus(cleanedStatus(changed, [], skipped));
-      } catch (error) {
-        reportCleanupFailure(error);
-      }
-      return;
-    }
-
     resetCleanupChrome();
     setStatus(`Cleaning up selected ${targetLabel}…`);
-    void (async () => {
+    return (async () => {
       try {
         // The engines load on first use: OpenChemLib for the engine re-layout and Clean Up
-        // Selection, RDKit for the stereo reading. Without a reader every target that may carry
-        // stereo is kept as drawn, and the status says its stereo couldn't be checked.
+        // Selection, RDKit to verify every proposed layout before committing it.
         const ocl = engineTargetIds.length > 0 || partialSelections.length > 0
           ? cachedOclAdapter = await import("@chemdraft/ocl-adapter") : undefined;
         const stereoGuard = {
-          stereoReader: targetObjectIds.some(mayChangeStereo) ? await cleanUpStereoReader() : undefined,
+          stereoReader: await cleanUpStereoReader(),
           skipped: [] as CleanUpSkip[]
         };
         const warnings: string[] = [];
@@ -5827,7 +5796,7 @@ export function MainWindow({
           // The perceiver drives the engine's own R/S read-back (it redraws wedges to match);
           // the Clean Up stereo guard then compares the exported stereo before and after and
           // keeps a molecule whose stereo would change, or cannot be read, exactly as drawn.
-          const target = findDocumentObject(prepared, objectId);
+          const target = targetOnSelectedPage(objectId);
           const targetBondLengthPx = target?.type === "molecule"
             ? nativeDrawingStyleFromObjectStyle(target.style).bondLengthPx
             : undefined;
@@ -5851,21 +5820,24 @@ export function MainWindow({
             // Normalization can reassociate electron marks, including to a structure outside
             // the selection. Validate every native molecule in the exact document that will
             // enter history, after all normalization and before any document/history write.
-            const finalObjects = new Map(finalDocument.pages.flatMap(page => page.objects).map(object => [object.id, object]));
-            for (const before of currentDocument.pages.flatMap(page => page.objects)) {
-              if (before.type !== "molecule" || !isNativeMoleculeGraph(before)) continue;
-              const after = finalObjects.get(before.id);
-              if (after === before) continue;
-              try {
-                if (after?.type !== "molecule" || before.atoms.some((atom, i) => {
-                  const next = after.atoms[i];
-                  return !next || atom.id !== next.id || atom.element !== next.element ||
-                    atom.isotope !== next.isotope || atom.formalCharge !== next.formalCharge ||
-                    (atom.markRadicals ?? 0) !== (next.markRadicals ?? 0);
-                })) throw new Error("Native atom identity changed.");
-                ocl!.assertConstrainedLayoutIdentity(stereoPerceptionMolfile(before), stereoPerceptionMolfile(after));
-              } catch {
-                throw new Error(`Clean Up Selection refused: final commit normalization would change chemistry in structure ${before.id}. The drawing was kept unchanged.`);
+            for (const page of currentDocument.pages) {
+              const finalPage = finalDocument.pages.find(candidate => candidate.id === page.id);
+              const finalObjects = new Map(finalPage?.objects.map(object => [object.id, object]));
+              for (const before of page.objects) {
+                if (before.type !== "molecule" || !isNativeMoleculeGraph(before)) continue;
+                const after = finalObjects.get(before.id);
+                if (after === before) continue;
+                try {
+                  if (after?.type !== "molecule" || before.atoms.some((atom, i) => {
+                    const next = after.atoms[i];
+                    return !next || atom.id !== next.id || atom.element !== next.element ||
+                      atom.isotope !== next.isotope || atom.formalCharge !== next.formalCharge ||
+                      (atom.markRadicals ?? 0) !== (next.markRadicals ?? 0);
+                  })) throw new Error("Native atom identity changed.");
+                  ocl!.assertConstrainedLayoutIdentity(stereoPerceptionMolfile(before), stereoPerceptionMolfile(after));
+                } catch {
+                  throw new Error(`Clean Up Selection refused: final commit normalization would change chemistry in structure ${before.id}. The drawing was kept unchanged.`);
+                }
               }
             }
           } : assertMembership);
@@ -13654,8 +13626,7 @@ export function MainWindow({
         }
 
         if (tool.id === structureCleanupCommandId) {
-          cleanUpSelectedStructure();
-          return;
+          return cleanUpSelectedStructure();
         }
 
         if (tool.id === structureSpin3dCommandId) {
