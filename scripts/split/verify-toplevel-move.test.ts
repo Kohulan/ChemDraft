@@ -456,7 +456,7 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
 
   it("accepts pure consts moved across effects and split imports in reverse order", () => {
     const first = 'const first = console.log("first");';
-    const scalars = 'export const scalars = [1, "text", 2n, true, false, null, `plain`];';
+    const scalars = 'export const scalars = [1, "text", 2n, true, false, null, `plain`, -1, +1, !0, ~1, -1n, !0n, ~1n];';
     const arrow = "export const arrow = async () => await Promise.resolve(1);";
     const nested = 'export const nested = ({ data: [1, { flag: true }], wrap: function () { return 1; } } as const) satisfies object;';
     const asserted = 'export const asserted = "text" as string;';
@@ -487,7 +487,9 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
     ["a class expression", "class {}"],
     ["a regex literal", "/leaf/"],
     ["a bare undefined", "undefined"],
-    ["a unary expression", "-1"],
+    ["unary plus on a bigint", "+1n"],
+    ["unary minus on an identifier", "-x"],
+    ["unary minus on a parenthesized operand", "-(1)"],
     ["a binary expression", "1 + 1"],
     ["a conditional expression", "true ? 1 : 2"],
     ["void", "void 0"],
@@ -511,6 +513,15 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
     expect(verify(main(first, leaf), head).errors).toEqual([
       "module evaluation order changed: was value:first, is value:leaf"
     ]);
+  });
+
+  it("rejects moving await using ahead of an earlier effect", () => {
+    const first = 'const first = console.log("first");';
+    const leaf = "await using leaf = {};";
+    const head = withFile(main(LEAF_IMPORT, first, LEAF_EXPORT), LEAF, join(leaf, LEAF_EXPORT));
+    expect(verify(main(first, leaf, LEAF_EXPORT), head).errors).toContain(
+      "module evaluation order changed: was value:first, is value:leaf"
+    );
   });
 
   it("rejects aliasing the same split export twice in one or two statements", () => {

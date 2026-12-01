@@ -235,6 +235,8 @@ function isPureInitializer(ts, node) {
     case ts.SyntaxKind.ArrowFunction:
     case ts.SyntaxKind.FunctionExpression:
       return true;
+    case ts.SyntaxKind.PrefixUnaryExpression:
+      return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken].includes(node.operator) && (ts.isNumericLiteral(node.operand) || (node.operator !== ts.SyntaxKind.PlusToken && ts.isBigIntLiteral(node.operand)));
     case ts.SyntaxKind.ParenthesizedExpression:
     case ts.SyntaxKind.AsExpression:
     case ts.SyntaxKind.SatisfiesExpression:
@@ -253,7 +255,7 @@ function isPureInitializer(ts, node) {
 function hasExecution(ts, st) {
   if (hasModifier(ts, st, ts.SyntaxKind.DeclareKeyword)) return false;
   if (ts.isVariableStatement(st)) {
-    const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    const isConst = (st.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
     // Destructuring can execute code through property reads, iterators, or defaults.
     return st.declarationList.declarations.some(d => d.initializer &&
       (!isConst || !ts.isIdentifier(d.name) || !isPureInitializer(ts, d.initializer)));
