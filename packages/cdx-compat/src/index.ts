@@ -187,6 +187,12 @@ export function exportDocumentToCdx(document: ChemDraftDocument, options: CdxExp
       const standard = parseCdxmlXyPoint(x.attrs[endpoint]);
       if (point && standard && point.x === standard.x && point.y === standard.y) delete x.attrs[alias];
     }
+    // Binary Closed is a presence-only flag, so an explicit Closed="no" cannot be written. Without it
+    // the import reads the closed bit of CurveType, and an explicitly open curve would reopen closed.
+    if (x.name === "curve" && x.attrs.Closed !== undefined && !cdxmlCurveIsClosed(x.attrs)) {
+      const curveType = parseInteger(x.attrs.CurveType?.trim());
+      if (curveType !== undefined && curveType & CDX_CURVE_TYPE_CLOSED) x.attrs.CurveType = String(curveType & ~CDX_CURVE_TYPE_CLOSED);
+    }
     x.kids = x.kids.filter((child) => {
       if (child.name === "objecttag" && child.attrs.Name?.startsWith(ChemDraftObjectTagPrefix)) {
         tags.push([child.attrs.Name, child.attrs.Value]);
@@ -4534,10 +4540,25 @@ function applyImportTransformToPageObjects(
     return page;
   }
 
-  return {
-    ...page,
-    objects: page.objects.map((object) => transposeImportedObject(object))
-  };
+  // A group's frame was the union of its members before the transpose. Members tagged x-first are not
+  // swapped, so the swapped group box no longer encloses them. Members precede their group in page
+  // order (a nested group included), so each group takes the union of its already transformed members.
+  const transformedById = new Map<string, DocumentObject>();
+  const objects = page.objects.map((source) => {
+    let object = transposeImportedObject(source);
+    if (object.type === "group") {
+      const bounds = unionObjectBounds(object.childObjectIds.flatMap((id) => {
+        const member = transformedById.get(id);
+        return member === undefined ? [] : [member];
+      }));
+      if (bounds !== undefined) {
+        object = { ...object, ...bounds };
+      }
+    }
+    transformedById.set(object.id, object);
+    return object;
+  });
+  return { ...page, objects };
 }
 
 /**
@@ -5780,7 +5801,8 @@ function importGraphic(
   if (element.attributes.GraphicType === "Bracket" && !["Square", "Round", "Curly"].includes(element.attributes.BracketType)) {
     context.warnings.push({ code: "cdxml.bracket_type_preserved", sourceObjectId: element.attributes.id,
       message: `${context.sourceFormat} bracket ${element.attributes.id ?? "(unknown)"} has unsupported bracket kind "${element.attributes.BracketType ?? "unspecified"}"; it is not imported as a native glyph and is not written to visible export. Its source remains an unknown compatibility object.` });
-    return importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat);
+    // Its frame is the graphic BoundingBox, which codec v1 wrote x-first like every native graphic.
+    return importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
   }
   if (element.attributes.GraphicType === "Bracket" && ["Square", "Round", "Curly"].includes(element.attributes.BracketType)) {
     if (hasUnmappedBracketStyle(element.attributes)) {
@@ -5855,6 +5877,14 @@ function importGraphic(
     };
   }
 
+  const graphicType = element.attributes.GraphicType;
+  if (graphicType === "Symbol" || graphicType === "Orbital") {
+    // Lone pairs were taken natively before this point; every other symbol, and every orbital, has
+    // no native shape and is drawn as a labelled placeholder box. Said at import, not only on SVG export.
+    const subtype = graphicType === "Symbol" ? element.attributes.SymbolType : element.attributes.OrbitalType;
+    context.warnings.push({ code: "cdxml.graphic_placeholder", sourceObjectId: element.attributes.id,
+      message: `${context.sourceFormat} ${graphicType} graphic ${element.attributes.id ?? "(unknown)"}${subtype ? ` (${graphicType === "Symbol" ? "SymbolType" : "OrbitalType"} "${subtype}")` : ""} has no native shape; it is shown as a placeholder, and its source attributes are retained for ${context.sourceFormat} export.` });
+  }
   return importShapeGraphic(element, pageIndex, objectIndex, context, "graphic");
 }
 
@@ -6030,12 +6060,14 @@ function importCurveGraphic(
 ): DocumentObject {
   const nodes = curveNodesFromCdxml(element.attributes.CurvePoints);
   if (!nodes) {
-    const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat);
+    const object = importUnknownCompatibilityObject(element, pageIndex, objectIndex, context.sourceFormat, "xy");
     const message = `${context.sourceFormat} curve "${element.attributes.id ?? object.id}" has invalid or unsupported CurvePoints; the original curve is preserved for ${context.sourceFormat} export.`;
     context.warnings.push({ code: "cdxml.curve_points_preserved", message, sourceObjectId: object.id });
     return { ...object, compatibility: { ...object.compatibility!, unknown: {
       cdxmlCurveAttributes: element.attributes,
-      cdxmlCurveColor: colorForCdxmlIndex(element.attributes.color, context.colorTable) ?? defaultCdxmlStrokeColor
+      cdxmlCurveColor: colorForCdxmlIndex(element.attributes.color, context.colorTable) ?? defaultCdxmlStrokeColor,
+      // Its frame is the curve BoundingBox, x-first in codec v1 exactly as for a valid curve.
+      cdxmlCoordinateSpace: "xy"
     } } };
   }
   const id = `cdxml_graphic_${pageIndex + 1}_${objectIndex}`;
@@ -6067,6 +6099,10 @@ function importCurveGraphic(
   const lineType = normalizedCdxmlToken(element.attributes.LineType);
   if (lineType && !["solid", "dashed", "bold"].includes(lineType)) {
     note("cdxml.curve_line_type_approximation", `${context.sourceFormat} curve "${element.attributes.id ?? id}" has LineType="${element.attributes.LineType}"; the Bezier is drawn as a solid native stroke and the source LineType is retained for ${context.sourceFormat} export.`);
+  }
+  const ignoredCurveTypeFlags = ignoredCdxCurveTypeFlags(element.attributes);
+  if (ignoredCurveTypeFlags.length) {
+    note("cdxml.curve_type_flags_ignored", `${context.sourceFormat} curve "${element.attributes.id ?? id}" has CurveType="${element.attributes.CurveType}" with flags this import does not honour (${ignoredCurveTypeFlags.join(", ")}); they are not drawn, and the source CurveType is retained for ${context.sourceFormat} export.`);
   }
   const effectiveElement = { ...element, attributes: { ...context.curveLineDefaults, ...element.attributes } };
   if (["LineWidth", "BoldWidth"].some(name => effectiveElement.attributes[name] !== undefined &&
@@ -6129,7 +6165,60 @@ function curveNodesFromCdxml(value: string | undefined): GraphicPathNode[] | und
 }
 
 function cdxmlCurveIsClosed(attributes: Record<string, string>): boolean {
+  if (attributes.Closed === undefined) {
+    const curveType = cdxCurveTypeBits(attributes);
+    return curveType !== undefined && (curveType & CDX_CURVE_TYPE_CLOSED) !== 0;
+  }
   return ["yes", "true", "1"].includes(normalizedCdxmlToken(attributes.Closed));
+}
+
+// The legacy CurveType bitfield (CDX property 0x0A08, CDXML attribute CurveType). These bit values
+// come from the published CDX format specification (its CDXCurveType enumeration), not from this
+// repository, which only names the property (cdxTags.ts). Explicit Closed, FillType, LineType and
+// Arrowhead* attributes always win over the matching bits.
+const CDX_CURVE_TYPE_CLOSED = 0x0001;
+const CDX_CURVE_TYPE_FILLED = 0x0080;
+const CDX_CURVE_TYPE_SHADED = 0x0100;
+const CDX_CURVE_TYPE_LINE_FLAGS: ReadonlyArray<readonly [number, string]> = [[0x0002, "dashed"], [0x0004, "bold"]];
+const CDX_CURVE_TYPE_ARROW_FLAGS: ReadonlyArray<readonly [number, string]> = [[0x0008, "arrow at end"],
+  [0x0010, "arrow at start"], [0x0020, "half arrow at end"], [0x0040, "half arrow at start"]];
+const CDX_CURVE_TYPE_DOUBLED = 0x0200;
+const CDX_CURVE_TYPE_KNOWN = 0x03ff;
+
+/** The CurveType bits as an unsigned 16-bit value (the binary reader decodes the property signed). */
+function cdxCurveTypeBits(attributes: Record<string, string>): number | undefined {
+  const value = parseInteger(attributes.CurveType?.trim());
+  return value === undefined ? undefined : value & 0xffff;
+}
+
+/** The fill a curve's CurveType states, used only when the curve has no explicit FillType. */
+function cdxCurveTypeFill(attributes: Record<string, string>): "solid" | "shaded" | undefined {
+  if (attributes.FillType !== undefined) return undefined;
+  const curveType = cdxCurveTypeBits(attributes);
+  if (curveType === undefined) return undefined;
+  return curveType & CDX_CURVE_TYPE_FILLED ? "solid" : curveType & CDX_CURVE_TYPE_SHADED ? "shaded" : undefined;
+}
+
+/** CurveType flags this import does not honour, named; flags an explicit attribute overrides are not listed. */
+function ignoredCdxCurveTypeFlags(attributes: Record<string, string>): string[] {
+  const curveType = cdxCurveTypeBits(attributes);
+  if (curveType === undefined) return [];
+  const ignored: string[] = [];
+  if (attributes.LineType === undefined) {
+    for (const [bit, name] of CDX_CURVE_TYPE_LINE_FLAGS) if (curveType & bit) ignored.push(name);
+  }
+  // Heads are read per end: ArrowheadHead is the end head and ArrowheadTail the start head, and ArrowheadType
+  // alone draws neither. An end's bits are lost unless that end's own attribute is present (even as None).
+  for (const [bit, name] of CDX_CURVE_TYPE_ARROW_FLAGS) {
+    const attribute = name.endsWith("at end") ? "ArrowheadHead" : "ArrowheadTail";
+    if (curveType & bit && attributes[attribute] === undefined) ignored.push(name);
+  }
+  if (curveType & CDX_CURVE_TYPE_DOUBLED) ignored.push("doubled");
+  const unknown = curveType & ~CDX_CURVE_TYPE_KNOWN & 0xffff;
+  for (let bit = 0x0400; bit <= 0x8000; bit <<= 1) {
+    if (unknown & bit) ignored.push(`unknown bit 0x${bit.toString(16).padStart(4, "0")}`);
+  }
+  return ignored;
 }
 
 /** The native arrow tool an imported `<arrow>` stands for, judged by which ends carry heads. */
@@ -6342,7 +6431,8 @@ function graphicStyleFromCdxmlShape(
 
 function graphicStyleFromCdxmlCurve(element: XmlElementView, colorTable: CdxmlColorTable, warn?: (message: string) => void): GraphicObject["style"] {
   const style = graphicStyleFromCdxmlShape(element, colorTable);
-  const fillType = normalizedCdxmlToken(element.attributes.FillType);
+  const curveTypeFill = element.name === "curve" ? cdxCurveTypeFill(element.attributes) : undefined;
+  const fillType = curveTypeFill ?? normalizedCdxmlToken(element.attributes.FillType);
   if (["solid", "2", "shaded", "4"].includes(fillType)) {
     style.fillColor = style.strokeColor;
     // Shape subtypes already define gloss; only curves need the solid approximation.
@@ -6352,8 +6442,9 @@ function graphicStyleFromCdxmlCurve(element: XmlElementView, colorTable: CdxmlCo
     delete style.fillMode;
   }
   if (fillType && !["unspecified", "0", "none", "1", "solid", "2"].includes(fillType)) {
-    warn?.(`Curve "${element.attributes.id ?? "(unknown)"}" has FillType="${element.attributes.FillType}" with no native equivalent; ` +
-      (["shaded", "4"].includes(fillType) ? "a solid fill is used" : "no fill is used") + "; the source FillType is retained for export.");
+    const source = curveTypeFill ? `CurveType="${element.attributes.CurveType}" (shaded)` : `FillType="${element.attributes.FillType}"`;
+    warn?.(`Curve "${element.attributes.id ?? "(unknown)"}" has ${source} with no native equivalent; ` +
+      (["shaded", "4"].includes(fillType) ? "a solid fill is used" : "no fill is used") + `; the source ${curveTypeFill ? "CurveType" : "FillType"} is retained for export.`);
   }
   const width = normalizedCdxmlToken(element.attributes.LineType) === "bold"
     ? parseNumber(element.attributes.BoldWidth) ?? parseNumber(element.attributes.LineWidth)
@@ -6459,14 +6550,34 @@ function unionObjectBounds(
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
-function importUnknownCompatibilityObject(element: XmlElementView, pageIndex: number, objectIndex: number, sourceFormat: "CDXML" | "CDX"): UnknownCompatibilityObject {
+/** Where an unknown object stands on the page: its own BoundingBox when it has a usable one, else a
+ *  1x1 frame at its `p`, and only then the page origin. Placing every unknown object at the origin
+ *  stacked them there and stretched an enclosing group's frame (the union of its members) to it.
+ *
+ *  Codec v1 transposition: the frame is read x-first, so a caller whose element codec v1 wrote
+ *  x-first (a `<curve>` or `<graphic>` BoundingBox) passes `coordinateSpace: "xy"`, and the object is
+ *  tagged as native objects of that source are, so the v1 transpose leaves it alone. Every other
+ *  caller passes nothing: codec v1 never wrote those elements (unknown objects were not exported to
+ *  the visible layer at all), steps, schemes and bracketed groups carry no BoundingBox or `p` in
+ *  practice, and invalid long tags are added after the transpose has run. */
+function unknownCompatibilityObjectFrame(element: XmlElementView): { x: number; y: number; width: number; height: number } {
+  const box = parseCdxmlXyBoundingBox(element.attributes.BoundingBox);
+  if (box) return box;
+  const point = parseCdxmlXyPoint(element.attributes.p);
+  return point ? { ...point, width: 1, height: 1 } : { x: 0, y: 0, width: 1, height: 1 };
+}
+
+function importUnknownCompatibilityObject(
+  element: XmlElementView,
+  pageIndex: number,
+  objectIndex: number,
+  sourceFormat: "CDXML" | "CDX",
+  coordinateSpace?: "xy"
+): UnknownCompatibilityObject {
   return {
     id: `cdxml_unknown_${pageIndex + 1}_${objectIndex}`,
     type: "unknown-compatibility-object",
-    x: 0,
-    y: 0,
-    width: 1,
-    height: 1,
+    ...unknownCompatibilityObjectFrame(element),
     rotation: 0,
     style: {},
     sourceFormat: "cdxml",
@@ -6477,7 +6588,7 @@ function importUnknownCompatibilityObject(element: XmlElementView, pageIndex: nu
       sourceFormat: "cdxml",
       originalId: element.attributes.id,
       warnings: [],
-      unknown: {}
+      unknown: coordinateSpace ? { cdxmlCoordinateSpace: coordinateSpace } : {}
     }
   };
 }
