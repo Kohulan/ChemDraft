@@ -226,6 +226,7 @@ describe("a straight 120-carbon chain", () => {
     expect(document).not.toBe(d);
     // Generous: about 20 ms on an M-series laptop.
     expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(1000);
+    console.info(`Clean Up of a straight 120-carbon chain: ${elapsed.toFixed(0)} ms.`);
     const after = byId(committed(d, document), m.id);
     expectNoOverlaps(after, "chain");
     const position = new Map(after.atoms.map(a => [a.id, a]));
@@ -245,8 +246,9 @@ describe("a straight 120-carbon chain", () => {
 // needs that search; under the limit Clean Up untangles and cleans it, and one atom over the limit
 // it keeps the drawing and says the limit is why, instead of blaming contacts alone.
 describe("the untangling size limit", () => {
-  /** A straight chain of `n` carbons whose last six bonds turn the same way (a curled end). */
-  async function curledChain(n: number) {
+  /** A straight chain of `n` carbons whose last six bonds turn the same way (a curled end); bond
+   *  `doubleBond`, when given, is a double bond. */
+  async function curledChain(n: number, doubleBond?: number) {
     const pasted = await drawn("CC");
     const template = pasted.m;
     let x = 100, y = 300, angle = 0;
@@ -256,7 +258,8 @@ describe("the untangling size limit", () => {
       x += 26 * Math.cos(angle); y += 26 * Math.sin(angle);
       return atom;
     });
-    const bonds = Array.from({ length: n - 1 }, (_, i) => ({ ...template.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}` }));
+    const bonds = Array.from({ length: n - 1 }, (_, i) => ({ ...template.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}`,
+      ...(i === doubleBond ? { order: "double" as const } : {}) }));
     const d = { ...pasted.d, pages: pasted.d.pages.map(page => ({ ...page, objects: page.objects.map(o => o.type === "molecule" && o.id === template.id
       ? { ...o, atoms, bonds } : o) })) };
     return { d, id: template.id };
@@ -275,6 +278,26 @@ describe("the untangling size limit", () => {
     const detail = "it has more than 400 atoms in one piece, too many for Clean Up to untangle, and tidying it would have put atoms on top of each other or on bonds";
     expect(kept.skipped).toEqual([{ objectId: over.id, reason: "layout", detail }]);
     expect(shownStatus(over.d, kept.document, [over.id], false, kept.skipped)).toBe(`Clean Up left C401H804 unchanged: ${detail}.`);
+  }, 60000);
+
+  it("reads the stereo of a 400-atom chain whose export carries a double bond, and keeps it when E/Z would appear", async () => {
+    // Clean Up reads every structure whose export can carry stereo, whatever its size: here a
+    // double bond drawn in the straight part of the chain, which the zigzag layout would give an E/Z.
+    const chain = await curledChain(400, 199);
+    expect(w.cleanUpMayChangeStereo(byId(chain.d, chain.id))).toBe(true);
+    const read: MoleculeObject[] = [];
+    const counted: CleanUpStereoReader = molecule => { read.push(molecule); return reader(molecule); };
+    const skipped: CleanUpSkip[] = [];
+    const started = performance.now();
+    const document = await w.cleanUpNativeMolecules2dGuarded(chain.d, [chain.id], { stereoReader: counted, skipped });
+    const elapsed = performance.now() - started;
+    expect(read).toHaveLength(2);
+    const detail = "it would give its C200=C201 double bond an E/Z geometry it is not drawn with";
+    expect(skipped).toEqual([{ objectId: chain.id, reason: "changed", detail }]);
+    expect(document).toBe(chain.d);
+    // Generous: about 0.3 s on an M-series laptop, the layout's own time plus tens of milliseconds of reading.
+    expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(5000);
+    console.info(`Clean Up of a 400-atom chain with a double bond, read before and after: ${elapsed.toFixed(0)} ms.`);
   }, 60000);
 });
 

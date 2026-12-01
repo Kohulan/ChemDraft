@@ -39,7 +39,7 @@ import { loadDrawingSettings } from "./drawingSettings";
 import { marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
 import type { storedCoordinatesMatchStereo } from "@chemdraft/ocl-adapter";
 import type { DoubleBondStereoReader } from "./interaction/doubleBondStereo";
-import { CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
+import { CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpExportCarriesStereo, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
 import { nativeDocumentExportWarnings, nativeMoleculeExportWarnings } from "@chemdraft/document-workflow-core";
 import {
   ATOM_MAPS_NOT_KEPT_NOTICE, ATOM_MAPS_NOT_KEPT_OPEN_CODE, atomMapsDroppedMessage, atomMapsNotKeptOpenWarnings, molfileAtomMapNumbers,
@@ -17085,29 +17085,20 @@ export interface CleanUpStereoGuardOptions {
 }
 
 /**
- * True when a molecule has anything a layout could change the exported stereo of: a wedge or
- * hash, or a double bond that can carry E/Z (each end has another neighbor and the bond is neither
- * marked "either" nor in a ring of seven or fewer atoms). Cheap and engine-free, so a molecule
- * without any stereo marking never loads or pays for the RDKit reading. RDKit reads tetrahedral
- * stereo only from wedges and hashes, and E/Z only from such double bonds, so nothing else in a
- * drawing's coordinates can change the SMILES Copy As SMILES writes.
+ * True when a molecule has anything a layout could change the exported stereo of, judged on the
+ * molecule Copy As SMILES exports, never on the drawn graph (`cleanUpExportCarriesStereo`): a bond
+ * stereo flag (wedge, hash, wavy bond, crossed double bond), or a double bond that can carry E/Z,
+ * with abbreviations written out as their atoms and aromatic bonds as the Kekule double bonds the
+ * export writes. Engine-free, so a molecule with nothing of the kind never loads or pays for the
+ * RDKit reading; every other Clean Up of a molecule goes through it. Clean Up never changes what
+ * this reads (bond orders, labels and bond styles stay), so the drawing answers for its layout.
  *
  * A query bond (order "unknown") never switches the guard off: its molecule is still guarded
- * whenever it has a wedge, a hash or an E/Z-capable double bond, and since the export cannot write
- * an unknown order, the guard reports it "unchecked" and keeps it as drawn.
+ * whenever its export has such a flag or double bond, and since the export cannot write an unknown
+ * order, the guard reports it "unchecked" and keeps it as drawn.
  */
 export function cleanUpMayChangeStereo(molecule: MoleculeObject): boolean {
-  if (molecule.bonds.some(bond => bond.display?.bondStyle === "wedge" || bond.display?.bondStyle === "hashed")) return true;
-  const candidates = molecule.bonds.filter(bond => bond.order === "double" && bond.stereo !== "either");
-  if (candidates.length === 0) return false;
-  const degree = new Map<string, number>();
-  for (const bond of molecule.bonds) {
-    degree.set(bond.fromAtomId, (degree.get(bond.fromAtomId) ?? 0) + 1);
-    degree.set(bond.toAtomId, (degree.get(bond.toAtomId) ?? 0) + 1);
-  }
-  const smallRing = cleanupDoubleBondGeometryExemptions(molecule);
-  return candidates.some(bond => !smallRing.has(bond.id) &&
-    (degree.get(bond.fromAtomId) ?? 0) >= 2 && (degree.get(bond.toAtomId) ?? 0) >= 2);
+  return cleanUpExportCarriesStereo(molecule);
 }
 
 /** A drawing's layout defects (`countLayoutDefects`) against its own mean bond length. With
@@ -17233,13 +17224,21 @@ export async function cleanUpNativeMolecules2dGuarded(
 ): Promise<ChemDraftDocument> {
   const accepted: { molecule: MoleculeObject; cleaned: MoleculeObject }[] = [];
   for (const proposal of proposeNativeCleanUps(document, objectIds, stereoGuard.skipped)) {
-    const verdict = cleanUpMayChangeStereo(proposal.molecule)
-      ? await cleanUpStereoVerdict(proposal.molecule, proposal.cleaned, stereoGuard.stereoReader)
-      : undefined;
+    const verdict = await cleanUpStereoVerdictIfNeeded(proposal.molecule, proposal.cleaned, stereoGuard);
     if (verdict) stereoGuard.skipped?.push({ objectId: proposal.molecule.id, ...verdict });
     else accepted.push(proposal);
   }
   return applyNativeCleanUps(document, accepted);
+}
+
+/** The stereo verdict on replacing `before` with `after`, read whenever either may carry stereo
+ *  (`cleanUpMayChangeStereo`); undefined, without a reading, when neither can. */
+function cleanUpStereoVerdictIfNeeded(
+  before: MoleculeObject, after: MoleculeObject, stereoGuard: CleanUpStereoGuardOptions
+): Promise<CleanUpStereoVerdict | undefined> | undefined {
+  return cleanUpMayChangeStereo(before) || cleanUpMayChangeStereo(after)
+    ? cleanUpStereoVerdict(before, after, stereoGuard.stereoReader)
+    : undefined;
 }
 
 /**
@@ -17248,6 +17247,8 @@ export async function cleanUpNativeMolecules2dGuarded(
  * drawing differently only the export reading can tell. A selection whose structure's exported
  * stereo would change, or cannot be read, is dropped and its structure kept as drawn; the others
  * are laid out again without it, so nothing of the dropped one (its anchored marks included) moves.
+ * That second layout is read again before it is returned, like the first, and so on until a layout
+ * has no refusal left: no selection is ever committed without a reading of the layout committed.
  */
 export async function cleanUpMoleculeSelections2dGuarded(
   document: ChemDraftDocument,
@@ -17256,19 +17257,24 @@ export async function cleanUpMoleculeSelections2dGuarded(
   options: { deferPageOverlapCheck?: boolean },
   stereoGuard: CleanUpStereoGuardOptions
 ): Promise<ChemDraftDocument> {
-  if (selections.length === 0) return document;
-  const prepared = cleanUpMoleculeSelections2d(document, selections, engines, options);
   const refused = new Set<string>();
-  for (const objectId of new Set(selections.map(selection => selection.objectId))) {
-    const before = findMoleculeObject(document, objectId), after = findMoleculeObject(prepared, objectId);
-    if (!before || !after || before === after || !cleanUpMayChangeStereo(before)) continue;
-    const verdict = await cleanUpStereoVerdict(before, after, stereoGuard.stereoReader);
-    if (!verdict) continue;
-    stereoGuard.skipped?.push({ objectId, ...verdict });
-    refused.add(objectId);
+  let remaining = selections;
+  // Each pass refuses at least one more structure or returns, so this ends.
+  while (remaining.length > 0) {
+    const prepared = cleanUpMoleculeSelections2d(document, remaining, engines, options);
+    const refusedBefore = refused.size;
+    for (const objectId of new Set(remaining.map(selection => selection.objectId))) {
+      const before = findMoleculeObject(document, objectId), after = findMoleculeObject(prepared, objectId);
+      if (!before || !after || before === after) continue;
+      const verdict = await cleanUpStereoVerdictIfNeeded(before, after, stereoGuard);
+      if (!verdict) continue;
+      stereoGuard.skipped?.push({ objectId, ...verdict });
+      refused.add(objectId);
+    }
+    if (refused.size === refusedBefore) return prepared;
+    remaining = remaining.filter(selection => !refused.has(selection.objectId));
   }
-  if (refused.size === 0) return prepared;
-  return cleanUpMoleculeSelections2d(document, selections.filter(selection => !refused.has(selection.objectId)), engines, options);
+  return document;
 }
 
 /** True when any connected component of the molecule carries MORE than one ring (fused, bridged,
@@ -17565,10 +17571,11 @@ export async function prepareNativeMoleculeEngineRelayout(
  * The re-layout's own read-back compares R/S only, never E/Z, and is switched off entirely when
  * a query bond is drawn without a wedge or hash; its RDKit fallback compares isomeric SMILES that
  * carry no E/Z for a double bond drawn with no readable geometry, so new coordinates could commit
- * a definite E or Z the drawing never had. Here every molecule `cleanUpMayChangeStereo` flags is
- * read as Copy As SMILES exports it, before and after: one whose stereo cannot be read (a query
- * bond, RDKit not loaded) is not laid out at all, and one whose exported stereo would change keeps
- * its drawing. Both are reported through `stereoGuard.skipped`.
+ * a definite E or Z the drawing never had. Here every molecule `cleanUpMayChangeStereo` flags, as
+ * drawn or as laid out, is read as Copy As SMILES exports it, before and after: one whose drawing
+ * cannot be read (a query bond, RDKit not loaded) is not laid out at all, and one whose exported
+ * stereo would change, or whose layout cannot be read, keeps its drawing. Both are reported
+ * through `stereoGuard.skipped`.
  */
 export async function prepareGuardedCleanUpEngineRelayout(
   document: ChemDraftDocument, objectId: string, relayout: NativeMoleculeRelayoutEngine,
@@ -17576,24 +17583,25 @@ export async function prepareGuardedCleanUpEngineRelayout(
   options: NativeEngineRelayoutOptions, stereoGuard: CleanUpStereoGuardOptions
 ): Promise<ChemDraftDocument> {
   const molecule = findMoleculeObject(document, objectId);
-  if (!molecule || !cleanUpMayChangeStereo(molecule)) {
-    return prepareNativeMoleculeEngineRelayout(document, objectId, relayout, loadAlternates, options);
-  }
+  if (!molecule) return prepareNativeMoleculeEngineRelayout(document, objectId, relayout, loadAlternates, options);
   const keepDrawn = (verdict: CleanUpStereoVerdict) => {
     stereoGuard.skipped?.push({ objectId, ...verdict });
     return document;
   };
   const reader = stereoGuard.stereoReader;
-  if (!reader) return keepDrawn({ reason: "unchecked", detail: CLEAN_UP_STEREO_READER_UNAVAILABLE });
-  // Read first: an unreadable drawing would otherwise reach the engine's own read-back, which
-  // throws and fails the whole command instead of skipping this one molecule.
-  const drawn = await reader(molecule);
-  if (!drawn.ok) return keepDrawn({ reason: "unchecked", detail: drawn.detail });
+  if (cleanUpMayChangeStereo(molecule)) {
+    if (!reader) return keepDrawn({ reason: "unchecked", detail: CLEAN_UP_STEREO_READER_UNAVAILABLE });
+    // Read first: an unreadable drawing would otherwise reach the engine's own read-back, which
+    // throws and fails the whole command instead of skipping this one molecule.
+    const drawn = await reader(molecule);
+    if (!drawn.ok) return keepDrawn({ reason: "unchecked", detail: drawn.detail });
+  }
   // A discarded layout's warnings describe a drawing that never lands.
   const warnings: string[] = [];
   const next = await prepareNativeMoleculeEngineRelayout(document, objectId, relayout, loadAlternates, { ...options, warnings });
   const after = next === document ? undefined : findMoleculeObject(next, objectId);
-  const verdict = after ? await cleanUpStereoVerdict(molecule, after, reader) : undefined;
+  // The engine's read-back redraws wedges, so the layout is judged as well as the drawing.
+  const verdict = after ? await cleanUpStereoVerdictIfNeeded(molecule, after, stereoGuard) : undefined;
   if (verdict) return keepDrawn(verdict);
   options.warnings?.push(...warnings);
   return next;

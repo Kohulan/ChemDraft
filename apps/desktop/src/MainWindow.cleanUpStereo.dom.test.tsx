@@ -390,4 +390,36 @@ describe("Clean Up 2D stereo guard in the window", () => {
     expect([first, second]).toEqual([1, 2]);
     await expectKept(drawn, "C1=C/CCCCCC/1", "Clean Up left C8H14 unchanged: it would reverse the E/Z geometry of its C1=C2 double bond.");
   }, 20_000);
+
+  // Round 4 of the review (2026-12-01). Each of these committed silently: the first because its
+  // canonical SMILES does not change, the other two because the command judged them on the drawn
+  // graph, found no double bond that could carry E/Z, and cleaned them without reading them.
+  it("6. keeps a mirrored meso compound whose two centers would both invert, naming both", async () => {
+    const pasted = createSmilesMolecule(createEmptyDocument(), { x: 220, y: 250 },
+      pastedStructureDepictionFromMolfile(await generateSmiles2DMolfile("C[C@H]1CCCC[C@H]1C")), "C[C@H]1CCCC[C@H]1C");
+    const drawn = { ...pasted, id: "meso", atoms: pasted.atoms.map(a => ({ ...a, x: 600 - a.x })) };
+    await expectKept(drawn, "C[C@@H]1CCCC[C@@H]1C",
+      "Clean Up left C8H16 unchanged: it would invert the stereocenter at C2 and invert the stereocenter at C7.");
+  }, 20_000);
+
+  it("7. keeps C-C=CMeEt drawn in line, naming the double bond the abbreviation's atoms make stereo", async () => {
+    const pasted = molecule(createEmptyDocument(), "CC=C", 220);
+    expect(pasted.atoms.map(a => a.element)).toEqual(["C", "C", "C"]);
+    const drawn: MoleculeObject = { ...pasted, id: "abbreviated",
+      atoms: pasted.atoms.map((a, i) => ({ ...a, x: [220, 250, 275][i]!, y: 250, ...(i === 2 ? { element: "CMeEt", labelLiteral: true } : {}) })) };
+    await expectKept(drawn, "CC=C(C)CC",
+      "Clean Up left C6H12 with CMeEt unchanged: it would give its C2=CMeEt3 double bond an E/Z geometry it is not drawn with.");
+  }, 20_000);
+
+  it("8. keeps an eight-ring marked aromatic, whose export writes Kekule double bonds, naming the bonds", async () => {
+    const pasted = molecule(createEmptyDocument(), "C1=CC=CC=CC=C1", 220);
+    const r = 13 / Math.sin(Math.PI / 8);
+    const octagon = (i: number) => [300 + r * Math.cos(i * Math.PI / 4), 300 + r * Math.sin(i * Math.PI / 4)] as const;
+    // A regular octagon, except C2: three pixels right of and below C3's place.
+    const drawn: MoleculeObject = { ...pasted, id: "octagon",
+      bonds: pasted.bonds.map(({ stereo: _stereo, ...b }) => ({ ...b, order: "aromatic" as const })),
+      atoms: pasted.atoms.map((a, i) => i === 1 ? { ...a, x: octagon(2)[0] + 3, y: octagon(2)[1] + 3 } : { ...a, x: octagon(i)[0], y: octagon(i)[1] }) };
+    await expectKept(drawn, "C1=C\\C=C\\C=C\\C=C/1",
+      "Clean Up left C8H8 unchanged: it would reverse the E/Z geometry of its C1=C2 double bond and reverse the E/Z geometry of its C3=C4 double bond.");
+  }, 20_000);
 });

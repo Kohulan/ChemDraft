@@ -47,7 +47,7 @@ import type { InsertTableOptions } from "./dialogs/dialogProtocol";
 import { paletteFocusDiagnostic } from "./paletteFocusDiagnostic";
 import { installMainWindowPalettePendingKeys } from "./palettePendingKeys";
 import { installNativeFlyoutKeyboard } from "./nativeFlyoutKeyboard";
-import { assertNoNewCleanupMoleculeOverlaps, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, nextObjectId, structureTemplateLayoutMessage, type PagePoint } from "@chemdraft/document-workflow-core";
+import { assertNoNewCleanupMoleculeOverlaps, cleanupSelectionAtomIds, nextObjectId, structureTemplateLayoutMessage, type PagePoint } from "@chemdraft/document-workflow-core";
 import { insertStructureTemplate } from "./structureTemplateInsertion";
 import { pageOcclusionRects, readCanvasOcclusion } from "./window-manager/canvasOcclusion";
 import { commitWithPageFit, PageEnlargementConsent, planDocumentPageFit, planRequestPageFit } from "./pageEnlargement";
@@ -5765,8 +5765,10 @@ export function MainWindow({
     });
     const nativeTargetIds = targetObjectIds.filter((targetId) => !engineTargetIds.includes(targetId) && !partialIds.has(targetId));
     // Any target Clean Up could hand back as another stereoisomer is read before and after as
-    // Copy As SMILES exports it, which needs RDKit and is asynchronous. A selection with no stereo
-    // marking at all stays synchronous and engine-free.
+    // Copy As SMILES exports it, which needs RDKit and is asynchronous. Whether a target could is
+    // judged on the molecule that export writes (abbreviations written out, aromatic bonds as Kekule
+    // doubles), never on the drawn graph: only a selection whose export has no wedge, hash, wavy or
+    // crossed bond and no double bond that can carry E/Z stays synchronous and engine-free.
     const mayChangeStereo = (targetId: string) => {
       const target = findDocumentObject(currentDocument, targetId);
       return target?.type === "molecule" && isNativeMoleculeGraph(target) && cleanUpMayChangeStereo(target);
