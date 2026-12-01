@@ -3262,6 +3262,20 @@ export function MainWindow({
   const historyNavigationCountRef = useRef(0);
   const documentHistoryRef = useRef<DocumentHistory>(documentHistory);
   const documentUndoLabelsRef = useRef(new WeakMap<ChemDraftDocument, string>());
+  // Documents whose label was only carried over from the entry they replaced in place (a drag's
+  // preview frames, a selection change). That label names the earlier action: a commit that records
+  // such a document as a NEW entry must never take it as its own (C-00: a bond drawn after a charge
+  // undid as "Add Charge"). `claimDocumentUndoLabel` is the one way a commit labels its entry.
+  const inheritedUndoLabelDocumentsRef = useRef(new WeakSet<ChemDraftDocument>());
+  /** The label a commit of `document` as a new entry may reuse: its own, never an inherited one. */
+  const ownDocumentUndoLabel = useCallback((document: ChemDraftDocument): string | undefined =>
+    inheritedUndoLabelDocumentsRef.current.has(document) ? undefined : documentUndoLabelsRef.current.get(document), []);
+  /** Label a newly recorded entry, or leave it unlabeled; either way drop any inherited label. */
+  const claimDocumentUndoLabel = useCallback((document: ChemDraftDocument, label: string | undefined) => {
+    if (label) documentUndoLabelsRef.current.set(document, label);
+    else if (inheritedUndoLabelDocumentsRef.current.has(document)) documentUndoLabelsRef.current.delete(document);
+    inheritedUndoLabelDocumentsRef.current.delete(document);
+  }, []);
   const repeatUnitHistorySelectionsRef = useRef(new WeakMap<ChemDraftDocument, NativeMoleculeSelectionPart[]>());
   const fileStateRef = useRef<NativeFileState>(fileState);
   // Successful explicit saves, per tab, including a save completed while its label editor is open.
@@ -4174,8 +4188,12 @@ export function MainWindow({
       if (nextDocument === currentHistory.present) return currentHistory;
 
       const present = normalizeCommittedDocument(nextDocument);
-      const undoLabel = labelReplacement?.(present) ?? documentUndoLabelsRef.current.get(currentHistory.present);
+      // Still the same entry: it keeps the present's label, marked as carried over unless replaced.
+      const replacement = labelReplacement?.(present);
+      const undoLabel = replacement ?? documentUndoLabelsRef.current.get(currentHistory.present);
       if (undoLabel) documentUndoLabelsRef.current.set(present, undoLabel);
+      if (undoLabel && !replacement) inheritedUndoLabelDocumentsRef.current.add(present);
+      else inheritedUndoLabelDocumentsRef.current.delete(present);
       changed = true;
       return { ...currentHistory, present };
     }, false, palettePreview);
@@ -4212,10 +4230,9 @@ export function MainWindow({
     chemistry?: CommitChemistryPolicy) => {
     const normalized = normalizeCommittedDocument(before ? carryElectronMarksWithMovedAtoms(before, nextDocument, chemistry) : nextDocument);
     const present = assertFinalDocument?.(normalized) ?? normalized;
-    const label = undoLabel ?? documentUndoLabelsRef.current.get(nextDocument);
-    if (label) documentUndoLabelsRef.current.set(present, label);
+    claimDocumentUndoLabel(present, undoLabel ?? ownDocumentUndoLabel(nextDocument));
     return present;
-  }, []);
+  }, [claimDocumentUndoLabel, ownDocumentUndoLabel]);
   const pageFitPendingRef = useRef(0);
   const pluginPageConsentsRef = useRef(new WeakMap<AbortSignal, PageEnlargementConsent>());
   // Every commit is checked for chemistry changes to molecules that existed before it, after
@@ -4233,7 +4250,7 @@ export function MainWindow({
     const prepare = (before: ChemDraftDocument, next: ChemDraftDocument) => {
       if (typeof undoLabel !== "function") return prepareDocumentCommit(next, undoLabel, assertFinalDocument, before, chemistry);
       const present = prepareDocumentCommit(next, undefined, assertFinalDocument, before, chemistry);
-      documentUndoLabelsRef.current.set(present, undoLabel(before, present));
+      claimDocumentUndoLabel(present, undoLabel(before, present));
       return present;
     };
     // Validate the actual final state before checkpointing typing or settling other history.
@@ -4296,7 +4313,7 @@ export function MainWindow({
       return nextFileState;
     });
     return true;
-  }, [atomLabelHistorySnapshot, installDocumentHistory, prepareDocumentCommit, reportChemistryRefusal]);
+  }, [atomLabelHistorySnapshot, claimDocumentUndoLabel, installDocumentHistory, prepareDocumentCommit, reportChemistryRefusal]);
   // Only insertion and automatic re-layout callers opt into the pre-commit page question.
   // Hand gestures, typing, styling and arrange commands use the synchronous commit above.
   const commitDocumentChangeWithPageFit = useCallback((
@@ -4673,8 +4690,9 @@ export function MainWindow({
       reportChemistryRefusal(refusal);
       return false;
     }
-    // An unchanged entry records nothing, not even a label on the document it leaves in place.
-    if (undoLabel && previewDocument !== startDocument) documentUndoLabelsRef.current.set(previewDocument, undoLabel);
+    // An unchanged entry records nothing, not even a label on the document it leaves in place. A
+    // changed one is a new entry: its own label, never the one its preview frame carried over.
+    if (previewDocument !== startDocument) claimDocumentUndoLabel(previewDocument, undoLabel);
     const resumeTextEdit = checkpointTextEditBeforeCommitRef.current(startDocument);
     let changed = false;
     try {
@@ -4691,7 +4709,7 @@ export function MainWindow({
     if (!changed) return false;
     markDocumentDirty();
     return true;
-  }, [atomLabelHistorySnapshot, installDocumentHistory, markDocumentDirty, reconcileSavedDocumentDirtyState, reportChemistryRefusal]);
+  }, [atomLabelHistorySnapshot, claimDocumentUndoLabel, installDocumentHistory, markDocumentDirty, reconcileSavedDocumentDirtyState, reportChemistryRefusal]);
 
   useEffect(() => {
     if (!bondToolActive) {
@@ -6151,7 +6169,7 @@ export function MainWindow({
       ? ` — note: ${unrepresentableStereoKinds.join(" & ")} stereochemistry isn't captured by the flat drawing (kept in the 3D model; lost on export or a structural edit)`
       : "";
     try {
-      commitDocumentChangeWithPageFit(committedDocument, undefined, () => {
+      commitDocumentChangeWithPageFit(committedDocument, "Flatten Spin 3D", () => {
         const flattened = findDocumentObject(documentRef.current, objectId);
         if (flattened?.type === "molecule") {
           spin3dModelCacheRef.current.set(objectId, { signature: conformerGraphSignature(flattened), coords3d, quat, engine });
@@ -7856,7 +7874,7 @@ export function MainWindow({
     // Coalesce only with the first key's own entry; a later external commit stays separate.
     if (changed && state.continuesHotkey && documentHistoryRef.current.past.at(-1) === state.hotkeyUndoDocument) {
       replacePresentDocument(result.document);
-      documentUndoLabelsRef.current.set(documentRef.current, atomLabelUndoLabel(result.baseline, result.target, state.draft));
+      claimDocumentUndoLabel(documentRef.current, atomLabelUndoLabel(result.baseline, result.target, state.draft));
     } else if (changed) {
       commitDocumentHistoryFrom(result.baseline, result.document, atomLabelUndoLabel(result.baseline, result.target, state.draft), undefined, CHEMISTRY_EDIT);
       // snapshotDocumentTab finishes drafts before close/quit checks this ref. The history
@@ -7874,7 +7892,7 @@ export function MainWindow({
     else if (changed) setStatus(`Labeled atom ${normalizeNativeAtomElementLabel(state.draft)}`);
     else setStatus("");
     return result;
-  }, [commitDocumentHistoryFrom, replacePresentDocument]);
+  }, [claimDocumentUndoLabel, commitDocumentHistoryFrom, replacePresentDocument]);
 
   /**
    * Put the selection back the way it was before `state`'s edit selected its atom. The atom was
@@ -10629,6 +10647,17 @@ export function MainWindow({
   ]);
 
   const restoreDocumentHistory = useCallback((direction: "undo" | "redo") => {
+    // A held pointer gesture previews from its own start document and commits on release. Moving
+    // history under it lets that release commit on top of (or rewrite) the entry it moved to, so
+    // while any drag is held, Undo and Redo (menu, shortcut and panel alike) leave the document,
+    // both stacks, the preview and the gesture exactly as they are (C-00 review, round 2). A marquee
+    // or lasso counts once it drags; a bare press on the page previews nothing and commits nothing.
+    const heldGestures = [...snapshotDragRefs, nativeBondDragRef, tapeMeasureDragRef, mechanismArrowDragRef,
+      bezierArtNodeDragRef, spin3dTugDragRef];
+    if (heldGestures.some(ref => ref.current) || selectionMarqueeRef.current?.dragging || selectionLassoRef.current?.dragging) {
+      setStatus("Finish or cancel the current drag first");
+      return;
+    }
     if (cancelSpin3dSession(openSpin3dViewCanceledStatus())) {
       return;
     }
@@ -10701,7 +10730,7 @@ export function MainWindow({
           : "Redid document change"
     );
   }, [assignHoveredNativeDeleteTarget, atomLabelHistorySnapshot, cancelSpin3dSession, finishActiveNativeTextEdit, installDocumentHistory,
-    openSpin3dViewCanceledStatus]);
+    openSpin3dViewCanceledStatus, snapshotDragRefs]);
 
   const cancelDocumentTabSessions = useCallback(() => {
     // Settle chooser edits before choosing a rollback snapshot. Otherwise the
@@ -11381,7 +11410,7 @@ export function MainWindow({
     const snapshot = documentTabSnapshotsRef.current.get(tabId);
     if (!snapshot) throw new Error("The originating drawing is unavailable.");
     const present = normalizeCommittedDocument(setDocumentCustomPageSize(snapshot.history.present, size));
-    documentUndoLabelsRef.current.set(present, "Set Custom Page Size");
+    claimDocumentUndoLabel(present, "Set Custom Page Size");
     for (const listener of assistantUserEditListenersRef.current) listener(tabId);
     documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
       history: { past: boundedHistoryPast([...snapshot.history.past, snapshot.history.present], present), present, future: [] },
@@ -11421,7 +11450,7 @@ export function MainWindow({
     const refusal = commitChemistryRefusal(source, result.document, present,
       selectionTransformChemistry("adjust arrangement spacing", result.independentlyMovedMarkIds));
     if (refusal) throw new Error(refusal);
-    documentUndoLabelsRef.current.set(present, chargeAssociationUndoLabel(source, present, "Adjust arrangement spacing"));
+    claimDocumentUndoLabel(present, chargeAssociationUndoLabel(source, present, "Adjust arrangement spacing"));
     for (const listener of assistantUserEditListenersRef.current) listener(tabId);
     documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
       history: { past: boundedHistoryPast([...snapshot.history.past, source], present), present, future: [] },
@@ -11473,7 +11502,7 @@ export function MainWindow({
       setStatus(result.status);
     } else if (snapshot) {
       const present = normalizeCommittedDocument(result.document);
-      documentUndoLabelsRef.current.set(present, result.label);
+      claimDocumentUndoLabel(present, result.label);
       for (const listener of assistantUserEditListenersRef.current) listener(tabId);
       documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
         history: { past: boundedHistoryPast([...snapshot.history.past, source], present), present, future: [] },
@@ -11502,7 +11531,7 @@ export function MainWindow({
     if (next === current) return;
     const snapshot = documentTabSnapshotsRef.current.get(tabId)!;
     const present = normalizeCommittedDocument(next);
-    documentUndoLabelsRef.current.set(present, "Edit reaction conditions");
+    claimDocumentUndoLabel(present, "Edit reaction conditions");
     for (const listener of assistantUserEditListenersRef.current) listener(tabId);
     documentTabSnapshotsRef.current.set(tabId, { ...snapshot,
       history: { past: boundedHistoryPast([...snapshot.history.past, current], present), present, future: [] },
@@ -17308,7 +17337,7 @@ export function MainWindow({
     const selected = getSelectedMolecule(nextDocument);
     const atomCount = selected?.atoms.length ?? 0;
     // Scoped: a standalone bond must not take a neighbouring molecule's loose charge mark.
-    commitDocumentChange(nextDocument, undefined, false, undefined, structureEditChemistry("draw this bond"));
+    commitDocumentChange(nextDocument, "Add Bond", false, undefined, structureEditChemistry("draw this bond"));
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
     setActiveAtomLabelEdit(undefined);
@@ -17330,10 +17359,35 @@ export function MainWindow({
       ? applyNativeTemplatePlacementPlan(currentDocument, plan)
       : currentDocument;
     const changed = nextDocument !== currentDocument;
+    // An atom placement shares the clicked atom with the new ring. That is spiro only when the atom
+    // already sat on a ring (two of its neighbours still meet without it); on a chain the ring is
+    // simply attached (C-00 review).
+    const attachedRingUndoLabel = () => {
+      const molecule = target?.kind === "atom" ? findDocumentObject(currentDocument, target.objectId) : undefined;
+      if (molecule?.type !== "molecule" || target?.kind !== "atom") return "Attach Ring";
+      const neighbours = (atomId: string) => molecule.bonds.flatMap(bond => bond.fromAtomId === atomId ? [bond.toAtomId]
+        : bond.toAtomId === atomId ? [bond.fromAtomId] : []);
+      const starts = neighbours(target.atomId);
+      const onRing = starts.some((start, index) => {
+        const seen = new Set([target.atomId, start]);
+        for (const queue = [start]; queue.length > 0;) {
+          for (const next of neighbours(queue.pop()!)) {
+            if (seen.has(next)) continue;
+            if (starts.indexOf(next) > index) return true;
+            seen.add(next);
+            queue.push(next);
+          }
+        }
+        return false;
+      });
+      return onRing ? "Add Spiro Ring" : "Attach Ring";
+    };
     if (changed) {
       commitDocumentChangeWithPageFit(
         nextDocument,
-        plan?.fallbackReason ? `Placed ${nativeTemplateStatusLabel(templateId)} separately` : undefined,
+        plan?.fallbackReason ? `Placed ${nativeTemplateStatusLabel(templateId)} separately`
+          // Each placement names its own action, never the entry before it (C-00).
+          : plan?.kind === "standalone" ? "Add Ring" : plan?.kind === "attach-atom" ? attachedRingUndoLabel() : "Fuse Ring",
         // Scoped: a fused template changes the molecule it fuses onto, never any other one.
         undefined, undefined, structureEditChemistry("place this template")
       );
@@ -17557,7 +17611,7 @@ export function MainWindow({
       selected.atoms.length === previousMolecule.atoms.length &&
       selected.bonds.length > previousMolecule.bonds.length;
     if (nextDocument !== sourceDocument) {
-      commitDocumentChange(nextDocument, undefined, false, undefined, structureEditChemistry("draw this bond"));
+      commitDocumentChange(nextDocument, "Add Bond", false, undefined, structureEditChemistry("draw this bond"));
     }
     setActiveEditorObjectId(undefined);
     setActiveTextEditObjectId(undefined);
@@ -17966,10 +18020,13 @@ export function MainWindow({
       : drag.kind === "lone-pair" ? CHEMISTRY_EDIT : PRESERVE_CHEMISTRY;
     if (drag.kind === "template" || drag.kind === "orbital" || drag.kind === "bracket" ||
       (!drag.dragging && (drag.kind === "arrow" || drag.kind === "art-line"))) {
-      commitInsertionHistoryWithPageFit(drag.startDocument, placed, drag.kind === "bracket" ? `Draw ${drag.bracketKind} bracket pair` : undefined, chemistry);
+      commitInsertionHistoryWithPageFit(drag.startDocument, placed, drag.kind === "bracket" ? `Draw ${drag.bracketKind} bracket pair`
+        : drag.kind === "template" ? "Add Ring" : undefined, chemistry);
     } else {
       return commitDocumentHistoryFrom(drag.startDocument, placed, drag.kind === "lone-pair"
-        ? electronMarkUndoLabel(drag.startDocument, placed, { kind: "lone-pair" }) : undefined, undefined, chemistry);
+        ? electronMarkUndoLabel(drag.startDocument, placed, { kind: "lone-pair" })
+        : drag.kind === "single-bond" ? "Add Bond"
+        : drag.kind === "chain" ? "Add Chain" : undefined, undefined, chemistry);
     }
     return true;
   }, [commitDocumentHistoryFrom, commitInsertionHistoryWithPageFit, nativePlacementDocumentFromDrag, replacePresentDocument]);
@@ -18916,7 +18973,7 @@ export function MainWindow({
     const changed = !session.rotationRefusal &&
       commitLiveInputPreview(session.startDocument, rotatedType === "electron-mark" ? "Rotate electron mark" : undefined);
     if (changed) {
-      documentUndoLabelsRef.current.set(documentHistoryRef.current.present, rotateLabel);
+      claimDocumentUndoLabel(documentHistoryRef.current.present, rotateLabel);
     }
     updateRotationInput(undefined);
     setObjectRotateReadout(undefined);
@@ -18924,7 +18981,7 @@ export function MainWindow({
     setStatus(session.rotationRefusal ??
       [changed ? "Rotation applied" : "Rotation unchanged", ...new Set(session.warnings ?? [])].join(" "));
     return changed;
-  }, [commitLiveInputPreview, updateRotationInput]);
+  }, [claimDocumentUndoLabel, commitLiveInputPreview, updateRotationInput]);
   handleRotationInputKeepRef.current = handleRotationInputKeep;
   handleRotationInputCancelRef.current = handleRotationInputCancel;
 
@@ -19121,7 +19178,8 @@ export function MainWindow({
       return false;
     }
 
-    const undoLabel = findDocumentObject(drag.startDocument, drag.objectId)?.type === "electron-mark" ? "Resize electron mark" : undefined;
+    const resizedType = findDocumentObject(drag.startDocument, drag.objectId)?.type;
+    const undoLabel = resizedType === "electron-mark" ? "Resize electron mark" : resizedType === "molecule" ? "Resize molecule" : "Resize object";
     const chemistry = selectionTransformChemistry("resize", independentlyMovedMarkIds);
     // Enlarging past the page edge asks the same Enlarge / Keep Page Size question as pasting or
     // placing a large structure (owner rule 2026-11-27): the page grows (shifting content when
@@ -19207,7 +19265,7 @@ export function MainWindow({
       return false;
     }
 
-    commitDocumentHistoryFrom(drag.startDocument, resized);
+    commitDocumentHistoryFrom(drag.startDocument, resized, "Resize text box");
     return true;
   }, [commitDocumentHistoryFrom, replacePresentDocument, resizeTextDocumentFromDrag]);
 
