@@ -357,7 +357,7 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
     await press("2");
     await pointer("pointerdown", { x: 500, y: 400 });
     expect(status()).not.toBe(BLOCKED);
-    await expectHistoryBlocked([{ shift: false }, { shift: true }]);
+    await expectHistoryBlocked([{ shift: false }]);
     expect(molecule().bonds.find(candidate => candidate.id === bond.id)!.order).toBe("double");
     expect(snapshot().hoveredNativeTarget).toBeUndefined();
     await pointer("pointercancel", { x: 500, y: 400 });
@@ -365,6 +365,50 @@ describe.each(["windows", "macos"] as const)("hover re-hit (%s shortcuts)", plat
     await press("z", true);
     expect(status()).not.toBe(BLOCKED);
     expect(molecule().bonds.find(candidate => candidate.id === bond.id)!.order).toBe("single");
+  });
+
+  // Redo held during a drag must be blocked, not ignored: with an entry on the redo stack, the
+  // Redo press itself sets the status and leaves the entry, the document and the hover alone.
+  it("blocks Redo during a held gesture and redoes once it is released", async () => {
+    await mount();
+    const bond = await hoverBond();
+    const order = () => molecule().bonds.find(candidate => candidate.id === bond.id)!.order;
+    await press("2");
+    expect(order()).toBe("double");
+    await press("z", true);
+    expect(order()).toBe("single");
+    expect(stacks()[1]).toBe("true");
+    const midpoint = { x: 500, y: 400 };
+    await pointer("pointerdown", midpoint);
+    // Nothing has said BLOCKED yet, so only the Redo press below can set it.
+    expect(status()).not.toBe(BLOCKED);
+    const document = snapshot().document;
+    const stacksBefore = stacks();
+    const hoverBefore = snapshot().hoveredNativeTarget;
+    const resolve = vi.spyOn(hitTest, "nativeMoleculeCanvasHoverTarget");
+    await press("z", true, true);
+    expect(status()).toBe(BLOCKED);
+    expect(snapshot().document).toBe(document);
+    expect(stacks()).toEqual(stacksBefore);
+    expect(stacks()[1]).toBe("true");
+    expect(order()).toBe("single");
+    expect(snapshot().hoveredNativeTarget).toEqual(hoverBefore);
+    expect(resolve).not.toHaveBeenCalled();
+    resolve.mockRestore();
+    await pointer("pointercancel", midpoint);
+    expect(order()).toBe("single");
+    expect(stacks()).toEqual(stacksBefore);
+    // A canceled gesture leaves hover for the next pointer move; move back over the bond.
+    await hoverBond();
+    const rehit = vi.spyOn(hitTest, "nativeMoleculeCanvasHoverTarget");
+    await press("z", true, true);
+    expect(status()).not.toBe(BLOCKED);
+    expect(order()).toBe("double");
+    expect(stacks()[1]).not.toBe("true");
+    // The redo re-hits the pointer's position, which is on the redone bond.
+    expect(rehit).toHaveBeenCalled();
+    rehit.mockRestore();
+    expect(snapshot().hoveredNativeTarget).toMatchObject({ kind: "bond", objectId: molecule().id, bondId: bond.id });
   });
 
   // Starts a Bond-tool drag on empty canvas with pointer 7 after the "2" key made the bond double.
