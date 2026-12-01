@@ -768,15 +768,19 @@ describe("freehand art and rotation interactions", () => {
     expect(hint()).not.toContain("rotate handles");
   });
 
-  // 1.2.3 review: an undo while a pencil stroke is being drawn disarms the stroke
-  // (`installDocumentHistory`). The disarm used to drop only the drag, so the stroke's preview path
-  // stayed painted and a pending preview frame painted it again.
-  it("clears a stroke's preview and its pending frame when an undo stops the stroke", async () => {
+  // C-00 (owner-ruled): while a pencil stroke is held, Undo does nothing but say so; the stroke keeps
+  // drawing. Canceling the stroke (Escape) must clear its preview path and any pending preview frame
+  // (1.2.3 review: the disarm used to drop only the drag, so the preview stayed painted and a pending
+  // frame painted it again).
+  it("blocks undo while a stroke is held, and clears the stroke's preview and pending frame when Escape cancels it", async () => {
     await renderMainWindow("tool.art.pencil");
     await drawPencilStroke(41);
     expect(snapshotObjectCount()).toBe(1);
     await act(async () => { await window.__CHEMDRAFT_AGENT__?.command("tool.art.pencil"); });
     const page = pageElement();
+    const message = () => container.querySelector("[data-status-message]")?.textContent;
+    const canUndo = () => container.querySelector("main")?.getAttribute("data-can-undo");
+    expect(canUndo()).toBe("true");
     await act(async () => {
       dispatchPointer(page, "pointerdown", { x: 300, y: 300 }, 42, 0.5);
       dispatchPointer(page, "pointermove", { x: 330, y: 320 }, 42, 0.5);
@@ -784,19 +788,32 @@ describe("freehand art and rotation interactions", () => {
     await waitForPreviewFrame();
     const previewPath = container.querySelector<SVGPathElement>("[data-freehand-art-preview-path]");
     expect(previewPath?.getAttribute("data-active")).toBe("true");
-    // One more move queues a preview frame; the undo lands before it runs.
+    const heldPath = previewPath?.getAttribute("d");
+    expect(heldPath).toBeTruthy();
+    // Undo during the held stroke is blocked: the document, history and preview stay as they are.
+    await act(async () => { await window.__CHEMDRAFT_AGENT__?.command("edit.undo"); });
+    expect(message()).toBe("Finish or cancel the current drag first");
+    expect(snapshotObjectCount()).toBe(1);
+    expect(canUndo()).toBe("true");
+    expect(previewPath?.getAttribute("data-active")).toBe("true");
+    expect(previewPath?.getAttribute("d")).toBe(heldPath);
+    // One more move queues a preview frame; Escape cancels the stroke before it runs.
     await act(async () => {
       dispatchPointer(page, "pointermove", { x: 360, y: 310 }, 42, 0.5);
-      await window.__CHEMDRAFT_AGENT__?.command("edit.undo");
+      window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
     });
-    expect(snapshotObjectCount()).toBe(0);
+    expect(snapshotObjectCount()).toBe(1);
     expect(previewPath?.hasAttribute("d")).toBe(false);
     expect(previewPath?.hasAttribute("data-active")).toBe(false);
     await waitForPreviewFrame();
     expect(previewPath?.hasAttribute("d")).toBe(false);
     expect(previewPath?.hasAttribute("data-active")).toBe(false);
-    // The held pen's release commits nothing.
+    // The canceled pen's release commits nothing.
     await act(async () => { dispatchPointer(page, "pointerup", { x: 360, y: 310 }, 42, 0.5); });
+    expect(snapshotObjectCount()).toBe(1);
+    // With no drag held, Undo works normally again.
+    await act(async () => { await window.__CHEMDRAFT_AGENT__?.command("edit.undo"); });
+    expect(message()).not.toBe("Finish or cancel the current drag first");
     expect(snapshotObjectCount()).toBe(0);
   });
 });

@@ -238,22 +238,17 @@ describe("object move retained SVG preview", () => {
     expect(paintedSvg()).toEqual(paint);
   });
 
-  it.each(["edit.undo", "edit.redo", "layout.rotate90"].flatMap(action =>
+  it.each(["layout.rotate90"].flatMap(action =>
     [false, true].map(beforeFrame => ({ action, beforeFrame }))
   ))("cancels the retained gesture on external document install: $action (before frame: $beforeFrame)", async ({ action, beforeFrame }) => {
     await mount(rings(1));
-    const initial = snapshot();
     await command("layout.rotate90");
-    const rotated = snapshot();
-    if (action === "edit.redo") await command("edit.undo");
     const drag = await start();
     if (beforeFrame) {
       await act(async () => pointer(drag.target, "pointermove", { x: drag.point.x + 40, y: drag.point.y + 30 }));
     } else await move(drag.target, { x: drag.point.x + 40, y: drag.point.y + 30 });
     await command(action);
     const installed = snapshot();
-    if (action === "edit.undo") expect(installed).toEqual(initial);
-    if (action === "edit.redo") expect(installed).toEqual(rotated);
     expect(container.querySelector("[data-object-move-preview]")).toBeNull();
     expect(drag.target.style.translate).toBe("");
     await move(drag.target, { x: drag.point.x + 60, y: drag.point.y + 50 });
@@ -266,6 +261,57 @@ describe("object move retained SVG preview", () => {
     root = createRoot(container);
     await mount(installed);
     expect(paintedSvg()).toEqual(paint);
+  });
+
+  // C-00 (owner-ruled): while a pointer drag is held, Undo and Redo do nothing but say so. The
+  // document, both history stacks and the retained preview stay as they are; the release then commits
+  // exactly the gesture, and ordinary Undo works again afterwards.
+  it.each(["edit.undo", "edit.redo"].flatMap(action =>
+    [false, true].map(beforeFrame => ({ action, beforeFrame }))
+  ))("blocks $action while the retained gesture is held (before frame: $beforeFrame)", async ({ action, beforeFrame }) => {
+    await mount(rings(1));
+    const initial = snapshot();
+    await command("layout.rotate90");
+    const rotated = snapshot();
+    if (action === "edit.redo") await command("edit.undo");
+    const main = () => container.querySelector("main")!;
+    const stacks = () => [main().getAttribute("data-can-undo"), main().getAttribute("data-can-redo")];
+    const status = () => container.querySelector("[data-status-message]")?.textContent;
+    const stacksBefore = stacks();
+    expect(stacksBefore).toEqual(action === "edit.undo" ? ["true", "false"] : ["false", "true"]);
+    const drag = await start();
+    if (beforeFrame) {
+      await act(async () => pointer(drag.target, "pointermove", { x: drag.point.x + 40, y: drag.point.y + 30 }));
+    } else await move(drag.target, { x: drag.point.x + 40, y: drag.point.y + 30 });
+    const previewBefore = drag.target.style.translate;
+    expect(status()).not.toBe("Finish or cancel the current drag first");
+    await command(action);
+    expect(status()).toBe("Finish or cancel the current drag first");
+    expect(snapshot()).toBe(drag.before);
+    expect(stacks()).toEqual(stacksBefore);
+    expect(drag.target.style.translate).toBe(previewBefore);
+    // The drag is still held: it keeps previewing and its release commits the move.
+    await move(drag.target, { x: drag.point.x + 60, y: drag.point.y + 50 });
+    expect(drag.target.style.translate).toBe("calc(60px * var(--page-scale)) calc(50px * var(--page-scale))");
+    expect(snapshot()).toBe(drag.before);
+    await act(async () => pointer(drag.target, "pointerup", { x: drag.point.x + 60, y: drag.point.y + 50 }));
+    await flushFrames();
+    const committed = snapshot();
+    expect(committed).toEqual(oldMove(drag.before, drag.molecule, 60, 50));
+    expect(container.querySelector("[data-object-move-preview]")).toBeNull();
+    expect(drag.target.style.translate).toBe("");
+    expect(stacks()).toEqual(["true", "false"]);
+    // Normal Undo works once the drag is released.
+    await command("edit.undo");
+    expect(snapshot()).toEqual(drag.before);
+    expect(status()).not.toBe("Finish or cancel the current drag first");
+    if (action === "edit.undo") {
+      await command("edit.undo");
+      expect(snapshot()).toEqual(initial);
+    } else {
+      expect(drag.before).toEqual(initial);
+      expect(rotated).not.toEqual(initial);
+    }
   });
 
   it("recollects cached targets if a control wrapper detaches during the gesture", async () => {
