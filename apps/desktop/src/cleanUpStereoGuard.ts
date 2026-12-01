@@ -58,7 +58,7 @@ export type CleanUpStereoReader = (molecule: MoleculeObject) => Promise<CleanUpS
 
 /** The status detail for a structure whose stereo reader could not be loaded at all. */
 export const CLEAN_UP_STEREO_READER_UNAVAILABLE =
-  "its stereochemistry couldn't be checked: RDKit, which reads it for Copy As SMILES, did not load";
+  "the structure checker couldn't load (RDKit did not initialize)";
 
 interface RdkitStereoJson {
   molecules?: { atoms?: { stereo?: string }[]; bonds?: { atoms?: number[]; stereo?: string; stereoAtoms?: number[] }[] }[];
@@ -86,24 +86,46 @@ export function createCleanUpStereoReader(
 async function readCleanUpStereo(
   molecule: MoleculeObject, compute: ComputeStructureIdentifiers, parse: (molblock: string) => string | undefined
 ): Promise<CleanUpStereoReadResult> {
-  const unreadable = molecule.bonds.some(bond => bond.order === "unknown")
-    ? "its stereochemistry couldn't be checked: it has a bond of unknown order, which RDKit cannot read"
-    : "its stereochemistry couldn't be checked: RDKit could not read it";
+  const warnings: Parameters<typeof moleculeSmiles>[2] = [];
+  let readError: string | undefined;
+  const unreadable = (reason = readError ?? warnings.find(warning => warning.code === "export.invalid_structure")?.message
+    ?? "RDKit returned no usable structure"): CleanUpStereoReadResult => {
+    const bond = molecule.bonds.find(bond => bond.order === "unknown");
+    if (bond) {
+      const name = (id: string) => {
+        const index = molecule.atoms.findIndex(atom => atom.id === id);
+        return index < 0 ? id : `${molecule.atoms[index]!.element}${index + 1}`;
+      };
+      reason = `unknown-order bond ${name(bond.fromAtomId)}-${name(bond.toAtomId)}`;
+    }
+    return { ok: false, detail: `the structure checker couldn't read this molecule (${reason.replace(/\.$/, "")})` };
+  };
   try {
     // The export records the molblock it handed RDKit and the SMILES RDKit wrote for it. Only that
     // route writes stereo; the native fallback writes none, so it cannot stand for the export.
     let molblock: string | undefined, engineSmiles: string | undefined;
     const recorded: ComputeStructureIdentifiers = async (input, options) => {
-      const identifiers = await compute(input, options);
+      const identifiers = await compute(input, options).catch(error => {
+        readError = error instanceof Error ? error.message : String(error);
+        throw error;
+      });
       molblock = input;
       engineSmiles = identifiers?.smiles;
       return identifiers;
     };
-    const smiles = await moleculeSmiles(molecule, 0, [], recorded);
-    if (!molblock?.includes("M  END") || !engineSmiles || smiles !== engineSmiles) return { ok: false, detail: unreadable };
+    const smiles = await moleculeSmiles(molecule, 0, warnings, recorded);
+    if (!molblock?.includes("M  END") || !engineSmiles || smiles !== engineSmiles) {
+      // The SMILES fallback may hide a V2000 writer failure before RDKit receives a molblock.
+      if (!molblock && !readError) {
+        const expanded = expandNativeMoleculeLabelGroups(molecule).molecule;
+        if (expanded.atoms.length > 999) return unreadable("more than 999 atoms in the V2000 export");
+        if (expanded.bonds.length > 999) return unreadable("more than 999 bonds in the V2000 export");
+      }
+      return unreadable();
+    }
     const json = parse(molblock);
     const graph = json ? (JSON.parse(json) as RdkitStereoJson).molecules?.[0] : undefined;
-    if (!graph?.atoms) return { ok: false, detail: unreadable };
+    if (!graph?.atoms) return unreadable();
     const centers = new Map<number, string>();
     graph.atoms.forEach((atom, index) => { if (atom.stereo) centers.set(index, atom.stereo); });
     const neighbors = graph.atoms.map(() => [] as number[]);
@@ -120,8 +142,8 @@ async function readCleanUpStereo(
       doubleBonds.set(`${Math.min(a, b)}-${Math.max(a, b)}`, normalizedBondStereo(a, b, bond.stereo, bond.stereoAtoms, neighbors));
     }
     return { ok: true, reading: { smiles, centers, doubleBonds, atomNames: exportAtomNames(molecule, graph.atoms.length), molblock } };
-  } catch {
-    return { ok: false, detail: unreadable };
+  } catch (error) {
+    return unreadable(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -156,7 +178,7 @@ function exportAtomNames(molecule: MoleculeObject, count: number): string[] {
   });
 }
 
-/** A guard refusal: the reason and the status detail that names what would change. */
+/** A guard refusal with a detail explaining the failed check or naming the stereo change. */
 export interface CleanUpStereoVerdict {
   reason: "changed" | "unchecked";
   detail: string;
@@ -278,12 +300,22 @@ const CLEAN_UP_SKIPS_NAMED = 3;
  * The status for the structures Clean Up kept as drawn, one sentence each, naming the structure
  * among `molecules` (the Clean Up's targets as drawn); undefined when none were kept.
  */
-export function cleanUpSkipStatus(skipped: readonly CleanUpSkip[], molecules: readonly MoleculeObject[]): string | undefined {
+export function cleanUpSkipStatus(skipped: readonly CleanUpSkip[], molecules: readonly MoleculeObject[], loadError?: string): string | undefined {
   const unique = skipped.filter((entry, index) => skipped.findIndex(other => other.objectId === entry.objectId) === index);
   if (unique.length === 0) return undefined;
+  const loadFailure = loadError ? `the structure checker couldn't load (${loadError})` : CLEAN_UP_STEREO_READER_UNAVAILABLE;
+  if (unique.every(entry => entry.detail === CLEAN_UP_STEREO_READER_UNAVAILABLE)) {
+    return `Clean Up skipped the selected structures: ${loadFailure}.`;
+  }
   const names = cleanUpStructureNames(molecules);
   const sentences = unique.slice(0, CLEAN_UP_SKIPS_NAMED)
-    .map(entry => `Clean Up left ${names.get(entry.objectId) ?? "a structure"} unchanged: ${entry.detail}.`);
+    .map(entry => {
+      const name = names.get(entry.objectId) ?? "a structure";
+      const detail = entry.detail === CLEAN_UP_STEREO_READER_UNAVAILABLE ? loadFailure : entry.detail;
+      return entry.reason === "unchecked"
+        ? `Clean Up skipped ${name}: ${detail}.`
+        : `Clean Up left ${name} unchanged: ${detail}.`;
+    });
   const more = unique.length - CLEAN_UP_SKIPS_NAMED;
   if (more > 0) sentences.push(`It also left ${more} more ${more === 1 ? "structure" : "structures"} unchanged.`);
   return sentences.join(" ");
@@ -294,7 +326,7 @@ export function cleanUpSkipStatus(skipped: readonly CleanUpSkip[], molecules: re
  * section 13), through the same loader and identifier route as Copy As SMILES. Undefined when
  * RDKit cannot be loaded; the caller then keeps every proposed layout from replacing its drawing.
  */
-export async function loadCleanUpStereoReader(): Promise<CleanUpStereoReader | undefined> {
+export async function loadCleanUpStereoReader(onLoadError?: (message: string) => void): Promise<CleanUpStereoReader | undefined> {
   try {
     const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
     registerRdkitWasmLoader();
@@ -311,7 +343,8 @@ export async function loadCleanUpStereoReader(): Promise<CleanUpStereoReader | u
         mol.delete();
       }
     });
-  } catch {
+  } catch (error) {
+    onLoadError?.(error instanceof Error ? error.message : String(error));
     return undefined;
   }
 }

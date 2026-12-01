@@ -30,7 +30,14 @@ const rect = { x: 0, y: 0, left: 0, top: 0, right: 792, bottom: 612, width: 792,
 // Recorded Clean Up flips (2026-11-25 sweep). The test uses the first one this depiction breaks.
 const CANDIDATES = ["C[S@](=O)c1ccccc1", "C[C@H](O)c1ccccc1", "C[C@@H](O)c1ccccc1", "C[C@H](N)c1ccccc1", "O=C(O)/C=C/c1ccccc1",
   "C/N=C/c1ccccc1", "O/N=C/c1ccccc1", "C/C=C/c1ccccc1", "CC(C)[C@@H]1CC[C@@H](C)C[C@H]1O", "C[C@H]1CCCCO1"];
-const QUERY_UNCHECKED = "its stereochemistry couldn't be checked: it has a bond of unknown order, which RDKit cannot read";
+function queryUnchecked(molecule: MoleculeObject) {
+  const bond = molecule.bonds.find(bond => bond.order === "unknown")!;
+  const name = (id: string) => {
+    const index = molecule.atoms.findIndex(atom => atom.id === id);
+    return `${molecule.atoms[index]!.element}${index + 1}`;
+  };
+  return `the structure checker couldn't read this molecule (unknown-order bond ${name(bond.fromAtomId)}-${name(bond.toAtomId)})`;
+}
 
 function molecule(document: ChemDraftDocument, smiles: string, x: number): MoleculeObject {
   return createSmilesMolecule(document, { x, y: 250 }, ocl.depictSmiles2D(smiles), smiles);
@@ -181,7 +188,7 @@ describe("Clean Up 2D stereo guard in the window", () => {
     await render(document);
     const before = current();
     // A query bond declines the formula, so the structure is named by its size.
-    const unchecked = `Clean Up left the ${alkene.atoms.length}-atom structure unchanged: ${QUERY_UNCHECKED}.`;
+    const unchecked = `Clean Up skipped the ${alkene.atoms.length}-atom structure: ${queryUnchecked(alkene)}.`;
 
     await cleanUp();
     await vi.waitFor(async () => {
@@ -257,7 +264,7 @@ describe("Clean Up 2D stereo guard in the window", () => {
     await cleanUp();
     await vi.waitFor(async () => {
       await act(async () => {});
-      expect(status()).toBe(`Clean Up left the ${steroid.atoms.length}-atom structure unchanged: ${QUERY_UNCHECKED}.`);
+      expect(status()).toBe(`Clean Up skipped the ${steroid.atoms.length}-atom structure: ${queryUnchecked(steroid)}.`);
     }, { timeout: 15_000 });
     expect(current()).toEqual(before);
     expect(canUndo()).toBe("false");
@@ -487,7 +494,7 @@ describe("Clean Up 2D stereo guard in the window", () => {
     await cleanUp();
     await vi.waitFor(async () => {
       await act(async () => {});
-      expect(status()).toBe(`Clean Up left the 7-atom structure unchanged: ${QUERY_UNCHECKED}.`);
+      expect(status()).toBe(`Clean Up skipped the 7-atom structure: ${queryUnchecked(drawn)}.`);
     }, { timeout: 10_000 });
     expect(current()).toEqual(before);
     expect(canUndo()).toBe("false");

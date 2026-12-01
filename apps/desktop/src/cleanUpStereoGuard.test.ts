@@ -11,7 +11,7 @@ import { nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type Molecul
 import { cleanUpMoleculeSelection2d, insertSmilesMolecule, moleculeSmiles, nativeSingleBondGraphMetadata, pastedStructureDepictionFromMolfile, stereoPerceptionMolfile } from "@chemdraft/document-workflow-core";
 import * as ocl from "@chemdraft/ocl-adapter";
 import { reflectPointAcrossLine } from "@chemdraft/layout-engine";
-import { generateSmiles2DMolfile, resetRdkitForTesting } from "@chemdraft/rdkit-adapter";
+import { generateSmiles2DMolfile, resetRdkitForTesting, setRdkitModuleLoader } from "@chemdraft/rdkit-adapter";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import * as w from "./documentWorkflow";
@@ -159,7 +159,14 @@ const COMMON_STEREO = [
 const STEREO_SET = [...new Set([...CLEAN_UP_BREAKS, ...FIXED_IN_124, ...COMMON_STEREO])];
 
 const NON_STEREO = ["CCO", "CCCCCC", "OC(=O)c1ccccc1", "OC1CCCCC1", "Cc1ccccc1", "CC(=O)c1ccccc1", "Nc1ccccc1", "c1ccncc1", "CCCC(=O)O", "CC(C)CO"];
-const QUERY_UNCHECKED = "its stereochemistry couldn't be checked: it has a bond of unknown order, which RDKit cannot read";
+function queryUnchecked(molecule: MoleculeObject) {
+  const bond = molecule.bonds.find(bond => bond.order === "unknown")!;
+  const name = (id: string) => {
+    const index = molecule.atoms.findIndex(atom => atom.id === id);
+    return `${molecule.atoms[index]!.element}${index + 1}`;
+  };
+  return `the structure checker couldn't read this molecule (unknown-order bond ${name(bond.fromAtomId)}-${name(bond.toAtomId)})`;
+}
 
 describe("Clean Up 2D stereo guard", () => {
   it("refuses every recorded flip, leaves each molecule exactly as drawn, and names what would change", async () => {
@@ -256,7 +263,39 @@ describe("Clean Up 2D stereo guard", () => {
     const { document, skipped } = await guardedCleanUp(scuffedDocument, [m.id], null);
     expect(document).toBe(scuffedDocument);
     expect(skipped).toEqual([{ objectId: m.id, reason: "unchecked", detail: CLEAN_UP_STEREO_READER_UNAVAILABLE }]);
-    expect(statusOf(d, [m.id], skipped)).toBe(`Clean Up left C7H8OS unchanged: ${CLEAN_UP_STEREO_READER_UNAVAILABLE}.`);
+    setRdkitModuleLoader(async () => { throw new Error("WASM file is missing"); });
+    try {
+      let loadError: string | undefined;
+      expect(await loadCleanUpStereoReader(message => { loadError = message; })).toBeUndefined();
+      expect(cleanUpSkipStatus(skipped, [m], loadError))
+        .toBe("Clean Up skipped the selected structures: the structure checker couldn't load (WASM file is missing).");
+    } finally {
+      installRealRdkitModuleLoader();
+    }
+  });
+
+  it("reports the export limit for a structure with more than 999 atoms", async () => {
+    const { m } = await drawn("CC");
+    const chain = {
+      ...m,
+      atoms: Array.from({ length: 1001 }, (_, i) => ({ ...m.atoms[0]!, id: `c${i}`, x: i * 20 })),
+      bonds: Array.from({ length: 1000 }, (_, i) => ({
+        ...m.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}`
+      }))
+    };
+    const verdict = await cleanUpStereoVerdict(chain, chain, reader);
+    expect(verdict?.reason).toBe("unchecked");
+    expect(cleanUpSkipStatus([{ objectId: chain.id, ...verdict! }], [chain]))
+      .toBe("Clean Up skipped C1001H2004: the structure checker couldn't read this molecule (more than 999 atoms in the V2000 export).");
+  });
+
+  it("reports the export valence diagnostic for a neutral four-bond nitrogen", async () => {
+    const { m } = await drawn("C[N+](C)(C)C");
+    const invalid = { ...m, atoms: m.atoms.map(atom => atom.element === "N" ? { ...atom, formalCharge: 0 } : atom) };
+    const verdict = await cleanUpStereoVerdict(invalid, invalid, reader);
+    expect(verdict?.reason).toBe("unchecked");
+    expect(cleanUpSkipStatus([{ objectId: invalid.id, ...verdict! }], [invalid]))
+      .toBe("Clean Up skipped C4H12N: the structure checker couldn't read this molecule (N2 has charge 0, expected 1 for valence 4).");
   });
 
   it("compares the exported stereo by drawn atom and bond, and names each change", async () => {
@@ -268,8 +307,8 @@ describe("Clean Up 2D stereo guard", () => {
     const unwedged = { ...m, bonds: m.bonds.map(b => ({ ...b, display: undefined })) };
     expect(await cleanUpStereoVerdict(m, unwedged, reader)).toEqual({ reason: "changed", detail: "it would lose the stereocenter at C2" });
     expect(await cleanUpStereoVerdict(unwedged, m, reader)).toEqual({ reason: "changed", detail: "it would make C2 a stereocenter it is not drawn as" });
-    const failing: CleanUpStereoReader = async () => ({ ok: false, detail: "its stereochemistry couldn't be checked: RDKit could not read it" });
-    expect(await cleanUpStereoVerdict(m, m, failing)).toEqual({ reason: "unchecked", detail: "its stereochemistry couldn't be checked: RDKit could not read it" });
+    const failing: CleanUpStereoReader = async () => ({ ok: false, detail: "the structure checker couldn't read this molecule (RDKit returned no usable structure)" });
+    expect(await cleanUpStereoVerdict(m, m, failing)).toEqual({ reason: "unchecked", detail: "the structure checker couldn't read this molecule (RDKit returned no usable structure)" });
     expect(await cleanUpStereoVerdict(m, m, undefined)).toEqual({ reason: "unchecked", detail: CLEAN_UP_STEREO_READER_UNAVAILABLE });
 
     const { m: alkene } = await drawn("C/C=C/C");
@@ -523,11 +562,12 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     expect(await cleanUpStereoVerdict(withOrder(m, bondId, "single"), withOrder(unguarded, bondId, "single"), reader)).toBeUndefined();
 
     const { document, skipped } = await guardedCleanUp(d, [m.id]);
-    expect(skipped).toEqual([{ objectId: m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
+    expect(skipped).toEqual([{ objectId: m.id, reason: "unchecked", detail: queryUnchecked(m) }]);
     expect(document).toBe(d);
     expect(coordinates(byId(committed(d, document), m.id))).toBe(coordinates(m));
     // A query bond declines the formula, so the structure is named by its size.
-    expect(statusOf(d, [m.id], skipped)).toBe(`Clean Up left the 11-atom structure unchanged: ${QUERY_UNCHECKED}.`);
+    expect(statusOf(d, [m.id], skipped))
+      .toBe("Clean Up skipped the 11-atom structure: the structure checker couldn't read this molecule (unknown-order bond C2-O3).");
   }, 60000);
 
   it("keeps any E/Z alkene with a query bond as drawn, even one the layout would not flip", async () => {
@@ -536,7 +576,7 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
       const { d, m } = queried(scuffed(pasted.d, pasted.m.id), pasted.m.id);
       expect(w.cleanUpNativeMolecules2d(d, [m.id]), `${smiles} has something to clean up`).not.toBe(d);
       const { document, skipped } = await guardedCleanUp(d, [m.id]);
-      expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
+      expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "unchecked", detail: queryUnchecked(m) }]);
       expect(document, smiles).toBe(d);
     }
   }, 60000);
@@ -548,7 +588,7 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
       expect(m.bonds.some(b => b.display?.bondStyle === "wedge" || b.display?.bondStyle === "hashed"), smiles).toBe(true);
       expect(w.cleanUpNativeMolecules2d(d, [m.id]), `${smiles} has something to clean up`).not.toBe(d);
       const { document, skipped } = await guardedCleanUp(d, [m.id]);
-      expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
+      expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "unchecked", detail: queryUnchecked(m) }]);
       expect(document, smiles).toBe(d);
     }
   }, 60000);
@@ -561,7 +601,7 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     const d = b.d;
     const { read, counted } = countingReader();
     const { document, skipped } = await guardedCleanUp(d, [a.m.id, b.m.id], counted);
-    expect(skipped).toEqual([a.m.id, b.m.id].map(objectId => ({ objectId, reason: "unchecked", detail: QUERY_UNCHECKED })));
+    expect(skipped).toEqual([a.m, b.m].map(m => ({ objectId: m.id, reason: "unchecked", detail: queryUnchecked(m) })));
     expect(document).toBe(d);
     expect(read.map(m => m.id)).toEqual([a.m.id, b.m.id]);
   }, 60000);
@@ -653,7 +693,7 @@ describe("Clean Up 2D stereo guard on the engine re-layout (fused ring systems)"
     expect(await unguardedEngineCleanUp(alkene.d, alkene.m.id)).not.toBe(alkene.d);
     const alkeneRelayout = vi.fn(ocl.relayoutMolfile2D);
     const kept = await guardedEngineCleanUp(alkene.d, alkene.m.id, reader, alkeneRelayout);
-    expect(kept.skipped).toEqual([{ objectId: alkene.m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
+    expect(kept.skipped).toEqual([{ objectId: alkene.m.id, reason: "unchecked", detail: queryUnchecked(alkene.m) }]);
     expect(kept.document).toBe(alkene.d);
     expect(alkeneRelayout).not.toHaveBeenCalled();
 
@@ -662,7 +702,7 @@ describe("Clean Up 2D stereo guard on the engine re-layout (fused ring systems)"
     expect(steroid.m.bonds.some(b => b.display?.bondStyle === "wedge" || b.display?.bondStyle === "hashed")).toBe(true);
     await expect(unguardedEngineCleanUp(steroid.d, steroid.m.id)).rejects.toThrow(/unknown bond order/);
     const skippedSteroid = await guardedEngineCleanUp(steroid.d, steroid.m.id);
-    expect(skippedSteroid.skipped).toEqual([{ objectId: steroid.m.id, reason: "unchecked", detail: QUERY_UNCHECKED }]);
+    expect(skippedSteroid.skipped).toEqual([{ objectId: steroid.m.id, reason: "unchecked", detail: queryUnchecked(steroid.m) }]);
     expect(skippedSteroid.document).toBe(steroid.d);
 
     // No reader at all: a readable fused alkene is kept as drawn, never laid out unchecked.

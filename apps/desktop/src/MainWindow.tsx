@@ -1867,12 +1867,14 @@ function interactive3dPostOpenPollingComplete(session: Engine3dWorkspaceSessionS
 let cachedOclAdapter: typeof import("@chemdraft/ocl-adapter") | undefined;
 // Clean Up's stereo reader (RDKit, as Copy As SMILES reads stereo), loaded the first time a Clean Up
 // needs it and never at startup. A failed load is retried by the next Clean Up.
-let cleanUpStereoReaderLoad: Promise<CleanUpStereoReader | undefined> | undefined;
-function cleanUpStereoReader(): Promise<CleanUpStereoReader | undefined> {
-  return cleanUpStereoReaderLoad ??= loadCleanUpStereoReader().then(reader => {
+let cleanUpStereoReaderLoad: Promise<{ reader: CleanUpStereoReader | undefined; loadError?: string }> | undefined;
+function cleanUpStereoReader() {
+  return cleanUpStereoReaderLoad ??= (async () => {
+    let loadError: string | undefined;
+    const reader = await loadCleanUpStereoReader(message => { loadError = message; });
     if (!reader) cleanUpStereoReaderLoad = undefined;
-    return reader;
-  });
+    return { reader, loadError };
+  })();
 }
 let spin3dRdkit: RdkitMinimalModule | undefined;
 const spin3dStereoReferences = new WeakMap<MoleculeObject, Spin3dStereoReference>();
@@ -1929,7 +1931,7 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
 
-const CURRENT_BUILD_STAMP = "11.25.15.40-opus";
+const CURRENT_BUILD_STAMP = "12.01.17.05-codex";
 
 const NUMERIC_ENTRY_DURING_DRAG_STATUS = "Finish the current drag, then enter a value";
 
@@ -5728,8 +5730,8 @@ export function MainWindow({
       const target = targetOnSelectedPage(id);
       return target?.type === "molecule" ? [target] : [];
     });
-    const cleanedStatus = (changed: boolean, warnings: readonly string[] = [], skipped: readonly CleanUpSkip[] = []) => {
-      const skip = cleanUpSkipStatus(skipped, targetMolecules);
+    const cleanedStatus = (changed: boolean, warnings: readonly string[] = [], skipped: readonly CleanUpSkip[] = [], loadError?: string) => {
+      const skip = cleanUpSkipStatus(skipped, targetMolecules, loadError);
       if (skip && !changed) return skip;
       return !changed && onlyDisconnectedAtoms
         ? "Nothing to clean up: the selected atoms aren't connected to each other. Select a bond or neighboring atoms."
@@ -5772,8 +5774,9 @@ export function MainWindow({
         // Selection, RDKit to verify every proposed layout before committing it.
         const ocl = engineTargetIds.length > 0 || partialSelections.length > 0
           ? cachedOclAdapter = await import("@chemdraft/ocl-adapter") : undefined;
+        const { reader, loadError } = await cleanUpStereoReader();
         const stereoGuard = {
-          stereoReader: await cleanUpStereoReader(),
+          stereoReader: reader,
           skipped: [] as CleanUpSkip[]
         };
         const warnings: string[] = [];
@@ -5841,7 +5844,7 @@ export function MainWindow({
               }
             }
           } : assertMembership);
-        setStatus(cleanedStatus(changed, warnings, stereoGuard.skipped));
+        setStatus(cleanedStatus(changed, warnings, stereoGuard.skipped, loadError));
       } catch (error) {
         reportCleanupFailure(error);
       }
