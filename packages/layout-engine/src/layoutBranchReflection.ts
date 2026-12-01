@@ -41,9 +41,11 @@ export function reflectLayoutBranch(points: readonly LayoutPoint[], branch: Layo
 
 /**
  * Every branch of a connected layout that can be reflected: for each bond outside any ring, the
- * side that is a tree (a ring stays put) and, between two chains, the smaller one. A bond for
- * which `fixedBond` is true is never a mirror line, and a side holding an atom for which
- * `fixedAtom` is true never moves. Sides of one atom are left out: reflecting them changes nothing.
+ * side that is a tree (a ring stays put) and, between two chains, the smaller one. A bond with a
+ * ring on both sides (two rings joined by one bridge bond) offers no branch: a branch is always a
+ * tree. A bond for which `fixedBond` is true is never a mirror line, and a side holding an atom
+ * for which `fixedAtom` is true never moves. Sides of one atom are left out: reflecting them
+ * changes nothing.
  */
 export function layoutReflectableBranches(
   atomCount: number,
@@ -71,7 +73,9 @@ export function layoutReflectableBranches(
     if (reach.has(from)) return; // a ring bond
     const other = new Set(Array.from({ length: atomCount }, (_, i) => i).filter(i => !reach.has(i)));
     const isTree = (side: ReadonlySet<number>) => bondsWithin(side) === side.size - 1;
-    const toSide = isTree(reach) && (!isTree(other) || reach.size <= other.size);
+    const reachIsTree = isTree(reach), otherIsTree = isTree(other);
+    if (!reachIsTree && !otherIsTree) return; // a ring on each side: nothing here is a branch
+    const toSide = reachIsTree && (!otherIsTree || reach.size <= other.size);
     const side = toSide ? reach : other;
     if (side.size < 2 || [...side].some(atom => options.fixedAtom?.(atom))) return;
     branches.push({ pivot: toSide ? from : to, hinge: toSide ? to : from, atoms: [...side] });
@@ -153,9 +157,11 @@ export const LAYOUT_UNTANGLE_CONTACT_WEIGHT = 1000;
 export const LAYOUT_UNTANGLE_MAX_PASSES = 24;
 /** Candidate reflections scored in one search, across all its passes. */
 export const LAYOUT_UNTANGLE_MAX_EVALUATIONS = 8192;
-/** Atom and bond pairs one search may test, across all its passes (re-counts and label planning
- *  included, at their pair-test cost): a few hundred milliseconds at most, reached only by large
- *  layouts or ones with almost every atom piled on a few points. */
+/** Atom and bond pairs one search may test, across all its passes (the first scan, re-counts and
+ *  label planning included, at their pair-test cost): a few hundred milliseconds at most, reached
+ *  only by large layouts or ones with almost every atom piled on a few points. Each piece of work
+ *  is charged before it runs, and work the budget cannot cover is not started, so a search never
+ *  tests more pairs than this; with a budget of 0 it does no pair work at all. */
 export const LAYOUT_UNTANGLE_MAX_PAIR_TESTS = 2_000_000;
 /** Planning one atom label costs about this many pair tests. */
 const LABEL_PLAN_PAIR_TESTS = 256;
@@ -163,12 +169,33 @@ const LABEL_PLAN_PAIR_TESTS = 256;
 export interface LayoutUntangleOptions {
   /** The label boxes of `atoms` with the layout at `points`. Omitted, labels are not scored. */
   labelBoxes?: (points: readonly LayoutPoint[], atoms: readonly number[]) => readonly LayoutLabelBox[];
+  /** Receives the label boxes of the layout the search returns, planned for every atom, whenever
+   *  the search planned them (so a caller can measure that layout without planning them again). */
+  onLabelBoxes?: (boxes: readonly LayoutLabelBox[]) => void;
   maxPasses?: number;
   maxEvaluations?: number;
   maxPairTests?: number;
 }
 
 const score = (defects: LayoutDefects) => (defects.contacts + defects.labels) * LAYOUT_UNTANGLE_CONTACT_WEIGHT + defects.crossings;
+
+/** Thrown by a budget charge the remaining budget cannot cover, before the work it pays for. */
+class PairBudgetExhausted extends Error {}
+
+/** A pair-test budget. `spend` takes the cost of work about to run, or throws when it cannot. */
+interface PairBudget {
+  spend: (cost: number) => void;
+}
+
+function pairBudget(total: number): PairBudget {
+  let remaining = Math.max(0, total);
+  return {
+    spend(cost: number) {
+      if (cost > remaining) throw new PairBudgetExhausted("Layout untangling pair budget exhausted.");
+      remaining -= cost;
+    }
+  };
+}
 
 /**
  * Reflect branches until no reflection removes a defect: each pass scores every branch and keeps
@@ -179,7 +206,9 @@ const score = (defects: LayoutDefects) => (defects.contacts + defects.labels) * 
  * A reflection moves one branch, so a trial re-scores only the pairs that involve it (atoms and
  * bonds near the moved ones, found through a spatial grid), and re-plans only the labels whose
  * bonds it turns. The search stops after `maxPasses` passes, `maxEvaluations` trials or
- * `maxPairTests` atom and bond pairs tested, keeping the best layout found so far.
+ * `maxPairTests` atom and bond pairs tested, keeping the best layout found so far. The pair budget
+ * is charged before each piece of work (the first label plan and scan, each pair a trial tests,
+ * each re-plan and each re-count), so it is never overrun: work it cannot pay for is not started.
  */
 export function untangleLayoutBranches(
   points: readonly LayoutPoint[],
@@ -189,20 +218,36 @@ export function untangleLayoutBranches(
   options: LayoutUntangleOptions = {}
 ): readonly LayoutPoint[] {
   if (!(reference > 0) || branches.length === 0) return points;
-  const allAtoms = points.map((_, i) => i);
-  let boxes: readonly LayoutLabelBox[] = options.labelBoxes ? options.labelBoxes(points, allAtoms) : [];
-  const scoresLabels = options.labelBoxes !== undefined && boxes.length > 0;
-  const work = { pairTests: options.maxPairTests ?? LAYOUT_UNTANGLE_MAX_PAIR_TESTS };
+  const budget = pairBudget(options.maxPairTests ?? LAYOUT_UNTANGLE_MAX_PAIR_TESTS);
   // The label evaluator reports each step of its scans.
-  const tick = () => { work.pairTests--; };
+  const tick = () => budget.spend(1);
   const n = points.length, b = bonds.length;
+  let boxes: readonly LayoutLabelBox[] = [];
+  let planned = false, scoresLabels = false;
+  let current: readonly LayoutPoint[] = points;
   const full = (at: readonly LayoutPoint[], labels: readonly LayoutLabelBox[]) => {
-    work.pairTests -= (n * (n - 1) + b * (b - 1)) / 2 + n * b; // every atom and bond pair
+    budget.spend((n * (n - 1) + b * (b - 1)) / 2 + n * b); // every atom and bond pair
     return measureLayout(at, bonds, reference, scoresLabels ? labels : undefined, tick);
   };
-  let current: readonly LayoutPoint[] = points;
-  let { defects, touched } = full(current, boxes);
-  if (score(defects) === 0) return points;
+  const finish = () => {
+    if (planned) options.onLabelBoxes?.(boxes);
+    return current;
+  };
+  let defects: LayoutDefects, touched: ReadonlySet<number>;
+  try {
+    if (options.labelBoxes) {
+      budget.spend(n * LABEL_PLAN_PAIR_TESTS);
+      boxes = options.labelBoxes(points, points.map((_, i) => i));
+      planned = true;
+      scoresLabels = boxes.length > 0;
+    }
+    ({ defects, touched } = full(current, boxes));
+  } catch (error) {
+    if (!(error instanceof PairBudgetExhausted)) throw error;
+    // Too large to plan or measure within the budget: leave the layout as it is.
+    return finish();
+  }
+  if (score(defects) === 0) return finish();
 
   const neighbors = points.map(() => [] as number[]);
   bonds.forEach(({ from, to }) => { neighbors[from]!.push(to); neighbors[to]!.push(from); });
@@ -217,43 +262,58 @@ export function untangleLayoutBranches(
   const maxPasses = options.maxPasses ?? LAYOUT_UNTANGLE_MAX_PASSES;
   let evaluations = options.maxEvaluations ?? LAYOUT_UNTANGLE_MAX_EVALUATIONS;
 
-  for (let pass = 0; pass < maxPasses && score(defects) > 0 && evaluations > 0 && work.pairTests > 0; pass++) {
+  for (let pass = 0; pass < maxPasses && score(defects) > 0 && evaluations > 0; pass++) {
     const atomGrid = new LayoutSpatialGrid(reference), bondGrid = new LayoutSpatialGrid(reference);
     current.forEach((point, i) => atomGrid.add(i, point));
     bonds.forEach(({ from, to }, i) => bondGrid.add(i, current[from]!, current[to]!));
     let best: { points: LayoutPoint[]; boxes: readonly LayoutLabelBox[]; defects: LayoutDefects } | undefined;
-    for (const trial of trials) {
-      // A reflection can only remove a defect that touches what it moves or relabels.
-      if (!trial.relabeled.some(atom => touched.has(atom))) continue;
-      if (evaluations-- <= 0 || work.pairTests <= 0) break;
-      const candidate = reflectLayoutBranch(current, trial.branch);
-      const before = defectsTouching(current, bonds, reference, trial, atomGrid, bondGrid, work);
-      const after = defectsTouching(candidate, bonds, reference, trial, atomGrid, bondGrid, work);
-      const geometric = {
-        contacts: defects.contacts - before.contacts + after.contacts,
-        crossings: defects.crossings - before.crossings + after.crossings,
-        labels: 0
-      };
-      const bar = score(best?.defects ?? defects);
-      // Labels only ever add to the score, so a trial already no better without them is done.
-      if (score(geometric) >= bar) continue;
-      let candidateBoxes = boxes;
-      if (scoresLabels) {
-        const relabeled = new Set(trial.relabeled);
-        candidateBoxes = [...boxes.filter(box => !relabeled.has(box.atom)), ...options.labelBoxes!(candidate, trial.relabeled)];
-        work.pairTests -= trial.relabeled.length * LABEL_PLAN_PAIR_TESTS;
-        const labels = prepareLayoutLabelEvaluator(candidate, bonds, candidateBoxes, reference, new Set(), tick)();
-        geometric.labels = labels.labelLabelOverlaps.length + labels.labelBondOverlaps.length;
+    let exhausted = false;
+    try {
+      for (const trial of trials) {
+        // A reflection can only remove a defect that touches what it moves or relabels.
+        if (!trial.relabeled.some(atom => touched.has(atom))) continue;
+        if (evaluations-- <= 0) break;
+        const candidate = reflectLayoutBranch(current, trial.branch);
+        const before = defectsTouching(current, bonds, reference, trial, atomGrid, bondGrid, budget);
+        const after = defectsTouching(candidate, bonds, reference, trial, atomGrid, bondGrid, budget);
+        const geometric = {
+          contacts: defects.contacts - before.contacts + after.contacts,
+          crossings: defects.crossings - before.crossings + after.crossings,
+          labels: 0
+        };
+        const bar = score(best?.defects ?? defects);
+        // Labels only ever add to the score, so a trial already no better without them is done.
+        if (score(geometric) >= bar) continue;
+        let candidateBoxes = boxes;
+        if (scoresLabels) {
+          const relabeled = new Set(trial.relabeled);
+          budget.spend(trial.relabeled.length * LABEL_PLAN_PAIR_TESTS);
+          candidateBoxes = [...boxes.filter(box => !relabeled.has(box.atom)), ...options.labelBoxes!(candidate, trial.relabeled)];
+          const labels = prepareLayoutLabelEvaluator(candidate, bonds, candidateBoxes, reference, new Set(), tick)();
+          geometric.labels = labels.labelLabelOverlaps.length + labels.labelBondOverlaps.length;
+        }
+        if (score(geometric) < bar) best = { points: candidate, boxes: candidateBoxes, defects: geometric };
       }
-      if (score(geometric) < bar) best = { points: candidate, boxes: candidateBoxes, defects: geometric };
+    } catch (error) {
+      if (!(error instanceof PairBudgetExhausted)) throw error;
+      exhausted = true;
     }
-    if (!best) break;
-    current = best.points;
-    boxes = best.boxes;
+    // A trial's score is exact (the pairs it leaves out are the same before and after it), so
+    // the best one found is kept even when the budget ran out partway through the pass.
+    if (best) {
+      current = best.points;
+      boxes = best.boxes;
+    }
+    if (!best || exhausted) break;
     // Re-count from scratch once per pass, so the incremental tallies can never drift.
-    ({ defects, touched } = full(current, boxes));
+    try {
+      ({ defects, touched } = full(current, boxes));
+    } catch (error) {
+      if (!(error instanceof PairBudgetExhausted)) throw error;
+      break;
+    }
   }
-  return current;
+  return finish();
 }
 
 /**
@@ -261,7 +321,7 @@ export function untangleLayoutBranches(
  * layout at `points`. Pairs of unmoved atoms and bonds are the same before and after the trial,
  * so the difference of two such counts is the difference of the full counts. `atomGrid` and
  * `bondGrid` index the layout before the trial; only their unmoved entries are read. Every pair
- * looked at is taken off `work.pairTests`.
+ * looked at is charged to `budget` before it is tested.
  */
 function defectsTouching(
   points: readonly LayoutPoint[],
@@ -270,7 +330,7 @@ function defectsTouching(
   trial: { moved: ReadonlySet<number>; movingBonds: readonly number[]; movingBondSet: ReadonlySet<number> },
   atomGrid: LayoutSpatialGrid,
   bondGrid: LayoutSpatialGrid,
-  work: { pairTests: number }
+  budget: PairBudget
 ): { contacts: number; crossings: number } {
   const { moved, movingBonds, movingBondSet } = trial;
   const movedGrid = new LayoutSpatialGrid(reference), movingGrid = new LayoutSpatialGrid(reference);
@@ -278,17 +338,17 @@ function defectsTouching(
   for (const bond of movingBonds) movingGrid.add(bond, points[bonds[bond]!.from]!, points[bonds[bond]!.to]!);
   const atomRadius = 0.5 * reference, bondRadius = 0.25 * reference, touch = 1e-9 * reference;
   const atomsMeet = (i: number, j: number) => {
-    work.pairTests--;
+    budget.spend(1);
     return atomPairOverlaps(Math.hypot(points[i]!.x - points[j]!.x, points[i]!.y - points[j]!.y) / reference, 1);
   };
   const atomOnBond = (atom: number, bond: number) => {
-    work.pairTests--;
+    budget.spend(1);
     const { from, to } = bonds[bond]!;
     return atom !== from && atom !== to && atomNearBond(points[atom]!, points[from]!, points[to]!, reference);
   };
   let contacts = 0, crossings = 0;
   const bondsMeet = (a: number, b: number) => {
-    work.pairTests--;
+    budget.spend(1);
     const overlap = bondPairOverlap(points[bonds[a]!.from]!, points[bonds[a]!.to]!, points[bonds[b]!.from]!, points[bonds[b]!.to]!, reference);
     if (overlap === "collinear") contacts++;
     else if (overlap === "crossing") crossings++;

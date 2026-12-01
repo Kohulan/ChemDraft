@@ -17,11 +17,12 @@ import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifier
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import * as w from "./documentWorkflow";
 import { PRESERVE_CHEMISTRY, policyChemistryRefusals } from "./commitChemistryGuard";
-import { cleanUpStereoSkipStatus, type CleanUpSkip } from "./cleanUpStereoGuard";
+import { cleanUpSkipStatus, loadCleanUpStereoReader, type CleanUpSkip, type CleanUpStereoReader } from "./cleanUpStereoGuard";
 import { quatFromAxisAngle, quatToViewMatrix } from "./interaction/rotation3d";
 
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
-beforeAll(async () => { installRealRdkitModuleLoader(); await ocl.ensureOclResources(); });
+let reader: CleanUpStereoReader;
+beforeAll(async () => { installRealRdkitModuleLoader(); await ocl.ensureOclResources(); reader = (await loadCleanUpStereoReader())!; });
 afterAll(() => resetRdkitForTesting());
 
 const ASPIRIN_CARBOXYLATE = "CC(=O)Oc1ccccc1C(=O)[O-]";
@@ -49,14 +50,14 @@ async function written(m: MoleculeObject): Promise<string> {
   return `${await moleculeSmiles(m, 0, [] as never, computeStructureIdentifiers)} ${nativeSingleBondGraphMetadata(m.atoms, m.bonds).formula}`;
 }
 /** Clean Up 2D with the stereo guard, as MainWindow runs it. */
-function guardedCleanUp(d: ChemDraftDocument, id: string | readonly string[]) {
+async function guardedCleanUp(d: ChemDraftDocument, id: string | readonly string[]) {
   const skipped: CleanUpSkip[] = [];
-  return { document: w.cleanUpNativeMolecules2d(d, typeof id === "string" ? [id] : id, { stereoEngine: ocl, skipped }), skipped };
+  return { document: await w.cleanUpNativeMolecules2dGuarded(d, typeof id === "string" ? [id] : id, { stereoReader: reader, skipped }), skipped };
 }
-/** The status line MainWindow shows after a Clean Up (its `cleanedStatus`). */
-function shownStatus(d: ChemDraftDocument, ids: readonly string[], changed: boolean, skipped: readonly CleanUpSkip[]): string {
-  const skip = cleanUpStereoSkipStatus(skipped);
-  return skip && !changed ? skip : w.cleanUpStructureStatus(d, ids, changed, skip ? [skip] : []);
+/** The status line MainWindow shows after a Clean Up of `ids` drawn as in `drawn` (its `cleanedStatus`). */
+function shownStatus(drawn: ChemDraftDocument, after: ChemDraftDocument, ids: readonly string[], changed: boolean, skipped: readonly CleanUpSkip[]): string {
+  const skip = cleanUpSkipStatus(skipped, ids.map(id => byId(drawn, id)));
+  return skip && !changed ? skip : w.cleanUpStructureStatus(after, ids, changed, skip ? [skip] : []);
 }
 function geometry(m: MoleculeObject) {
   const index = new Map(m.atoms.map((atom, i) => [atom.id, i]));
@@ -105,7 +106,7 @@ describe("Clean Up 2D after a Spin 3D flatten leaves no overlapping atoms", () =
       expect(views.length).toBeGreaterThanOrEqual(8);
       for (const { k, flat } of views) {
         expect(await written(byId(flat, m.id)), `view ${k} flatten`).toBe(before);
-        const { document, skipped } = guardedCleanUp(flat, m.id);
+        const { document, skipped } = await guardedCleanUp(flat, m.id);
         expect(skipped, `view ${k}`).toEqual([]);
         expect(document, `view ${k} was cleaned`).not.toBe(flat);
         const after = byId(committed(flat, document), m.id);
@@ -123,9 +124,9 @@ describe("Clean Up 2D after a Spin 3D flatten leaves no overlapping atoms", () =
     for (const { k, flat } of views) {
       // The layout itself, before the stereo guard decides whether to keep it.
       expectNoOverlaps(byId(w.cleanUpNativeMolecules2d(flat, [m.id]), m.id), `view ${k} layout`);
-      const { document, skipped } = guardedCleanUp(flat, m.id);
+      const { document, skipped } = await guardedCleanUp(flat, m.id);
       if (skipped.length) {
-        expect(skipped, `view ${k}`).toEqual([{ objectId: m.id, reason: "changed" }]);
+        expect(skipped, `view ${k}`).toEqual([{ objectId: m.id, reason: "changed", detail: expect.stringMatching(/^it would /) }]);
         expect(document).toBe(flat);
       } else {
         expectNoOverlaps(byId(document, m.id), `view ${k}`);
@@ -151,23 +152,24 @@ describe("crowded ortho groups never come out overlapping", () => {
       for (const [label, drawing] of [["pasted", d], ["nudged", scuffed(d, m.id)], ...views.map(v => [`view ${v.k}`, v.flat] as const)] as const) {
         const unguarded = w.cleanUpNativeMolecules2d(drawing, [m.id]);
         if (unguarded !== drawing) expectNoOverlaps(byId(unguarded, m.id), `${smiles} ${label} unguarded`);
-        const { document } = guardedCleanUp(drawing, m.id);
+        const { document } = await guardedCleanUp(drawing, m.id);
         if (document !== drawing) expectNoOverlaps(byId(document, m.id), `${smiles} ${label}`);
         expect(await written(byId(committed(drawing, document), m.id)), `${smiles} ${label}`).toBe(before);
       }
     }, 120000);
   }
 
-  const KEPT_DI_TERT_BUTYL = "Clean Up left C14H22 unchanged: tidying it would have put atoms on top of each other or on bonds.";
+  const CONTACTS = "tidying it would have put atoms on top of each other or on bonds";
+  const KEPT_DI_TERT_BUTYL = `Clean Up left C14H22 unchanged: ${CONTACTS}.`;
 
   it("keeps nudged 1,2-di-tert-butylbenzene as drawn and says why", async () => {
     const { d: pasted, m } = await drawn("CC(C)(C)c1ccccc1C(C)(C)C");
     const d = scuffed(pasted, m.id);
-    const { document, skipped } = guardedCleanUp(d, m.id);
+    const { document, skipped } = await guardedCleanUp(d, m.id);
     // The refusal is recorded while laying out; the status does not run the layout again.
-    expect(skipped).toEqual([{ objectId: m.id, reason: "layout", message: KEPT_DI_TERT_BUTYL }]);
+    expect(skipped).toEqual([{ objectId: m.id, reason: "layout", detail: CONTACTS }]);
     expect(document).toBe(d);
-    expect(shownStatus(document, [m.id], false, skipped)).toBe(KEPT_DI_TERT_BUTYL);
+    expect(shownStatus(d, document, [m.id], false, skipped)).toBe(KEPT_DI_TERT_BUTYL);
     // An ordinary molecule that is already clean still says so.
     const benzoic = await drawn("OC(=O)c1ccccc1");
     const tidy = w.cleanUpNativeMolecules2d(benzoic.d, [benzoic.m.id]);
@@ -182,11 +184,11 @@ describe("crowded ortho groups never come out overlapping", () => {
     const ethanol = await drawn("CCO", tBu.d, { x: 600, y: 300 });
     const d = scuffed(scuffed(ethanol.d, tBu.m.id), ethanol.m.id);
     const ids = [tBu.m.id, ethanol.m.id];
-    const { document, skipped } = guardedCleanUp(d, ids);
+    const { document, skipped } = await guardedCleanUp(d, ids);
     expect(byId(document, tBu.m.id).atoms).toEqual(byId(d, tBu.m.id).atoms);
     expect(byId(document, ethanol.m.id).atoms).not.toEqual(byId(d, ethanol.m.id).atoms);
-    expect(skipped).toEqual([{ objectId: tBu.m.id, reason: "layout", message: KEPT_DI_TERT_BUTYL }]);
-    expect(shownStatus(document, ids, true, skipped)).toBe(`Cleaned up selected structures — ${KEPT_DI_TERT_BUTYL}`);
+    expect(skipped).toEqual([{ objectId: tBu.m.id, reason: "layout", detail: CONTACTS }]);
+    expect(shownStatus(d, document, ids, true, skipped)).toBe(`Cleaned up selected structures — ${KEPT_DI_TERT_BUTYL}`);
   }, 60000);
 });
 
@@ -198,7 +200,7 @@ describe("Clean Up keeps atom labels apart", () => {
   it("CC(C)(O)c1ccccc1C(=O)O cleans with no label collisions and its chemistry unchanged", async () => {
     const { d, m } = await drawn("CC(C)(O)c1ccccc1C(=O)O");
     expect(geometry(m).labelCollisions).toEqual([]);
-    const { document, skipped } = guardedCleanUp(d, m.id);
+    const { document, skipped } = await guardedCleanUp(d, m.id);
     expect(skipped).toEqual([]);
     expect(document).not.toBe(d);
     const after = byId(committed(d, document), m.id);
@@ -218,7 +220,7 @@ describe("a straight 120-carbon chain", () => {
       ? { ...o, atoms: o.atoms.map((a, i) => ({ ...a, x: 100 + 26 * i, y: 300 })) } : o) })) };
     const m = byId(d, pasted.m.id);
     const started = performance.now();
-    const { document, skipped } = guardedCleanUp(d, m.id);
+    const { document, skipped } = await guardedCleanUp(d, m.id);
     const elapsed = performance.now() - started;
     expect(skipped).toEqual([]);
     expect(document).not.toBe(d);
@@ -234,8 +236,45 @@ describe("a straight 120-carbon chain", () => {
       expect(Math.min(angle, 360 - angle), `bond angle at ${q!.id}`).toBeCloseTo(120, 1);
     }
     const statusStarted = performance.now();
-    expect(shownStatus(document, [m.id], true, skipped)).toBe("Cleaned up selected structure");
+    expect(shownStatus(d, document, [m.id], true, skipped)).toBe("Cleaned up selected structure");
     expect(performance.now() - statusStarted).toBeLessThan(250);
+  }, 60000);
+});
+
+// The untangling search has a size limit. A chain whose first layout curls its end onto itself
+// needs that search; under the limit Clean Up untangles and cleans it, and one atom over the limit
+// it keeps the drawing and says the limit is why, instead of blaming contacts alone.
+describe("the untangling size limit", () => {
+  /** A straight chain of `n` carbons whose last six bonds turn the same way (a curled end). */
+  async function curledChain(n: number) {
+    const pasted = await drawn("CC");
+    const template = pasted.m;
+    let x = 100, y = 300, angle = 0;
+    const atoms = Array.from({ length: n }, (_, i) => {
+      const atom = { ...template.atoms[0]!, id: `c${i}`, x, y };
+      if (i >= n - 6) angle += Math.PI / 3;
+      x += 26 * Math.cos(angle); y += 26 * Math.sin(angle);
+      return atom;
+    });
+    const bonds = Array.from({ length: n - 1 }, (_, i) => ({ ...template.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}` }));
+    const d = { ...pasted.d, pages: pasted.d.pages.map(page => ({ ...page, objects: page.objects.map(o => o.type === "molecule" && o.id === template.id
+      ? { ...o, atoms, bonds } : o) })) };
+    return { d, id: template.id };
+  }
+
+  it("cleans a 400-atom chain with a curled end, and keeps a 401-atom one naming the limit", async () => {
+    const under = await curledChain(400);
+    const cleaned = await guardedCleanUp(under.d, under.id);
+    expect(cleaned.skipped).toEqual([]);
+    expect(cleaned.document).not.toBe(under.d);
+    expect(geometry(byId(cleaned.document, under.id)).nearest).toBeGreaterThanOrEqual(ATOM_OVERLAP_DISTANCE_IN_BOND_LENGTHS * geometry(byId(cleaned.document, under.id)).bondLength);
+
+    const over = await curledChain(401);
+    const kept = await guardedCleanUp(over.d, over.id);
+    expect(kept.document).toBe(over.d);
+    const detail = "it has more than 400 atoms in one piece, too many for Clean Up to untangle, and tidying it would have put atoms on top of each other or on bonds";
+    expect(kept.skipped).toEqual([{ objectId: over.id, reason: "layout", detail }]);
+    expect(shownStatus(over.d, kept.document, [over.id], false, kept.skipped)).toBe(`Clean Up left C401H804 unchanged: ${detail}.`);
   }, 60000);
 });
 
@@ -278,7 +317,7 @@ describe("ordinary molecules still clean up", () => {
     for (const smiles of ORDINARY) {
       const pasted = await drawn(smiles);
       const d = scuffed(pasted.d, pasted.m.id);
-      const { document, skipped } = guardedCleanUp(d, pasted.m.id);
+      const { document, skipped } = await guardedCleanUp(d, pasted.m.id);
       const after = byId(committed(d, document), pasted.m.id);
       printed[smiles] = coordinates(after);
       results.push({ smiles, before: pasted.m, after, skipped });

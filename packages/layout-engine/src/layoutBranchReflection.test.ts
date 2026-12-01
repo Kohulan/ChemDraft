@@ -69,6 +69,16 @@ describe("layoutReflectableBranches", () => {
     expect(layoutReflectableBranches(7, bonds, { fixedBond: bond => bond === 4 }).map(b => b.pivot)).toEqual([4]);
     expect(layoutReflectableBranches(7, bonds, { fixedAtom: atom => atom === 6 })).toEqual([]);
   });
+
+  it("offers no branch across a bridge with a ring on each side", () => {
+    // Triangles 0-1-2 and 3-4-5 joined by the bridge 2-3: neither side of it is a tree.
+    const bonds: LayoutBond[] = [{ from: 0, to: 1 }, { from: 1, to: 2 }, { from: 2, to: 0 },
+      { from: 3, to: 4 }, { from: 4, to: 5 }, { from: 5, to: 3 }, { from: 2, to: 3 }];
+    expect(layoutReflectableBranches(6, bonds)).toEqual([]);
+    // With a chain on the second triangle, only the chain is offered.
+    const tailed = [...bonds, { from: 5, to: 6 }, { from: 6, to: 7 }];
+    expect(layoutReflectableBranches(8, tailed).map(b => [b.pivot, b.hinge, [...b.atoms].sort()])).toEqual([[5, 6, [6, 7]]]);
+  });
 });
 
 describe("bondPairOverlap and countLayoutDefects", () => {
@@ -160,6 +170,42 @@ describe("untangleLayoutBranches", () => {
       }
       expect(untangleLayoutBranches(points, bonds, 1, branches, { maxPasses: 1 }), `sample ${sample}`).toEqual(expected);
     }
+  });
+
+  it("does no pair work at all with a budget of 0, and never starts work the budget cannot cover", () => {
+    const points = turningChain(7, () => 60);
+    const bonds = chainBonds(7);
+    const branches = layoutReflectableBranches(7, bonds);
+    let planned = 0;
+    const labelBoxes = (at: readonly LayoutPoint[], atoms: readonly number[]) => {
+      planned += atoms.length;
+      return atoms.map(atom => ({ atom, x: at[atom]!.x - 0.1, y: at[atom]!.y - 0.1, width: 0.2, height: 0.2 }));
+    };
+    expect(untangleLayoutBranches(points, bonds, 1, branches, { maxPairTests: 0, labelBoxes })).toBe(points);
+    expect(planned).toBe(0);
+    // The first scan of every atom and bond pair costs (7·6 + 6·5) / 2 + 7·6 = 78 pair tests.
+    const scan = 78;
+    expect(untangleLayoutBranches(points, bonds, 1, branches, { maxPairTests: scan - 1 })).toBe(points);
+    // Enough for the scan and one pair test more: the first trial stops at its second pair, so
+    // no reflection is scored and the layout comes back as it was (1.2.4 round 2 let a started
+    // trial run to its end past the budget, and took its reflection).
+    expect(untangleLayoutBranches(points, bonds, 1, branches, { maxPairTests: scan + 1 })).toBe(points);
+    expect(untangleLayoutBranches(points, bonds, 1, branches)).not.toBe(points);
+    // The label plan is charged before it is made: a budget short of it plans nothing.
+    planned = 0;
+    expect(untangleLayoutBranches(points, bonds, 1, branches, { maxPairTests: 7 * 256 - 1, labelBoxes })).toBe(points);
+    expect(planned).toBe(0);
+  });
+
+  it("hands back the label boxes of the layout it returns", () => {
+    const points = turningChain(7, () => 60);
+    const bonds = chainBonds(7);
+    const labelBoxes = (at: readonly LayoutPoint[], atoms: readonly number[]) =>
+      atoms.map(atom => ({ atom, x: at[atom]!.x - 0.1, y: at[atom]!.y - 0.1, width: 0.2, height: 0.2 }));
+    let reported: readonly LayoutLabelBox[] | undefined;
+    const untangled = untangleLayoutBranches(points, bonds, 1, layoutReflectableBranches(7, bonds), { labelBoxes, onLabelBoxes: boxes => { reported = boxes; } });
+    expect(untangled).not.toBe(points);
+    expect([...reported!].sort((a, b) => a.atom - b.atom)).toEqual(labelBoxes(untangled, [0, 1, 2, 3, 4, 5, 6]));
   });
 
   it("stays bounded on a 120-atom chain coiled onto itself", () => {
