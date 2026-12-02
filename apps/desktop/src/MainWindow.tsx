@@ -1132,42 +1132,28 @@ import {
   type AgentResolvedPoint,
   type AgentSnapshot
 } from "./agentBridge";
+import type {
+  ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
+  WebKitGestureEvent
+} from "./documentWindow/types/canvasTypes";
+import type {
+  BondDepthCommandId, BondDepthContext, BondDepthMenuCrossing, ContextMenuSelection, LayerCommandSelectionResult,
+  NativeMoleculeRingSelectionItem, NativeMoleculeRingSelectionPart, NativeMoleculeRingSetSelectionPart,
+  NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart, ObjectContextMenuState,
+  SelectionLassoState, SelectionMarqueeState, ToolbarStyleTargetSnapshot
+} from "./documentWindow/types/selectionTypes";
+
+// Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
+export type {
+  BondDepthCommandId, BondDepthContext, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart, NativeMoleculeSelectionDragIntent,
+  NativeMoleculeSelectionPart
+};
 
 // Re-exported so existing tests can keep importing it from "./MainWindow" while the
 // implementation lives in the pure, separately-tested interaction layer.
 export { nativeMoleculeCanvasHoverTarget };
 
 type PaletteMode = "floating" | "hidden";
-type PalettePosition = { x: number; y: number };
-type ClientPoint = { x: number; y: number };
-/** What the inline text editor knows about a change besides the new text. */
-type NativeTextEditorChange = {
-  /** The collapsed caret once the change landed; undefined while a range stays selected. */
-  caret?: number;
-  /** The browser's InputEvent.inputType ("insertText", "historyUndo", ...), when it has one. */
-  inputType?: string;
-};
-type ObjectPointerEvent = PointerEvent<Element>;
-type ObjectMouseEvent = ReactMouseEvent<Element>;
-type PaletteDragState = {
-  toolsetId: string;
-  pointerId: number;
-  originX: number;
-  originY: number;
-  startX: number;
-  startY: number;
-};
-type WebKitGestureEvent = Event & {
-  clientX?: number;
-  clientY?: number;
-  scale?: number;
-};
-type RulerFrame = {
-  horizontalScrollPx: number;
-  verticalScrollPx: number;
-  width: number;
-  height: number;
-};
 type HoveredNativeAtom = {
   objectId: string;
   atomId: string;
@@ -1582,17 +1568,6 @@ type OpenDocumentContentsOptions = {
    */
   onStatus?: (status: string) => void;
 };
-export type NativeMoleculeSelectionPart =
-  | { objectId: string; kind: "atom"; atomId: string }
-  | { objectId: string; kind: "bond"; bondId: string }
-  | { objectId: string; kind: "ring"; ringKey: string; atomIds: readonly string[]; bondIds: readonly string[] }
-  | { objectId: string; kind: "rings"; rings: readonly NativeMoleculeRingSelectionItem[] }
-  | { objectId: string; kind: "parts"; atomIds: readonly string[]; bondIds: readonly string[] };
-type NativeMoleculeRingSelectionItem = { ringKey: string; atomIds: readonly string[]; bondIds: readonly string[] };
-type NativeMoleculeTransformableSelectionPart = Exclude<NativeMoleculeSelectionPart, { kind: "ring" | "rings" }>;
-export type NativeMoleculeRingSelectionPart = Extract<NativeMoleculeSelectionPart, { kind: "ring" }>;
-type NativeMoleculeRingSetSelectionPart = Extract<NativeMoleculeSelectionPart, { kind: "rings" }>;
-type ToolbarStyleTargetSnapshot = ToolbarColorSelection;
 type NativePartDragState = {
   pointerId: number;
   objectId: string;
@@ -1602,10 +1577,6 @@ type NativePartDragState = {
   latestPoint: ClientPoint;
   dragging: boolean;
 };
-export type NativeMoleculeSelectionDragIntent =
-  | { kind: "whole-object" }
-  | { kind: "native-part"; target: NativeMoleculeTransformableSelectionPart }
-  | { kind: "none" };
 type AtomLabelEditState = AtomLabelDraftState & {
   beforeAtom: MoleculeAtom;
   beforeMolecule: MoleculeObject;
@@ -1724,46 +1695,6 @@ function finishedAtomLabelDraft(current: ChemDraftDocument, state: AtomLabelEdit
 /** A native palette/popover deactivates the document; that blur does not finish an inline edit. */
 function inlineEditorBlurEndsEdit(editor: HTMLElement): boolean {
   return editor.ownerDocument.hasFocus();
-}
-type SelectionMarqueeState = {
-  pointerId: number;
-  startNativeSelections: NativeMoleculeSelectionPart[];
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-type SelectionLassoState = {
-  pointerId: number;
-  startNativeSelections: NativeMoleculeSelectionPart[];
-  startPoint: ClientPoint;
-  points: ClientPoint[];
-  latestPoint: ClientPoint;
-  subtracting: boolean;
-  dragging: boolean;
-};
-type ObjectContextMenuState = {
-  objectId: string;
-  targetKind: "object" | NativeMoleculeSelectionPart["kind"];
-  bondDepthContext?: BondDepthContext;
-  /** Present when the right-clicked scope carries (or has dismissed) valence warnings. */
-  atomWarning?: { scope: readonly NativeWarningSuppressionScope[]; suppressed: boolean; count: number; problemCommandId?: string };
-  loadStereoReadout?: () => Promise<string | undefined>;
-  x: number;
-  y: number;
-};
-type ContextMenuSelection = { objectId: string; part?: NativeMoleculeSelectionPart };
-type BondDepthMenuCrossing = Pick<ResolvedBondCrossing, "key" | "bonds" | "front" | "back" | "hasOverride">;
-export type BondDepthCommandId = "bondDepth.bringInFront" | "bondDepth.sendBehind" | "bondDepth.useDefault";
-export interface BondDepthContext {
-  targetBondRefs: BondRef[];
-  relevantCrossings: BondDepthMenuCrossing[];
-  hasOverrides: boolean;
-}
-export interface LayerCommandSelectionResult {
-  document: ChemDraftDocument;
-  placement?: ObjectReorderPlacement;
-  bondDepthCommandId?: BondDepthCommandId;
-  bondDepthContext?: BondDepthContext;
 }
 type ImportedPageFitPromptState = ImportedPageFitRecommendation & {
   displayName: string;
