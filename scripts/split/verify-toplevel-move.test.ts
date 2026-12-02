@@ -533,6 +533,13 @@ describe("verify-toplevel-move: outside import attributes", () => {
       expect(move(before, after).errors).toContain(`${leafFile}: import attributes changed for data from apps/desktop/src/x.json`);
     }
   );
+
+  it.each([withJson, assertJson])("rejects %s on an import between split sources", attributes => {
+    const head = edit(goodTree(), GLYPHS, 'from "../types/geometry";', `from "../types/geometry"${attributes};`);
+    expect(verify(baseTree(), head).errors).toEqual([
+      `${GLYPHS}: import attributes on split import "../types/geometry"`
+    ]);
+  });
 });
 
 describe("verify-toplevel-move: generator marker and import pruning", () => {
@@ -625,6 +632,14 @@ describe("verify-toplevel-move: generator marker and import pruning", () => {
     const base = withFile(main(leafImport), leafFile, join(leaf));
     const head = withFile(main(), leafFile, join(leaf));
     expect(verify(base, head).errors).toEqual([]);
+  });
+
+  it("rejects attributes on an earlier split import even when it is pruned", () => {
+    const base = withFile(main(leafImport.replace(";", ' with { type: "json" };')), leafFile, join(leaf));
+    const head = withFile(main(), leafFile, join(leaf));
+    expect(verify(base, head).errors).toEqual([
+      `${MAIN}: import attributes on split import "./documentWindow/leaf"`
+    ]);
   });
 
   it("accepts deleting an empty import when a transitive import preserves the module's effects", () => {
@@ -814,6 +829,7 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
     ["a template substitution", "`value: ${1}`"],
     ["a tagged template", "String.raw`value`"],
     ["a nested read inside a type assertion", "([{ value: source }] as const) satisfies object"],
+    ["a computed string-literal key", '{ ["value"]: 1 }'],
     ["a computed key", "{ [fn()]: 1 }"],
     ["a computed member-read key", "{ [obj.x]: 1 }"],
     ["a getter", "{ get value() { return 1; } }"],
@@ -882,18 +898,67 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
 
 describe("verify-toplevel-move: pinned initializers", () => {
   const cache = "new WeakMap<MoleculeObject, Spin3dStereoReference>()";
-  const move = (name: string, initializer: string) => {
-    const first = 'const first = console.log("first");';
+  const memo = "memo(PageSvgSurfaceContent)";
+  const content = "function PageSvgSurfaceContent() { return null; }";
+  const react = 'import { memo } from "react";';
+  const first = 'const first = console.log("first");';
+  const move = (name: string, initializer: string, imports: string[] = [], dependencies: string[] = []) => {
     const declaration = `const ${name} = ${initializer};`;
     const component = `export function MainWindow() { return ${name}; }`;
-    return verify(new Map([[MAIN, join(first, declaration, component)]]), new Map([
-      [MAIN, join(`import { ${name} } from "./documentWindow/leaf";`, first, component)],
-      [`${SPLIT_DIR}/leaf.ts`, join(exported(declaration))]
+    return verify(new Map([[MAIN, join(...imports, ...dependencies, first, declaration, component)]]), new Map([
+      [MAIN, join(...imports, `import { ${name} } from "./documentWindow/leaf";`, first, component)],
+      [`${SPLIT_DIR}/leaf.ts`, join(...imports, ...dependencies, exported(declaration))]
     ]));
   };
 
   it("permits the pinned name and exact initializer", () => {
     expect(move("spin3dStereoReferences", cache).errors).toEqual([]);
+    expect(move("PageSvgSurface", memo, [react], [content]).errors).toEqual([]);
+  });
+
+  it("counts pinned memo and WeakMap initializers with local replacements as effects", () => {
+    expect(move("PageSvgSurface", memo, [], ["function memo(f){f();return f;}", content]).errors).toEqual([
+      "module evaluation order changed: was value:first, is value:PageSvgSurface"
+    ]);
+    expect(move("spin3dStereoReferences", cache, [], ["class WeakMap {}"]).errors).toEqual([
+      "module evaluation order changed: was value:first, is value:spin3dStereoReferences"
+    ]);
+  });
+
+  it.each([
+    ['import { memo } from "react-other";'],
+    ['import type { memo } from "react";'],
+    ['import { type memo } from "react";'],
+    ['import { lazy as memo } from "react";'],
+    [react, 'import { memo } from "react";']
+  ])("requires exactly one named value import of memo from react with imports %j", (...imports) => {
+    expect(move("PageSvgSurface", memo, imports, [content]).errors).toContain(
+      "module evaluation order changed: was value:first, is value:PageSvgSurface"
+    );
+  });
+
+  it.each(["interface memo {}", "type memo = unknown;"])("disallows a competing module binding %s", declaration => {
+    expect(move("PageSvgSurface", memo, [react], [declaration, content]).errors).toContain(
+      "module evaluation order changed: was value:first, is value:PageSvgSurface"
+    );
+  });
+
+  it.each([
+    ['import { lazy } from "react";', true],
+    ["function lazy(f) { return f(); }", false]
+  ])("checks the binding of a pinned lazy initializer with %s", (binding, pure) => {
+    const lazy = 'const VibeCodeGuideForm = lazy(() => import("./dialogs/VibeCodeGuideForm").then(module => ({ default: module.VibeCodeGuideForm })));';
+    const leaf = 'export const leaf = console.log("leaf");';
+    const component = 'export function MainWindow() { return VibeCodeGuideForm; }';
+    const leafImport = 'import { leaf } from "./documentWindow/leaf";';
+    const head = pure ? [binding, leafImport] : [leafImport, binding];
+    const result = verify(new Map([[MAIN, join(binding, lazy, leaf, component)]]), new Map([
+      [MAIN, join(...head, lazy, component, "export { leaf };")],
+      [`${SPLIT_DIR}/leaf.ts`, join(leaf)]
+    ]));
+    expect(result.errors).toEqual(pure ? [] : [
+      "module evaluation order changed: was value:VibeCodeGuideForm, is value:leaf"
+    ]);
   });
 
   it.each([["spin3dStereoReferences", cache.replace("()", "( )")], ["otherCache", cache]])(
@@ -944,6 +1009,7 @@ describe("verify-toplevel-move: input tripwires", () => {
     ["head", GLYPHS, [], "function probe() { /* @jsx factory */ }", "JSX pragma @jsx"],
     ["base", MAIN, [], "/** @jsxFrag Fragment */", "JSX pragma @jsxFrag"],
     ["head", MAIN, [], "// @jsxImportSource other", "JSX pragma @jsxImportSource"],
+    ["head", MAIN, [], "/** @jsxRuntime classic */", "JSX pragma @jsxRuntime"],
     ["head", GLYPHS, [], "function probe() { ({ Map } = other); }", "write to collection name Map"],
     ["base", MAIN, [], "function probe() { WeakMap++; }", "write to collection name WeakMap"],
     ["head", MAIN, [], "function probe() { WeakSet ||= other; }", "write to collection name WeakSet"],
