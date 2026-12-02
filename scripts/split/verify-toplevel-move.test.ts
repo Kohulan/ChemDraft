@@ -338,6 +338,90 @@ describe("verify-toplevel-move: checks beyond the 34 kinds", () => {
   });
 });
 
+describe("verify-toplevel-move: converting an older named import to a side-effect import", () => {
+  const named = 'import { x, type Options } from "./x";';
+  const bare = 'import "./x";';
+  const typeImport = 'import type { Flag } from "./flag";';
+  const setup = 'import "./setup";';
+  const leaf = "export function leaf(options: Options) { return x(options); }";
+  const component = "export function MainWindow() { return leaf; }";
+  const base = (): Tree => new Map([[MAIN, join(`${named}\n${typeImport}\n${setup}`, leaf, component)]]);
+  const head = (): Tree => new Map([
+    [MAIN, join(`${bare}\n${typeImport}\n${setup}\nimport { leaf } from "./documentWindow/leaf";`, component, "export { leaf };")],
+    [`${SPLIT_DIR}/leaf.ts`, join(named.replace("./x", "../x"), leaf)]
+  ]);
+  const olderImportsChanged = `older imports of ${MAIN} changed`;
+
+  it("keeps evaluation order when the last use moves out of MainWindow", () => {
+    const result = verify(base(), head());
+    expect(result.errors).toEqual([]);
+    expect(result.summary).toMatchObject({ moved: 1, orphanedImports: 0, errors: 0 });
+  });
+
+  it("rejects changing the specifier even when it resolves to the same module", () => {
+    const result = verify(base(), edit(head(), MAIN, bare, 'import "././x";'));
+    expect(result.errors.join("\n")).toContain(olderImportsChanged);
+  });
+
+  it("rejects moving the bare import past a type-only import", () => {
+    const result = verify(base(), swap(head(), MAIN, bare, typeImport));
+    expect(result.errors.join("\n")).toContain(olderImportsChanged);
+  });
+
+  it.each([
+    'import type { Options } from "./x";',
+    'import { type Options } from "./x";'
+  ])("rejects converting %s to bare even when the module already loads", typeOnly => {
+    const typeLeaf = "export function leaf(options: Options) { return options; }";
+    const before = new Map([[MAIN, join(`${bare}\n${typeOnly}`, typeLeaf, component)]]);
+    const after = new Map([
+      [MAIN, join(`${bare}\n${bare}\nimport { leaf } from "./documentWindow/leaf";`, component, "export { leaf };")],
+      [`${SPLIT_DIR}/leaf.ts`, join(typeOnly.replace("./x", "../x"), typeLeaf)]
+    ]);
+    expect(verify(before, after).errors.join("\n")).toContain(olderImportsChanged);
+  });
+
+  it("rejects converting a named import used only as a type to a bare import", () => {
+    const typeNamed = 'import { Options } from "./x";';
+    const typeLeaf = "export function leaf(options: Options) { return options; }";
+    const before = new Map([[MAIN, join(typeNamed, typeLeaf, component)]]);
+    const after = new Map([
+      [MAIN, join(`${bare}\nimport { leaf } from "./documentWindow/leaf";`, component, "export { leaf };")],
+      [`${SPLIT_DIR}/leaf.ts`, join(typeNamed.replace("./x", "../x"), typeLeaf)]
+    ]);
+    expect(verify(before, after).errors.join("\n")).toContain(olderImportsChanged);
+  });
+
+  it("rejects the conversion when a named binding is still used in MainWindow", () => {
+    const retained = (tree: Tree) => edit(tree, MAIN, component, `type Retained = Options;\n\n${component}`);
+    const result = verify(retained(base()), retained(head()));
+    expect(result.errors.join("\n")).toContain('binding changed in type:Retained: "Options"');
+  });
+
+  it("rejects the conversion when MainWindow still uses a named binding as a value", () => {
+    const retained = (tree: Tree) => edit(tree, MAIN, component,
+      "export function MainWindow() { return [leaf, x]; }");
+    const result = verify(retained(base()), retained(head()));
+    expect(result.errors.join("\n")).toContain('binding changed in value:MainWindow: "x"');
+  });
+
+  it("reports the evaluation-order change when the import is deleted outright", () => {
+    const result = verify(base(), edit(head(), MAIN, `${bare}\n`, ""));
+    expect(result.errors).toContain("module evaluation order changed: was module relative:apps/desktop/src/x, is module relative:apps/desktop/src/setup");
+  });
+
+  it.each([
+    'import {} from "./x";',
+    'import type { Options } from "./x";',
+    'import { x } from "./x";',
+    "import './x';",
+    'import "./x"'
+  ])("rejects replacing the older import with %s", replacement => {
+    const result = verify(base(), edit(head(), MAIN, bare, replacement));
+    expect(result.errors.join("\n")).toContain(olderImportsChanged);
+  });
+});
+
 describe("verify-toplevel-move: generator marker and import pruning", () => {
   const marker = '// Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".';
   const leafFile = `${SPLIT_DIR}/leaf.ts`;
