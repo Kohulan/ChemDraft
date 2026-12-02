@@ -9,6 +9,14 @@
   },
   {
     "file": "app_handoff/endpoint.rs",
+    "name": "app_handoff_assistant_invocation",
+    "async": false,
+    "generics": "",
+    "parameters": "window: WebviewWindow, action: AssistantInvocationAction,",
+    "returnType": "Result<Option<MenuInvocation>, String>"
+  },
+  {
+    "file": "app_handoff/endpoint.rs",
     "name": "app_handoff_call",
     "async": true,
     "generics": "",
