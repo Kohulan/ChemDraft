@@ -1132,10 +1132,21 @@ import {
   type AgentResolvedPoint,
   type AgentSnapshot
 } from "./agentBridge";
+import { ArtTransformDragPreviewProxy } from "./documentWindow/canvas/artTransformDragPreview";
 import type {
   ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
   WebKitGestureEvent
 } from "./documentWindow/types/canvasTypes";
+import type {
+  BezierArtNodeDragState, FreeformNativeBondPreview, FreehandArtDragState, GraphicCornerRadiusDragState,
+  GraphicCornerRadiusReadoutState, GraphicGradientDragState, GraphicMarkerDragState, GraphicPathEditDragState, GroupTransformDragState,
+  HoveredNativeAtom, MoleculeTransformFrame, NativeBondDragState, NativeBondEditDragState, NativeDoubleBondSidePreview,
+  NativePartDragState, NativePlacementDragState, ObjectDragState, ObjectResizeCorner, ObjectResizeDragState, ObjectResizeInputState,
+  ObjectResizeReadoutState, ObjectResizeScale, ObjectRotateDragState, ObjectRotateReadoutState, ObjectTransformPreviewState,
+  PathArtDrawKind, PathArtDrawNode, PathArtDrawState, PathArtPreviewState, ProjectedPlaneTiltDragState, ProjectedPlaneTiltReadoutState,
+  RotationInputDraftDocumentResult, RotationInputState, SelectedGraphicPathNodeState, Spin3dRotateSnapshot, TapeMeasureDragState,
+  TapeMeasureOverlayState, TextResizeEdge, TextResizeState
+} from "./documentWindow/types/gestureStateTypes";
 import type {
   BondDepthCommandId, BondDepthContext, BondDepthMenuCrossing, ContextMenuSelection, LayerCommandSelectionResult,
   NativeMoleculeRingSelectionItem, NativeMoleculeRingSelectionPart, NativeMoleculeRingSetSelectionPart,
@@ -1154,395 +1165,11 @@ export type {
 export { nativeMoleculeCanvasHoverTarget };
 
 type PaletteMode = "floating" | "hidden";
-type HoveredNativeAtom = {
-  objectId: string;
-  atomId: string;
-  direction: ClientPoint;
-  candidateDirections: ClientPoint[];
-  newAtomPoint: ClientPoint;
-  /** Existing atom the previewed growth would connect to instead of adding a new one. */
-  targetAtomId?: string;
-};
-type FreeformNativeBondPreview = {
-  objectId: string;
-  atomId: string;
-  targetAtomId?: string;
-  newAtomPoint: ClientPoint;
-  customLength: boolean;
-  lengthAngstrom: number;
-};
-type NativeBondDragState = {
-  pointerId: number;
-  objectId: string;
-  atomId: string;
-  bondStyle?: NativeBondDisplayStyle;
-  bondOrder?: NativeBondOrderValue;
-  bondStereo?: "either";
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-  connectsForeignAtom: boolean;
-  freeformUnlocked: boolean;
-  altKey: boolean;
-};
-type NativePlacementDragState = {
-  pointerId: number;
-  kind: "single-bond" | "template" | "arrow" | "chain" | "art-line" | "orbital" | "bracket" | "lone-pair";
-  startDocument: ChemDraftDocument;
-  placementDocument: ChemDraftDocument;
-  objectId: string;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  bondStyle?: NativeBondDisplayStyle;
-  bondOrder?: NativeBondOrderValue;
-  bondStereo?: "either";
-  templateId?: NativeMoleculeTemplateId;
-  arrowKind?: ArrowObject["arrowKind"];
-  bracketKind?: BracketObject["bracketKind"];
-  chainAnchor?: NativeChainAnchor;
-  /** Flexible chain variant: the zig-zag follows the accumulated pointer path. */
-  chainFlexible?: boolean;
-  /** Pointer path (page coords) accumulated across the drag for the flexible chain. */
-  chainPath?: ClientPoint[];
-  artLineCommandId?: string;
-  orbitalCommandId?: string;
-  lonePairTarget?: NativeMoleculeDeleteTarget;
-  shiftKey?: boolean;
-  dragging: boolean;
-  altKey: boolean;
-};
-type NativeBondEditDragState = {
-  pointerId: number;
-  objectId: string;
-  target: NativeBondOrderTarget;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-type NativeDoubleBondSidePreview = {
-  objectId: string;
-  bondId: string;
-  side: NativeDoubleBondSide;
-};
-type TapeMeasureOverlayState = {
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  constrained: boolean;
-  dragging: boolean;
-};
-type TapeMeasureDragState = TapeMeasureOverlayState & {
-  pointerId: number;
-};
-type ObjectDragState = {
-  pointerId: number;
-  objectId: string;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  startObjectX: number;
-  startObjectY: number;
-  bondTarget?: NativeBondOrderTarget;
-  // When the grabbed object is part of a multi-object selection, the whole set moves
-  // together by the pointer delta (group move). Undefined ⇒ single-object move.
-  groupObjectIds?: readonly string[];
-  artPreviewProxies?: Record<string, ArtTransformDragPreviewProxy>;
-  moveDeltaResolver?: (dx: number, dy: number) => ClientPoint;
-  movePreviewObjectIds?: readonly string[];
-  movePreviewArrowIds?: readonly string[];
-  dropStatus?: string;
-  dragging: boolean;
-};
-type GraphicPathEditDragState = {
-  pointerId: number;
-  objectId: string;
-  handle: NativeGraphicPathEditHandle;
-  startDocument: ChemDraftDocument;
-  workingDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-type GraphicMarkerDragState = {
-  pointerId: number;
-  objectId: string;
-  markerId: NativeGraphicMarkerHandleId;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  // Shift held ⇒ resize only the dragged arrowhead; otherwise a double-headed arrow resizes both heads
-  // symmetrically. Tracked live so toggling Shift mid-drag takes effect.
-  shiftKey: boolean;
-  dragging: boolean;
-};
-type GraphicGradientDragState = {
-  pointerId: number;
-  objectId: string;
-  target: GraphicStylePaintTarget;
-  handle: NativeGraphicGradientHandleId;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-type GraphicCornerRadiusDragState = {
-  pointerId: number;
-  objectId: string;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-type GraphicCornerRadiusReadoutState = {
-  objectId: string;
-  radius: number;
-};
-type FreehandArtDragState = {
-  pointerId: number;
-  commandId: string;
-  startDocument: ChemDraftDocument;
-  points: GraphicFreehandPoint[];
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-type PathArtDrawKind = "polyline" | "bezier";
-type PathArtDrawNode = {
-  point: ClientPoint;
-  inControl?: ClientPoint;
-  outControl?: ClientPoint;
-};
-type PathArtDrawState = {
-  commandId: string;
-  pathKind: PathArtDrawKind;
-  startDocument: ChemDraftDocument;
-  nodes: PathArtDrawNode[];
-  latestPoint?: ClientPoint;
-  closed: boolean;
-};
-type PathArtPreviewState = {
-  pathKind: PathArtDrawKind;
-  nodes: PathArtDrawNode[];
-  latestPoint?: ClientPoint;
-  closed: boolean;
-};
-type SelectedGraphicPathNodeState = {
-  objectId: string;
-  nodeIndex: number;
-};
-type BezierArtNodeDragState = {
-  pointerId: number;
-  commandId: string;
-  nodeIndex: number;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
-};
-// Captured at pointer-down when a whole molecule carries a valid persisted Spin 3D
-// model, so the rotate handles re-project the real conformer instead of shearing the
-// flattened 2D drawing. Snapshotting here avoids re-reading/re-validating per frame.
-type Spin3dRotateSnapshot = {
-  /** Committed orientation at pointer-down; per-drag deltas compose onto this (no drift). */
-  startOrientation: Quaternion;
-  /** Conformer (math frame, y-up), reordered into the current molecule's atom order. */
-  coords3d: Float64Array;
-  /** Fixed visual placement shared by every preview frame in this drag. */
-  placement: ScreenPlacement;
-  /** E/Z perception runs once at pointer-down; undefined retains the conservative guard. */
-  specifiedDoubleBondIds?: ReadonlySet<string>;
-  atomIds: string[];
-  engine?: Spin3dEngineProvenance;
-};
-type ObjectRotateDragState = {
-  pointerId: number;
-  objectId: string;
-  target?: NativeMoleculeTransformableSelectionPart;
-  startDocument: ChemDraftDocument;
-  centerPoint: ClientPoint;
-  rotationSweep: ReturnType<typeof createRotationSweep>;
-  isOrbital: boolean;
-  startRotationDegrees: number;
-  shiftKey: boolean;
-  artPreviewProxies?: Record<string, ArtTransformDragPreviewProxy>;
-  dragging: boolean;
-  spin3dModel?: Spin3dRotateSnapshot;
-};
-type ObjectRotateReadoutState = {
-  objectId: string;
-  degrees: number;
-};
-type ProjectedPlaneTiltDragState = {
-  pointerId: number;
-  objectId: string;
-  target?: NativeMoleculeTransformableSelectionPart;
-  startDocument: ChemDraftDocument;
-  centerPoint: ClientPoint;
-  axisAngleRad: number;
-  startPoint: ClientPoint;
-  startTiltXRad: number;
-  startTiltYRad: number;
-  startRotationDegrees: number;
-  latestPoint: ClientPoint;
-  latestTiltXRad: number;
-  latestTiltYRad: number;
-  clamped: boolean;
-  dragging: boolean;
-  spin3dModel?: Spin3dRotateSnapshot;
-  /** Hold the last renderable projection when a preview frame is refused. */
-  lastValidPreviewDocument?: ChemDraftDocument;
-  /** A mandatory model refusal must survive the pointer-up status message. */
-  rotationRefusal?: string;
-};
-type ProjectedPlaneTiltReadoutState = {
-  objectId: string;
-  label: string;
-  limited: boolean;
-};
-type RotationInputBase = {
-  objectId: string;
-  target?: NativeMoleculeTransformableSelectionPart;
-  targetLabel: string;
-  startDocument: ChemDraftDocument;
-  warnings?: readonly string[];
-  rotationRefusal?: string;
-};
 
-type RotationInputState =
-  | (RotationInputBase & {
-      kind: "z";
-      draftZDegrees: string;
-      homeZDegrees: string;
-    })
-  | (RotationInputBase & {
-      kind: "xy";
-      draftXDegrees: string;
-      draftYDegrees: string;
-      homeXDegrees: string;
-      homeYDegrees: string;
-    });
-
-type RotationInputDraftDocumentResult =
-  | {
-      kind: "z";
-      document: ChemDraftDocument;
-      zDegrees: number;
-    }
-  | {
-      kind: "xy";
-      document: ChemDraftDocument;
-      tiltXRad: number;
-      tiltYRad: number;
-      clamped: boolean;
-      verifiedSpin3d?: boolean;
-      rotationRefusal?: string;
-    };
-type ObjectResizeInputState = {
-  objectId: string;
-  target?: NativeMoleculeTransformableSelectionPart;
-  targetLabel: string;
-  corner: ObjectResizeCorner;
-  startDocument: ChemDraftDocument;
-  draftXPercent: string;
-  draftYPercent: string;
-  homeXPercent: string;
-  homeYPercent: string;
-  /**
-   * A picture keeps its aspect ratio (it scales by the mean of a stretch), so its X and Y entries are
-   * one value: typing either sets both, and the readout shows the scale actually applied.
-   */
-  linkedAxes?: boolean;
-};
-type ObjectResizeCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
-type ObjectResizeDragState = {
-  pointerId: number;
-  objectId: string;
-  target?: NativeMoleculeTransformableSelectionPart;
-  corner: ObjectResizeCorner;
-  startDocument: ChemDraftDocument;
-  centerPoint: ClientPoint;
-  startPoint: ClientPoint;
-  startCumulativeScale: ObjectResizeScale;
-  latestPoint: ClientPoint;
-  latestScale: ObjectResizeScale;
-  latestCumulativeScale: ObjectResizeScale;
-  stretching: boolean;
-  dragging: boolean;
-};
-type ObjectResizeReadoutState = {
-  objectId: string;
-  scaleXPercent: number;
-  scaleYPercent: number;
-};
 type ArtTransformQaDraft = {
   rotationDegrees: string;
   tiltXDegrees: string;
   tiltYDegrees: string;
-};
-type ObjectResizeScale = {
-  x: number;
-  y: number;
-};
-type ObjectTransformPreviewMode = "move" | "rotate" | "resize";
-type ObjectTransformPreviewState = {
-  pointerId: number;
-  objectIds: readonly string[];
-  mode: ObjectTransformPreviewMode;
-  origin: ClientPoint;
-  translateX: number;
-  translateY: number;
-  rotationDegrees: number;
-  scaleX: number;
-  scaleY: number;
-  artPreviewProxies?: Record<string, ArtTransformDragPreviewProxy>;
-  /** Move existing paint/hit/chrome nodes without entering React's render path. */
-  retainedMove?: boolean;
-  arrowPreviewFragments?: ReadonlyMap<string, readonly PageSvgElementFragment[]>;
-  arrowPreviewObjects?: ReadonlyMap<string, {
-    object: Extract<DocumentObject, { type: "mechanism-arrow" }>;
-    interactionBounds: ReturnType<typeof documentObjectInteractionBounds>;
-  }>;
-};
-type ArtTransformDragPreviewProxy = {
-  kind: "svg-image" | "bounds";
-  imageUrl?: string;
-  width: number;
-  height: number;
-  rasterScale: number;
-};
-// One drag that rotates or scales a whole multi-object selection about its shared center.
-type GroupTransformDragState = {
-  pointerId: number;
-  mode: "rotate" | "resize" | "projected-plane-tilt";
-  objectIds: readonly string[];
-  startDocument: ChemDraftDocument;
-  center: ClientPoint;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  rotationSweep?: ReturnType<typeof createRotationSweep>;
-  shiftKey: boolean;
-  latestTiltXRad?: number;
-  latestTiltYRad?: number;
-  clamped?: boolean;
-  dragging: boolean;
-};
-type MoleculeTransformFrame = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-};
-type TextResizeEdge = "left" | "right" | "top" | "bottom";
-type TextResizeState = {
-  pointerId: number;
-  objectId: string;
-  edge: TextResizeEdge;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  startObjectX: number;
-  startObjectY: number;
-  startObjectWidth: number;
-  startObjectHeight: number;
 };
 type NativeFileState = {
   path?: string;
@@ -1567,15 +1194,6 @@ type OpenDocumentContentsOptions = {
    * or that the file was already open.
    */
   onStatus?: (status: string) => void;
-};
-type NativePartDragState = {
-  pointerId: number;
-  objectId: string;
-  target: NativeMoleculeTransformableSelectionPart;
-  startDocument: ChemDraftDocument;
-  startPoint: ClientPoint;
-  latestPoint: ClientPoint;
-  dragging: boolean;
 };
 type AtomLabelEditState = AtomLabelDraftState & {
   beforeAtom: MoleculeAtom;
@@ -1964,7 +1582,6 @@ function interactive3dBondsForMolecule(molecule: MoleculeObject): readonly Inter
 }
 
 const ART_TRANSFORM_DRAG_PREVIEW_BOUNDS_ONLY = false;
-const ART_TRANSFORM_DRAG_PREVIEW_MAX_RASTER_PX = 2048;
 const ART_TRANSFORM_QA_OBJECT_IDS = ["art_qa_rect", "art_qa_ellipse"] as const;
 const ART_STYLE_QA_OBJECT_IDS = ["art_style_qa_rect", "art_style_qa_ellipse", "art_style_qa_line", "art_style_qa_arc"] as const;
 
@@ -32155,63 +31772,6 @@ function DocumentObjectViewContent({
   );
 }
 
-function ArtTransformDragPreviewProxy({ proxy, asSvg = false }: { proxy: ArtTransformDragPreviewProxy; asSvg?: boolean }) {
-  const [rasterImageUrl, setRasterImageUrl] = useState<string | undefined>();
-
-  useEffect(() => {
-    setRasterImageUrl(undefined);
-    // The HTML copy is hidden edit chrome; only the ordered SVG image needs rasterizing.
-    if (!asSvg || proxy.kind !== "svg-image" || !proxy.imageUrl) {
-      return;
-    }
-
-    let active = true;
-    void rasterizeSvgPreviewImage(proxy).then((nextImageUrl) => {
-      if (active && nextImageUrl) {
-        setRasterImageUrl(nextImageUrl);
-      }
-    });
-
-    return () => {
-      active = false;
-    };
-  }, [proxy, asSvg]);
-
-  if (proxy.kind === "svg-image" && proxy.imageUrl) {
-    const imageUrl = rasterImageUrl ?? proxy.imageUrl;
-    if (asSvg) {
-      return <image href={imageUrl} width={proxy.width} height={proxy.height} preserveAspectRatio="none"
-        data-art-transform-drag-preview="image" data-art-transform-drag-preview-source={rasterImageUrl ? "raster" : "svg"}
-        pointerEvents="none" />;
-    }
-    return (
-      <img
-        alt=""
-        aria-hidden="true"
-        className="art-transform-drag-preview art-transform-drag-preview-image"
-        data-art-transform-drag-preview="image"
-        data-art-transform-drag-preview-source={rasterImageUrl ? "raster" : "svg"}
-        decoding="async"
-        draggable={false}
-        src={imageUrl}
-      />
-    );
-  }
-
-  if (asSvg) {
-    return <rect width={proxy.width} height={proxy.height} fill="rgb(29 127 104 / 10%)"
-      stroke="var(--cd-accent)" strokeWidth={1.5} data-art-transform-drag-preview="bounds" pointerEvents="none" />;
-  }
-
-  return (
-    <div
-      aria-hidden="true"
-      className="art-transform-drag-preview art-transform-drag-preview-bounds"
-      data-art-transform-drag-preview="bounds"
-    />
-  );
-}
-
 function GraphicEyedropperTargetOverlay({
   target,
   frameStyle,
@@ -32236,62 +31796,6 @@ function GraphicEyedropperTargetOverlay({
       </span>
     </div>
   );
-}
-
-async function rasterizeSvgPreviewImage(proxy: ArtTransformDragPreviewProxy): Promise<string | undefined> {
-  if (proxy.kind !== "svg-image" || !proxy.imageUrl || typeof window === "undefined" || typeof document === "undefined") {
-    return undefined;
-  }
-
-  const ImageConstructor = window.Image;
-  if (!ImageConstructor) {
-    return undefined;
-  }
-
-  return new Promise((resolve) => {
-    const image = new ImageConstructor();
-    image.decoding = "async";
-    image.onload = () => {
-      try {
-        const size = artPreviewRasterPixelSize(proxy);
-        const canvas = document.createElement("canvas");
-        canvas.width = size.width;
-        canvas.height = size.height;
-        const context = canvas.getContext("2d");
-        if (!context) {
-          resolve(undefined);
-          return;
-        }
-
-        context.clearRect(0, 0, size.width, size.height);
-        context.drawImage(image, 0, 0, size.width, size.height);
-        resolve(canvas.toDataURL("image/png"));
-      } catch {
-        resolve(undefined);
-      }
-    };
-    image.onerror = () => resolve(undefined);
-    image.src = proxy.imageUrl!;
-  });
-}
-
-function artPreviewRasterPixelSize(proxy: ArtTransformDragPreviewProxy): { width: number; height: number } {
-  const deviceScale = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio)
-    ? Math.max(1, window.devicePixelRatio)
-    : 1;
-  const scale = Math.max(0.25, proxy.rasterScale) * deviceScale;
-  const rawWidth = Math.max(1, Math.ceil(proxy.width * scale));
-  const rawHeight = Math.max(1, Math.ceil(proxy.height * scale));
-  const largestSide = Math.max(rawWidth, rawHeight);
-  if (largestSide <= ART_TRANSFORM_DRAG_PREVIEW_MAX_RASTER_PX) {
-    return { width: rawWidth, height: rawHeight };
-  }
-
-  const reduction = ART_TRANSFORM_DRAG_PREVIEW_MAX_RASTER_PX / largestSide;
-  return {
-    width: Math.max(1, Math.ceil(rawWidth * reduction)),
-    height: Math.max(1, Math.ceil(rawHeight * reduction))
-  };
 }
 
 function ArtObjectTransformFrame({
