@@ -3,8 +3,9 @@
 `verify-toplevel-move.mjs` compares adjacent split steps. It checks that top-level declarations and
 their comments are conserved, identifier bindings and `MainWindow.tsx` exports are preserved, and
 module loads and top-level effects stay in order. It also checks that existing split files are
-unchanged, that split imports form an acyclic graph with no edge back to `MainWindow.tsx`, and that
-outside imports carry their original attributes. Use `--base` and `--head` for Git refs, or
+unchanged, that split imports form an acyclic graph with no attributes or edge back to
+`MainWindow.tsx`, and that outside imports carry their original attributes. Use `--base` and
+`--head` for Git refs, or
 `--base-root` and `--head-root` for directory snapshots.
 
 `pure-allowlist.json` records 12 reviewed initializers from Git blob
@@ -14,6 +15,12 @@ inside the node and excludes the declaration name, type annotation, `=`, and sur
 The Git blob ID and the initializer hashes were verified against the original blob when the table
 was generated. Each comparison uses the name and exact initializer hash so adjacent steps can be
 checked without Git history. The original literal initializer rules also apply.
+
+The decision is to pin initializer text and check bindings without pinning the entire
+`MainWindow.tsx` blob for each step. From S1-10 onward, each step uses the previous step's output
+as its base, so a per-step blob pin cannot work. In the file containing the initializer, `memo`
+and `lazy` must resolve to the corresponding named value import from `react`, and `WeakMap`
+must resolve to the global. QP-08 freezes other edits to `MainWindow.tsx` until the refactor is done.
 
 On either side, direct `eval` calls, JSX pragma comments, writes to collection names or members of
 the named global objects, collection-named enum or namespace members, unapproved references to the

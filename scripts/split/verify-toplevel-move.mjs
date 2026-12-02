@@ -280,7 +280,53 @@ function isPureInitializer(ts, node) {
   }
 }
 
-function hasExecution(ts, st) {
+/** Check syntax as well as resolution because the binder can omit conflicting declarations. */
+function hasOtherModuleBinding(ts, sf, name, allowed) {
+  const declaresName = declaration => bindingNames(ts, declaration.name).includes(name);
+  const hoistsVar = node => {
+    if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return false;
+    if (ts.isVariableDeclarationList(node)) {
+      return !(node.flags & ts.NodeFlags.BlockScoped) && node.declarations.some(declaresName);
+    }
+    return ts.forEachChild(node, hoistsVar);
+  };
+  return sf.statements.some(st => {
+    if (ts.isImportDeclaration(st)) {
+      const clause = st.importClause;
+      const named = clause?.namedBindings;
+      return clause?.name?.text === name || (named && (ts.isNamespaceImport(named)
+        ? named.name.text === name
+        : named.elements.some(element => element !== allowed && element.name.text === name)));
+    }
+    if (ts.isVariableStatement(st)) return st.declarationList.declarations.some(declaresName);
+    if (st.name && ts.isIdentifier(st.name) && st.name.text === name) return true;
+    return !isDeclaration(ts, st) && hoistsVar(st);
+  });
+}
+
+function pinnedBindingMatches(side, initializer) {
+  const { ts } = side;
+  if (!ts.isCallExpression(initializer) && !ts.isNewExpression(initializer)) return true;
+  const { expression } = initializer;
+  if (!ts.isIdentifier(expression)) return false;
+  const sf = initializer.getSourceFile();
+  const declarations = bindingDeclarations(side, expression);
+  if (ts.isNewExpression(initializer)) {
+    return expression.text === "WeakMap" && !declarations.length && !hasOtherModuleBinding(ts, sf, "WeakMap");
+  }
+  const [binding] = declarations;
+  if (!REACT_IMPORT_NAMES.has(expression.text) || declarations.length !== 1 || !ts.isImportSpecifier(binding)) return false;
+  const clause = binding.parent.parent;
+  const request = clause.parent.moduleSpecifier;
+  // checkTripwires already refuses assignments to React import bindings.
+  return binding.getSourceFile() === sf && !binding.isTypeOnly && !clause.isTypeOnly &&
+    (binding.propertyName ?? binding.name).text === expression.text &&
+    ts.isStringLiteral(request) && request.text === "react" &&
+    !hasOtherModuleBinding(ts, sf, expression.text, binding);
+}
+
+function hasExecution(side, st) {
+  const { ts } = side;
   if (hasModifier(ts, st, ts.SyntaxKind.DeclareKeyword)) return false;
   if (ts.isVariableStatement(st)) {
     const isConst = (st.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
@@ -289,7 +335,7 @@ function hasExecution(ts, st) {
       if (!initializer) return false;
       if (!ts.isIdentifier(name)) return true;
       const pinned = pureAllowlist.get(name.text);
-      if (pinned && sha256(initializer.getText()) === pinned) return false;
+      if (pinned && sha256(initializer.getText()) === pinned && pinnedBindingMatches(side, initializer)) return false;
       return !isConst || !isPureInitializer(ts, initializer);
     });
   }
@@ -558,7 +604,7 @@ function checkTripwires(side, inv, label) {
       const { line, character } = sf.getLineAndCharacterOfPosition(pos);
       throw new InputError(`${label} ${file}:${line + 1}:${character + 1}: ${reason}`);
     };
-    const pragma = /@jsx(?:Frag|ImportSource)?(?=\s|:|\*\/|$)/i;
+    const pragma = /@jsx(?:Frag|ImportSource|Runtime)?(?=\s|:|\*\/|$)/i;
     if (pragma.test(sf.text)) {
       for (const { pos, end, kind } of commentRangesBefore(ts, sf, sf.text.length)) {
         if (kind !== ts.SyntaxKind.SingleLineCommentTrivia && kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
@@ -953,7 +999,7 @@ function evaluationOrder(side, inv, used) {
     }
     const other = new Map(inv.otherStatements.get(file).map(record => [record.node, record]));
     for (const st of sf.statements) {
-      if (!hasExecution(ts, st)) continue;
+      if (!hasExecution(side, st)) continue;
       const record = inv.byNode.get(st) ?? other.get(st);
       if (record) events.push(record.key);
       asynchronous ||= hasTopLevelAwait(ts, st);
@@ -1192,6 +1238,7 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
         fail(`${file}: import "${specifier}" resolves to non-source file ${resolved}`);
         continue;
       }
+      if (split && node.attributes) fail(`${file}: import attributes on split import "${specifier}"`);
       for (const x of bindings) {
         const duplicateLocal = seen.has(x.local);
         if (duplicateLocal) fail(`${file}: duplicate import binding "${x.local}"`);
@@ -1240,17 +1287,20 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   const usedAfter = valueImports(head, h);
   const evalBefore = evaluationOrder(base, b, usedBefore);
   const evalAfter = evaluationOrder(head, h, usedAfter);
-  for (const { specifier, request } of removedImports) {
+  for (const { node, specifier, request } of removedImports) {
+    if (node.attributes && base.sources.has(request.resolved) && !request.postfix) {
+      fail(`${MAIN}: import attributes on split import "${specifier}"`);
+    }
     const source = head.sources.get(request.resolved);
     if (!source || request.postfix) {
       fail(`existing split imports of ${MAIN} changed: "${specifier}" does not name a split source`);
     } else if (!evalAfter.dependencies.has(request.resolved) &&
-        source.statements.some(st => !ts.isImportDeclaration(st) && hasExecution(ts, st))) {
+        source.statements.some(st => !ts.isImportDeclaration(st) && hasExecution(head, st))) {
       fail(`${MAIN}: removed split import "${specifier}" leaves an effectful module unreachable`);
     }
   }
   for (const { key, to } of moved) {
-    if (hasExecution(ts, h.decls.get(key).node) && !evalAfter.dependencies.has(to)) {
+    if (hasExecution(head, h.decls.get(key).node) && !evalAfter.dependencies.has(to)) {
       fail(`effectful declaration is unreachable from ${MAIN}: ${key} (${to})`);
     }
   }
