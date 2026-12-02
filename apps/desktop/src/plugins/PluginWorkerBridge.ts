@@ -21,7 +21,7 @@
  * {@link PluginWorkerHandle}, which a real `Worker` satisfies and tests supply as a linked fake.
  */
 
-import { isRequestToolContext } from "@chemdraft/plugin-host";
+import { isRequestToolContext, isSharedAssistantHandoffContext } from "@chemdraft/plugin-host";
 import { DocumentObjectSchema } from "@chemdraft/chem-core";
 import type { z } from "zod";
 import {
@@ -204,7 +204,10 @@ export class PluginWorkerBridge {
     const invocation = this.invokeCommandCancellable(call.name, context, call);
     const cancel = () => invocation.abort();
     signal.addEventListener("abort", cancel, { once: true });
-    try { return await invocation.promise as PluginAssistantToolResult; }
+    try {
+      if (signal.aborted) cancel();
+      return await invocation.promise as PluginAssistantToolResult;
+    }
     finally { signal.removeEventListener("abort", cancel); }
   }
 
@@ -280,6 +283,9 @@ export class PluginWorkerBridge {
         ? pluginRequestFailure("missingHandler", "This worker registered no request tool handler.")
         : pluginRequestFailure("unsupported", "This worker does not support request tool calls.");
     }
+    if (tool?.kind === "invokeAssistantTool" && !this.hasAssistantToolHandler()) {
+      throw new Error("This plugin worker registered no assistant tool handler.");
+    }
     const commandRequestId = this.nextCommandRequestId++;
     state.commandRequestId = commandRequestId;
     return new Promise<unknown>((resolve, reject) => {
@@ -290,7 +296,8 @@ export class PluginWorkerBridge {
         const host = context.host ? { host: context.host } : {};
         if (tool?.kind === "invokeTool") this.postToWorker({ kind: "invokeTool", commandRequestId, call: tool.call, ...host,
           ...(!context.hasPermission("document.write") && { readOnly: true as const }) });
-        else if (tool) this.postToWorker({ kind: "invokeAssistantTool", commandRequestId, ...tool.call, ...host });
+        else if (tool) this.postToWorker({ kind: "invokeAssistantTool", commandRequestId, ...tool.call, ...host,
+          ...(isSharedAssistantHandoffContext(context) && { assistantHandoff: true as const }) });
         else this.postToWorker({ kind: "invokeCommand", commandRequestId, commandId, ...host,
           ...(context.input === undefined ? {} : { input: context.input }),
           ...(context.documents?.addConnectionPoints && { addConnectionPoints: true }) });

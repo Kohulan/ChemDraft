@@ -1,7 +1,7 @@
 use super::{
     arming::Submission,
     command_line::Pipeline,
-    wire::{self, Extension, Input, StepResult},
+    wire::{self, Candidate, Extension, Input, StepResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,6 +142,96 @@ pub(super) fn send_warning_message(
     message
 }
 
+#[derive(Serialize)]
+pub(super) struct ParameterLabel<'a> {
+    name: &'a str,
+    label: &'a str,
+    value: &'a str,
+}
+
+pub(super) fn parameter_labels<'a>(
+    pipeline: &'a Pipeline,
+    input: &'a Candidate,
+) -> Vec<ParameterLabel<'a>> {
+    pipeline
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            Some(ParameterLabel {
+                name: &parameter.name,
+                label: &parameter.label,
+                value: input.parameters.as_ref()?.get(&parameter.name)?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn with_parameters(
+    mut snapshot: Value,
+    parameters: &[ParameterLabel<'_>],
+) -> Result<Value, String> {
+    if !parameters.is_empty() {
+        snapshot["parameters"] = wire::encode(parameters)?;
+        crate::dialog_windows::validate_app_handoff_snapshot(&snapshot)?;
+    }
+    Ok(snapshot)
+}
+
+pub(super) fn build_confirmation(
+    pipeline: &Pipeline,
+    combination: &str,
+    inputs: &[Candidate],
+    compositions: &[Option<Composition>],
+    warnings: &[String],
+    retry: Option<&RetryNotice<'_>>,
+    batch: bool,
+) -> String {
+    let mut text = String::new();
+    if let Some(row) = pipeline.combinations.get(combination) {
+        text.push_str(&format!("\n\nBuild combination {combination}"));
+        for (name, value) in row.iter().filter(|(name, _)| name.as_str() != "rebuildAs") {
+            text.push_str(&format!("\n{name}: {value}"));
+        }
+    }
+    if batch {
+        text.push_str("\n\nRun these candidates in order. You can open one output after the run.");
+    }
+    for (index, (input, composition)) in inputs.iter().zip(compositions).enumerate() {
+        if batch {
+            text.push_str(&format!("\n\nCandidate {}", index + 1));
+        }
+        if let Some(composition) = composition {
+            text.push_str(&format!(
+                "\nInput formula {} ({} atoms)",
+                composition.formula, composition.atom_count
+            ));
+        }
+        if let Some(named) = &input.inputs {
+            text.push_str(&format!(
+                "\nInput files: {}",
+                named
+                    .keys()
+                    .map(|name| format!("{name}.xyz"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        for parameter in parameter_labels(pipeline, input) {
+            text.push_str(&format!("\n{}: {}", parameter.label, parameter.value));
+        }
+    }
+    if let Some(retry) = retry {
+        text.push_str(&format!(
+            "\n\nThis covers up to {} builds. If {} reports “{}” as a number other than {}, ChemDraft tries the next input with the same atoms and bonds. Each atom moves at most 0.1 Å from the first input.",
+            retry.attempts, retry.step, retry.label, retry.not_equal,
+        ));
+    }
+    if !warnings.is_empty() {
+        text.push_str(&format!("\n\nPlugin warnings\n{}", warnings.join("\n")));
+    }
+    text
+}
+
 pub(super) fn confirmation_snapshot(
     pipeline: &Pipeline,
     app_name: &str,
@@ -223,7 +313,12 @@ impl Action {
             Self::Cancel {} => true,
             Self::Confirm { combination_id } => {
                 snapshot["mode"] == "confirm"
-                    && snapshot["combinations"].get(combination_id).is_some()
+                    && (snapshot["combinations"].get(combination_id).is_some()
+                        || (combination_id.is_empty()
+                            && snapshot["suggestedCombination"] == ""
+                            && snapshot["combinations"]
+                                .as_object()
+                                .is_some_and(serde_json::Map::is_empty)))
             }
             Self::Rebuild {} => snapshot["mode"] == "result",
         }

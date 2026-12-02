@@ -1,4 +1,4 @@
-use super::wire::Extension;
+use super::wire::{input_name, Extension, NamedInputs};
 use std::{
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{self, Read, Write},
@@ -211,6 +211,16 @@ impl TempFiles {
             .join(format!("{}.{}", safe_name(name), extension.as_str()));
         create_file(&path)?.write_all(text.as_bytes())?;
         Ok(path)
+    }
+
+    pub(super) fn write_named_inputs(&self, inputs: &NamedInputs) -> io::Result<()> {
+        for (name, input) in inputs {
+            if !input_name(name) || input.extension != Extension::Xyz {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.write(name, input.extension, &input.text)?;
+        }
+        Ok(())
     }
 
     pub(super) fn keep_for_open_app(&mut self) {

@@ -1,0 +1,26 @@
+{
+  "candidates": [
+    {
+      "index": 0,
+      "status": "done",
+      "steps": [
+        {
+          "id": "build",
+          "json": {
+            "ok": true
+          }
+        }
+      ]
+    },
+    {
+      "diagnostic": {
+        "exitCode": 2,
+        "step": "build"
+      },
+      "index": 1,
+      "status": "failed",
+      "steps": []
+    }
+  ],
+  "status": "done"
+}

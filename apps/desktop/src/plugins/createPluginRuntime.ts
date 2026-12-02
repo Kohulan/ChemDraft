@@ -125,6 +125,7 @@ function freezeOverlayContent(sections: CanvasOverlayContentSection[]): readonly
 export interface DesktopPluginRuntimeOptions {
   appHandoffProvenance?: PluginHostOptions["appHandoffProvenance"];
   appHandoffTransport?: PluginHostOptions["appHandoffTransport"];
+  assistantHandoffArming?: AssistantToolsControllerOptions["handoffArming"];
   appHandoffConsents?: AppHandoffConsents;
   readAppHandoffRecord?: (pluginId: string, version: string) => Promise<InstalledPluginRecord | undefined>;
   onAppHandoffStatus?: (message: string, feedback?: AppHandoffMenuFeedback, replaceOwnStatus?: boolean) => void;
@@ -388,8 +389,11 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   const assistant = new AssistantToolsController({
     host: (): PluginHost => host,
     engine, calls, createContext,
+    // TODO(mof-demo): Wire appHandoff/assistantInvocation as the native handoff arming implementation.
+    handoffArming: options.assistantHandoffArming,
     getActiveTabId: () => options.getActiveDocumentTab?.().id,
     getSelectionIds: () => options.getActiveDocument()?.selection.objectIds ?? [],
+    captureSelection: options.captureSelection,
     runWrite: options.runAssistantWrite ?? (apply => {
       const port = getAssistantHistoryPort();
       if (!port.runWrite) throw new Error("The document window provides no assistant write gate.");
@@ -443,6 +447,10 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
 
     override async invokeAssistantTool(...args: Parameters<PluginHost["invokeAssistantTool"]>) {
       return this.withInvocationFrame(() => super.invokeAssistantTool(...args), args[2]);
+    }
+
+    override async invokeSharedAssistantTool(...args: Parameters<PluginHost["invokeSharedAssistantTool"]>) {
+      return this.withInvocationFrame(() => super.invokeSharedAssistantTool(...args), args[2]);
     }
 
     override async invokeRequestTool(...args: Parameters<PluginHost["invokeRequestTool"]>) {

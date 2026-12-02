@@ -29,6 +29,7 @@ use std::{
 };
 
 mod launch_race;
+mod parameters;
 
 const PLUGIN: &str = "org.chemdraft.handoff.crystalBuilder";
 const COMMAND: &str = "plugin.crystalBuilder.build";
@@ -101,6 +102,8 @@ fn shared_companion_pipeline_fixtures_match_sdk_validation() {
 
 fn build(combination: &str) -> ApprovedBuild {
     ApprovedBuild {
+        options: Default::default(),
+        candidates: Default::default(),
         app_id: APP_ID.into(),
         pipeline: "mofBuild".into(),
         combination: combination.into(),
@@ -476,7 +479,7 @@ fn build_dialog_open_failure_preserves_the_allowance() {
 }
 
 #[test]
-fn native_handoff_commands_expose_no_arming_endpoint() {
+fn native_handoff_commands_expose_no_menu_arming_endpoint() {
     let host = include_str!("endpoint.rs");
     let names: Vec<&str> = host
         .split("#[tauri::command]")
@@ -495,6 +498,7 @@ fn native_handoff_commands_expose_no_arming_endpoint() {
         names,
         [
             "app_handoff_menu_invocation",
+            "app_handoff_assistant_invocation",
             "app_handoff_call",
             "app_handoff_consent_list",
             "app_handoff_consent_revoke",
@@ -3489,7 +3493,9 @@ fn ended(result: Result<RunResult, JobError>) -> Ended {
             sequence,
             ..
         }) => Ended::Failed(code, message, sequence.map(|sequence| sequence.attempts)),
-        Ok(RunResult::Declined) => panic!("a build job never declines"),
+        Ok(RunResult::Candidates { .. } | RunResult::Declined) => {
+            panic!("a build job never declines")
+        }
         Err(JobError::Refused(message)) => Ended::Refused(message),
         Err(JobError::Failed(failure, sequence)) => Ended::Failed(
             failure.code,

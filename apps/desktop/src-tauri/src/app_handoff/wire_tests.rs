@@ -178,11 +178,15 @@ fn app_handoff_wire_fixtures_are_current() {
             encode(RunRequest {
                 app_id: id.into(),
                 pipeline: "mofBuild".into(),
-                combination: "pcu-N16-2x2x2".into(),
-                input: Some(Input {
-                    extension: Extension::Xyz,
-                    text: "2\n1\nC 0 0 0\nX 1 0 0\n0 1 S\n".into(),
-                }),
+                combination: Some("pcu-N16-2x2x2".into()),
+                candidates: None,
+                input: Candidate {
+                    input: Some(Input {
+                        extension: Extension::Xyz,
+                        text: "2\n1\nC 0 0 0\nX 1 0 0\n0 1 S\n".into(),
+                    }),
+                    ..Default::default()
+                },
                 open_output: Some(true),
                 warnings: None,
                 retry: None,
@@ -194,8 +198,12 @@ fn app_handoff_wire_fixtures_are_current() {
             encode(RunRequest {
                 app_id: id.into(),
                 pipeline: "mofBuild".into(),
-                combination: "pcu-N16-2x2x2".into(),
-                input: None,
+                combination: Some("pcu-N16-2x2x2".into()),
+                candidates: None,
+                input: Candidate {
+                    input: None,
+                    ..Default::default()
+                },
                 open_output: None,
                 warnings: Some(vec![
                     "2 carboxylic acids cut to connection points (X).".into(),
@@ -250,6 +258,68 @@ fn app_handoff_wire_fixtures_are_current() {
         })
         .unwrap(),
     );
+    values.insert(
+        "run-companion-request-candidates".into(),
+        encode(RunRequest {
+            app_id: id.into(),
+            pipeline: "mofBuild".into(),
+            combination: None,
+            input: Candidate::default(),
+            candidates: Some(vec![
+                Candidate {
+                    parameters: Some(BTreeMap::from([("topology".into(), "pcu".into())])),
+                    inputs: Some(BTreeMap::from([(
+                        "edge".into(),
+                        Input {
+                            extension: Extension::Xyz,
+                            text: "1\nedge\nC 0 0 0\n".into(),
+                        },
+                    )])),
+                    input: None,
+                },
+                Candidate {
+                    parameters: Some(BTreeMap::from([("topology".into(), "dia".into())])),
+                    inputs: Some(BTreeMap::from([(
+                        "edge".into(),
+                        Input {
+                            extension: Extension::Xyz,
+                            text: "1\nedge\nN 0 0 0\n".into(),
+                        },
+                    )])),
+                    input: None,
+                },
+            ]),
+            open_output: None,
+            warnings: None,
+            retry: None,
+        })
+        .unwrap(),
+    );
+    values.insert(
+        "run-companion-done-candidates".into(),
+        encode(RunResult::Candidates {
+            candidates: vec![
+                CandidateResult::Done {
+                    index: 0,
+                    steps: vec![StepResult {
+                        id: "build".into(),
+                        json: json!({"ok": true}),
+                    }],
+                },
+                CandidateResult::Failed {
+                    index: 1,
+                    steps: vec![],
+                    diagnostic: Some(Box::new(Diagnostic {
+                        step: "build".into(),
+                        exit_code: Some(2),
+                        json: None,
+                        stderr_tail: None,
+                    })),
+                },
+            ],
+        })
+        .unwrap(),
+    );
     // API 0.1.29 bounded retry: request, a result from the second input, and a later failure.
     let when = RetryCondition {
         step: "build".into(),
@@ -261,11 +331,15 @@ fn app_handoff_wire_fixtures_are_current() {
         encode(RunRequest {
             app_id: id.into(),
             pipeline: "mofBuild".into(),
-            combination: BUILD.into(),
-            input: Some(Input {
-                extension: Extension::Xyz,
-                text: "2\n1\nC 0 0 0\nX 1 0 0\n0 1 S\n".into(),
-            }),
+            combination: Some(BUILD.into()),
+            candidates: None,
+            input: Candidate {
+                input: Some(Input {
+                    extension: Extension::Xyz,
+                    text: "2\n1\nC 0 0 0\nX 1 0 0\n0 1 S\n".into(),
+                }),
+                ..Default::default()
+            },
             open_output: Some(true),
             warnings: None,
             retry: Some(Retry {
@@ -457,6 +531,7 @@ fn app_handoff_wire_fixtures_are_current() {
                 Request::Status(request) => encode(request),
                 Request::Send(request) => encode(request),
                 Request::Run(request) => encode(request),
+                Request::Open(request) => encode(request),
             };
             assert_eq!(decoded.unwrap(), current);
         }
@@ -470,6 +545,34 @@ fn app_handoff_wire_fixtures_are_current() {
     let mut expected: Vec<_> = values.keys().map(|name| format!("{name}.json")).collect();
     expected.sort();
     assert_eq!(actual, expected);
+    let files = [
+        (
+            "open-companion-output-request",
+            encode(OpenRequest { candidate: 0 }).unwrap(),
+        ),
+        (
+            "open-companion-output-opened",
+            encode(OpenResult::Opened).unwrap(),
+        ),
+    ];
+    let subdirectory = directory.join("v0.1.30");
+    if update {
+        fs::create_dir_all(&subdirectory).unwrap();
+    }
+    for (name, value) in files {
+        let path = subdirectory.join(format!("{name}.json"));
+        if update {
+            fs::write(
+                &path,
+                format!("{}\n", serde_json::to_string_pretty(&value).unwrap()),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap(),
+            value
+        );
+    }
 }
 
 #[test]
