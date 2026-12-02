@@ -575,7 +575,9 @@ export class AssistantToolsController implements PluginHostAssistant {
       return host.invokeSharedAssistantTool(owner, call, signal, binding);
     }
     const handoff = this.options.handoffArming ?? unavailableHandoffArming;
-    const invocationId = crypto.randomUUID();
+    // Bind the opaque relay ID to the routed tool so Rust can check the installed declaration.
+    // Shared tool names cannot contain a hyphen.
+    const invocationId = `${call.name}-${crypto.randomUUID()}`;
     let disarming: Promise<void> | undefined;
     const disarm = () => disarming ??= Promise.resolve().then(() => handoff.disarmAssistantToolHandoff({ pluginId, invocationId }));
     const disarmOnAbort = () => { void disarm().catch(() => console.warn(`Shared assistant tool handoff could not be disarmed for "${pluginId}".`)); };

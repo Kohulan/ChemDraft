@@ -58,6 +58,21 @@ pub(super) fn is_assistant_command(command: &str) -> bool {
     command.starts_with(ASSISTANT_PREFIX)
 }
 
+pub(super) fn assistant_tool_name(invocation_id: &str) -> Option<&str> {
+    let (name, nonce) = invocation_id.split_once('-')?;
+    (name.len() <= 48
+        && name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_')
+        && super::wire::id(nonce))
+    .then_some(name)
+}
+
+pub(super) fn assistant_command_tool(command: &str) -> Option<&str> {
+    assistant_tool_name(command.strip_prefix(ASSISTANT_PREFIX)?)
+}
+
 type ArmKey = (String, Option<String>);
 
 const NO_ARMING: &str = "Start app handoff from the plugin's native menu.";
@@ -162,7 +177,7 @@ impl State {
             || request_id.len() > 256
             || request_id.chars().any(char::is_control)
             || invocation_id.len() > 256
-            || !super::wire::id(invocation_id)
+            || assistant_tool_name(invocation_id).is_none()
         {
             return Err("Invalid assistant handoff invocation.".into());
         }
@@ -422,15 +437,16 @@ impl Arm {
         !*self.invalidated.borrow() && (!self.is_assistant() || Instant::now() < self.expires)
     }
 
-    pub(super) fn take_candidate_outputs(&self) -> Result<CandidateOutputs, String> {
+    pub(super) fn take_candidate_outputs(&self, index: usize) -> Result<CandidateOutputs, String> {
         Submission::assert_used_locked(self, &self.stage.lock().unwrap())?;
-        self.candidate_outputs
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| {
-                "No companion candidate output is available to open for this invocation.".into()
-            })
+        let mut outputs = self.candidate_outputs.lock().unwrap();
+        let available = outputs
+            .as_ref()
+            .ok_or("No companion candidate output is available to open for this invocation.")?;
+        if !available.has_output(index) {
+            return Err("The selected companion candidate has no output to open.".into());
+        }
+        Ok(outputs.take().unwrap())
     }
 
     /// Ends the click. Waits for a launch already inside the gate to start its process or open;

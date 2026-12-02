@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const INPUT_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_CANDIDATES: usize = 6;
-pub(super) const MAX_NAMED_INPUTS: usize = 4;
+pub(super) const MAX_NAMED_INPUTS: usize = 32;
+const NAMED_INPUT_BYTES: usize = 4 * INPUT_BYTES;
 pub(super) const MAX_PARAMETERS: usize = 8;
 pub(super) const SEND_BYTES: usize = 5 * INPUT_BYTES;
 pub(super) const STDERR_BYTES: usize = 256 * 1024;
@@ -92,8 +93,31 @@ pub(super) struct Input {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum NamedInputExtension {
+    Xyz,
+    Cgd,
+}
+
+impl NamedInputExtension {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Xyz => "xyz",
+            Self::Cgd => "cgd",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NamedInput {
+    pub extension: NamedInputExtension,
+    pub text: String,
+}
+
 pub(super) type Parameters = BTreeMap<String, String>;
-pub(super) type NamedInputs = BTreeMap<String, Input>;
+pub(super) type NamedInputs = BTreeMap<String, NamedInput>;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -323,12 +347,15 @@ impl Candidate {
             return Err("A companion request cannot mix single and named inputs.".into());
         }
         if let Some(input) = &self.input {
-            Self::validate_input(input)?;
+            if input.extension != Extension::Xyz {
+                return Err("Companion confirmation supports only XYZ single input.".into());
+            }
+            Self::validate_size(&input.text)?;
         }
         if let Some(inputs) = &self.inputs {
             let mut names = BTreeSet::new();
             if !(1..=MAX_NAMED_INPUTS).contains(&inputs.len()) {
-                return Err("Supply one to four named companion inputs.".into());
+                return Err("Supply one to 32 named companion inputs.".into());
             }
             for (name, input) in inputs {
                 if !input_name(name) || !names.insert(name.to_ascii_lowercase()) {
@@ -336,20 +363,20 @@ impl Candidate {
                         "Companion input names must be safe and unique, ignoring case.".into(),
                     );
                 }
-                Self::validate_input(input)?;
+                Self::validate_size(&input.text)?;
+                if input.extension == NamedInputExtension::Cgd && input.text.contains('\0') {
+                    return Err("CGD input must be UTF-8 text without NUL.".into());
+                }
             }
-            if inputs.values().map(|input| input.text.len()).sum::<usize>() > 2 * INPUT_BYTES {
-                return Err("The named companion inputs exceed 2 MiB in total.".into());
+            if inputs.values().map(|input| input.text.len()).sum::<usize>() > NAMED_INPUT_BYTES {
+                return Err("The named companion inputs exceed 4 MiB in total.".into());
             }
         }
         Ok(())
     }
 
-    fn validate_input(input: &Input) -> Result<(), String> {
-        if input.extension != Extension::Xyz {
-            return Err("Companion confirmation supports only XYZ input.".into());
-        }
-        if input.text.len() > INPUT_BYTES {
+    fn validate_size(text: &str) -> Result<(), String> {
+        if text.len() > INPUT_BYTES {
             return Err("The companion input exceeds 1 MiB.".into());
         }
         Ok(())
@@ -505,6 +532,8 @@ pub(super) enum CandidateResult {
     Failed {
         index: usize,
         steps: Vec<StepResult>,
+        code: RunCode,
+        message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<Box<Diagnostic>>,
     },

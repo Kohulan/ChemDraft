@@ -234,6 +234,43 @@ const invocation = { commandId: handoffCommand, pluginId: handoffManifest.id, no
 const handoffSend = { appId: "opaque", fileName: "model", extension: "cif" as const, text: "test data" };
 
 describe("Worker app handoff", () => {
+  it("opens a batch output through the live menu command's worker relay", async () => {
+    const manifest = parsePluginManifest({ ...handoffManifest, companions: [{
+      id: "mofBuild", tool: { macos: "Contents/MacOS/xtal", windows: "xtal.exe" }, testedVersions: ["1.0.0"],
+      parameters: [{ name: "topology", label: "Topology", pattern: "^[a-z]+$", maxLength: 16 }],
+      steps: [
+        { id: "preflight", args: ["capabilities", "--json"], timeoutSeconds: 5 },
+        { id: "build", args: ["{param.topology}", "{inputDir}", "{inputStem.net}", "{outputFile:cif}"], timeoutSeconds: 10,
+          inputs: [{ name: "net", extension: "cgd" }] }
+      ]
+    }] });
+    const transport = vi.fn(async (_invocation, method) => method === "runCompanion"
+      ? { status: "done", candidates: [{ status: "done", index: 0, steps: [] }] }
+      : { status: "opened" });
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: handoffProvenance, forCall: handoffProvenance },
+      appHandoffTransport: transport
+    });
+    const request = { appId: "opaque", pipeline: "mofBuild", candidates: [
+      { parameters: { topology: "pcu" }, inputs: { net: { extension: "cgd" as const, text: "NAME pcu" } } }
+    ] };
+    const bridge = startWorkerRoutedPlugin({ manifest, commandHandlers: { [handoffCommand]: async ({ apps }) => {
+      expect(await apps!.runCompanion(request)).toMatchObject({ status: "done", candidates: [{ index: 0 }] });
+      return apps!.openCompanionOutput!({ candidate: 0 });
+    } } });
+    try {
+      await bridge.whenReady();
+      host.registerPlugin(manifest, createWorkerRoutedOptions(manifest, bridge));
+      await expect(host.invokeAppHandoffMenuCommand(invocation)).resolves.toEqual({ status: "opened" });
+      expect(transport.mock.calls).toEqual([
+        [invocation, "runCompanion", request],
+        [invocation, "openCompanionOutput", { candidate: 0 }]
+      ]);
+    } finally {
+      bridge.terminate();
+    }
+  });
+
   it.each(["status", "failure", "throw"])("bounds a handoff command's %s before crossing the Worker port", async kind => {
     const host = new PluginHost({ appHandoffProvenance: { forRegistration: handoffProvenance, forCall: handoffProvenance } });
     const text = "🧪".repeat(600);

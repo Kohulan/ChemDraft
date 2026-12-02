@@ -1,7 +1,7 @@
 import { boundedHandoffText, PluginAppHandoffLimits } from "@chemdraft/plugin-api";
 import { z } from "zod";
 
-const { warningCount, warningCharacters, retryInputs, retryLabelCharacters } = PluginAppHandoffLimits;
+const { warningCount, warningCharacters, retryInputs, retryLabelCharacters, namedInputCount } = PluginAppHandoffLimits;
 const displayText = z.string().min(1).refine(value => !value.includes("\0"));
 const attributedText = (limit: number) => z.string().min(1).refine(value =>
   value.length <= limit * 2 && boundedHandoffText(value, limit, false) === value);
@@ -15,11 +15,16 @@ const parameters = z.array(z.object({
   label: attributedText(60),
   value: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/u).refine(value => !value.includes(".."))
 }).strict()).max(8).optional();
+const composition = z.object({ formula: z.string().regex(/^(?:[A-Z][a-z]?[0-9]*)+$/u),
+  atomCount: z.number().int().safe().positive() });
+const fileCount = z.number().int().min(1).max(namedInputCount);
 const header = z.object({
   title: z.string().min(1).max(256).refine(value => !value.includes("\0")),
   appName: displayText,
   pluginName: attributedText(80).optional(),
   parameters,
+  namedCompositions: z.array(composition.extend({ fileCount }).strict()).max(namedInputCount).optional(),
+  topologyFileCount: fileCount.optional(),
   warnings: z.array(attributedText(warningCharacters)).max(warningCount).optional()
 });
 
@@ -27,8 +32,7 @@ export const AppHandoffDialogSnapshotSchema = z.discriminatedUnion("mode", [
   header.extend({
     mode: z.literal("confirm"),
     pipeline: CompanionDialogIdSchema,
-    composition: z.object({ formula: z.string().regex(/^(?:[A-Z][a-z]?[0-9]*)+$/u),
-      atomCount: z.number().int().safe().positive() }).strict().optional(),
+    composition: composition.strict().optional(),
     suggestedCombination: z.union([CompanionDialogIdSchema, z.literal("")]),
     combinations: z.record(CompanionDialogIdSchema, combination),
     /** API 0.1.29: the bounded retry this one confirmation covers. `attempts` includes the first. */

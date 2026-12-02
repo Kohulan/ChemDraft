@@ -786,20 +786,31 @@ describe("0.1.30 companion handoff", () => {
     }
   });
 
-  it("refuses ambiguous, unsafe and oversized named input requests", () => {
+  it("accepts up to 32 named XYZ and CGD inputs within the byte limits", () => {
     const request = { appId: "app", pipeline: "mofBuild" };
     const schema = PluginAppHandoffSchemas.runCompanion.request;
     expect(schema.parse({ ...request, ...candidate })).toEqual({ ...request, ...candidate });
     const text = "é".repeat(PluginAppHandoffLimits.inputBytes / 2);
-    const input = { extension: "xyz", text };
+    const input = { extension: "cgd", text };
+    const full = Object.fromEntries(Array.from({ length: 32 }, (_, index) =>
+      [`node${index}`, { ...input, text: index < 4 ? text : "" }]));
     for (const inputs of [
       { "../node": input }, { NUL: input }, { foo: input, FOO: input },
-      { a: input, b: input, c: { ...input, text: "x" } }, { a: { ...input, text: text + "x" } }
+      { ...full, extra: { ...input, text: "" } }, { ...full, node4: { ...input, text: "x" } },
+      { a: { ...input, text: text + "x" } }, { a: { ...input, text: "x\0" } },
+      { a: { ...input, text: "\uD800" } }
     ]) {
       expect(schema.safeParse({ ...request, inputs }).success).toBe(false);
     }
-    expect(schema.safeParse({ ...request, inputs: { a: input, b: input } }).success).toBe(true);
-    expect(schema.safeParse({ ...request, ...candidate, input }).success).toBe(false);
+    expect(schema.safeParse({ ...request, inputs: full }).success).toBe(true);
+    expect(schema.safeParse({ ...request, input }).success).toBe(false);
+    expect(PluginAppHandoffSchemas.sendFile.request.safeParse({ appId: "app", fileName: "topology", ...input }).success).toBe(false);
+    expect(schema.safeParse({ ...request, ...candidate, input: candidate.inputs.node }).success).toBe(false);
+    const inputs = Object.entries(full).map(([name, { extension }]) => ({ name, extension }));
+    const withDeclarations = (inputs: unknown[]) => ({ ...pipeline, steps: [pipeline.steps[0],
+      { ...pipeline.steps[1], inputs, args: ["run", "{inputDir}", "{inputStem.node0}"] }] });
+    expect(PluginCompanionPipelineSchema.safeParse(withDeclarations(inputs)).success).toBe(true);
+    expect(PluginCompanionPipelineSchema.safeParse(withDeclarations([...inputs, { name: "extra", extension: "cgd" }])).success).toBe(false);
   });
 
   it("requires one to six mutually exclusive candidates and validates the output index", () => {

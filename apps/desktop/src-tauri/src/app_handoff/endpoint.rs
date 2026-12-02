@@ -285,8 +285,14 @@ pub(crate) fn app_handoff_assistant_invocation(
             invocation_id,
         } => {
             Platform::current()?;
-            if !Plugin::read(window.app_handle(), &plugin_id)?.shares_assistant_tools() {
-                return Err("Assistant app handoff requires assistant.tools.share.".into());
+            let tool = arming::assistant_tool_name(&invocation_id)
+                .ok_or("Invalid assistant handoff invocation.")?;
+            // Reading the installed plugin also enforces provenance and both handoff permissions.
+            if !Plugin::read(window.app_handle(), &plugin_id)?.declares_shared_assistant_tool(tool)
+            {
+                return Err(
+                    "Assistant app handoff requires a declared shared assistant tool.".into(),
+                );
             }
             let invocation = state.arms.arm_assistant(
                 &plugin_id,
@@ -386,7 +392,7 @@ pub(crate) async fn app_handoff_call(
                 .send(submission.expect("side-effecting request"), request)
                 .await?,
         ),
-        Request::Open(request) => wire::encode(context.open_candidate(request.candidate)?),
+        Request::Open(request) => wire::encode(context.open_candidate(request.candidate).await?),
         Request::Run(request) => wire::encode(
             context
                 .confirm_and_run(submission.expect("side-effecting request"), request)
@@ -397,7 +403,8 @@ pub(crate) async fn app_handoff_call(
 
 fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
     if arming::is_assistant_command(command) {
-        plugin.shares_assistant_tools()
+        arming::assistant_command_tool(command)
+            .is_some_and(|tool| plugin.declares_shared_assistant_tool(tool))
     } else {
         plugin.owns_menu_command(command) && current_command(app, command)
     }
@@ -663,13 +670,13 @@ impl Context<'_> {
         for input in inputs {
             let validation = pipeline
                 .validate_candidate(combination, input)
-                .and_then(|()| input.input.as_ref().map(dialogs::composition).transpose());
+                .and_then(|()| dialogs::candidate_composition(input));
             match validation {
                 Ok(composition) => compositions.push(composition),
                 Err(message) => return Ok(run_failed(RunCode::BadParam, message)),
             }
         }
-        let composition = compositions[0].as_ref();
+        let composition = &compositions[0];
         // API 0.1.29: every alternative input passes `retry::variants` before any box.
         let retry = match (&request.retry, &request.input.input) {
             (None, _) => None,
@@ -737,17 +744,16 @@ impl Context<'_> {
         };
         let snapshot =
             if native_confirmation.is_none() {
-                let parameters = dialogs::parameter_labels(&pipeline, &request.input);
+                let details = composition.details(&pipeline, &request.input);
                 let snapshot = dialogs::confirmation_snapshot(
                     &pipeline,
                     &target.name,
                     &plugin_name,
                     combination,
-                    composition,
+                    &details,
                     &warnings,
                     retry_notice,
-                )
-                .and_then(|snapshot| dialogs::with_parameters(snapshot, &parameters));
+                );
                 match snapshot {
                     Ok(snapshot) => Some(snapshot),
                     Err(_) => return Ok(run_failed(
@@ -816,19 +822,20 @@ impl Context<'_> {
             .await
             .map_err(|_| "The native companion supervisor stopped unexpectedly.")?;
         }
-        let graph = compositions
-            .into_iter()
-            .next()
-            .flatten()
-            .map(|composition| composition.graph_digest);
-        self.run_and_offer_rebuild(proof, pipeline, target, grant, build, graph)
+        self.run_and_offer_rebuild(proof, pipeline, target, grant, build, composition)
             .await
     }
 
-    fn open_candidate(&self, index: usize) -> Result<OpenResult, String> {
-        let outputs = self.arm.take_candidate_outputs()?;
-        let proof = Submission(self.arm.clone());
-        outputs.open(self.window, &proof, index)
+    async fn open_candidate(&self, index: usize) -> Result<OpenResult, String> {
+        let window = self.window.clone();
+        let arm = self.arm.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let outputs = arm.take_candidate_outputs(index)?;
+            let proof = Submission(arm);
+            outputs.open(&window, &proof, index)
+        })
+        .await
+        .map_err(|_| "The native companion supervisor stopped unexpectedly.")?
     }
 
     async fn question(
@@ -873,7 +880,7 @@ impl Context<'_> {
         target: App,
         grant: Row,
         build: ApprovedBuild,
-        graph: Option<String>,
+        composition: &dialogs::CandidateComposition,
     ) -> Result<RunResult, String> {
         let state = self.app().state::<State>();
         let marker = state.begin_result(&grant);
@@ -928,7 +935,10 @@ impl Context<'_> {
         let session = ResultSession {
             build: job.build.clone(),
             template_digest: job.pipeline.digest(),
-            handoff_graph_digest: graph,
+            handoff_graph_digest: composition
+                .single
+                .as_ref()
+                .map(|value| value.graph_digest.clone()),
             consent: job.grant.clone(),
             rebuild_as: rebuild.clone(),
             expires: Instant::now() + ttl,
@@ -947,22 +957,21 @@ impl Context<'_> {
             &job.build.warnings,
         );
         // The offer ends with the click that ran the build (reload, close, or a new click).
-        let parameters = dialogs::parameter_labels(&job.pipeline, &job.build.options);
-        let action = match wire::encode(snapshot)
-            .and_then(|snapshot| dialogs::with_parameters(snapshot, &parameters))
-        {
-            Ok(snapshot) => {
-                self.question(
-                    snapshot,
-                    marker.subscribe(),
-                    Some(proof.invalidated()),
-                    ttl,
-                    None,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let details = composition.details(&job.pipeline, &job.build.options);
+        let action =
+            match wire::encode(snapshot).and_then(|snapshot| details.add_to_snapshot(snapshot)) {
+                Ok(snapshot) => {
+                    self.question(
+                        snapshot,
+                        marker.subscribe(),
+                        Some(proof.invalidated()),
+                        ttl,
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
         let session = state.take_result(self.plugin_id, &marker);
         if !dialogs::rebuild_requested(action) {
             return Ok(result);
@@ -1160,6 +1169,10 @@ pub(super) struct CandidateOutputs {
 }
 
 impl CandidateOutputs {
+    pub(super) fn has_output(&self, index: usize) -> bool {
+        self.outputs.get(index).is_some_and(Option::is_some)
+    }
+
     pub(super) fn open(
         mut self,
         host: &impl BuildHost,
@@ -1269,6 +1282,8 @@ impl BuildJob {
                     results.push(CandidateResult::Failed {
                         index,
                         steps,
+                        code: failure.code,
+                        message: failure.message,
                         diagnostic: failure.diagnostic,
                     });
                 }

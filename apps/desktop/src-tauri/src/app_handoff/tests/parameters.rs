@@ -68,7 +68,7 @@ fn parameters_and_placeholders_match_the_full_declared_value() {
             "{argument}"
         );
     }
-    for pattern in ["a", "^(abc$", r"^abc\$"] {
+    for pattern in ["a", "^(abc$", r"^abc\$", "^foo)|b|(bar$"] {
         let mut invalid = manifest.clone();
         invalid["parameters"][0]["pattern"] = json!(pattern);
         assert!(
@@ -78,6 +78,16 @@ fn parameters_and_placeholders_match_the_full_declared_value() {
                 .is_err(),
             "{pattern}"
         );
+    }
+    let mut alternation = manifest;
+    alternation["parameters"][0]["pattern"] = json!("^a|ab$");
+    let pipeline: Pipeline = serde_json::from_value(alternation).unwrap();
+    pipeline.validate().unwrap();
+    for value in ["a", "ab"] {
+        assert!(pipeline.validate_candidate("", &candidate(value)).is_ok());
+    }
+    for value in ["axb", "cab"] {
+        assert!(pipeline.validate_candidate("", &candidate(value)).is_err());
     }
 }
 
@@ -100,20 +110,38 @@ fn named_inputs_are_portable_exact_and_byte_bounded() {
             .validate()
             .is_err());
     }
-    let mut request = json!({"appId": APP_ID, "pipeline": "mofBuild", "inputs": {
-        "edge": {"extension": "xyz", "text": "é".repeat(INPUT_BYTES / 2)},
-        "node": {"extension": "xyz", "text": "a".repeat(INPUT_BYTES)},
-    }});
+    let mut request = json!({"appId": APP_ID, "pipeline": "mofBuild", "inputs": {}});
+    for index in 0..32 {
+        request["inputs"][format!("node{index}")] = json!({
+            "extension": "cgd", "text": if index < 4 { "é".repeat(INPUT_BYTES / 2) } else { String::new() }
+        });
+    }
     assert!(Call::parse(run_call(request.clone())).is_ok());
-    request["inputs"]["another"] = json!({"extension": "xyz", "text": "x"});
+    request["inputs"]["another"] = json!({"extension": "xyz", "text": ""});
     assert!(Call::parse(run_call(request.clone())).is_err());
     request["inputs"].as_object_mut().unwrap().remove("another");
-    request["inputs"]["node"]["text"] = json!("a".repeat(INPUT_BYTES + 1));
-    assert!(Call::parse(run_call(request)).is_err());
+    request["inputs"]["node4"]["text"] = json!("x");
+    assert!(matches!(Call::parse(run_call(request)), Err(message) if message.contains("4 MiB")));
+    for (text, error) in [
+        ("é".repeat(INPUT_BYTES / 2) + "a", "1 MiB"),
+        ("abc\0def".into(), "without NUL"),
+    ] {
+        let request = json!({"appId": APP_ID, "pipeline": "mofBuild", "inputs": {
+            "topology": {"extension": "cgd", "text": text}
+        }});
+        assert!(matches!(Call::parse(run_call(request)), Err(message) if message.contains(error)));
+    }
 
     let dir = TestDir::new();
     let files = TempFiles::new(&dir.0, PLUGIN).unwrap();
-    let data = candidate("1x1x1");
+    let mut data = candidate("1x1x1");
+    data.inputs.as_mut().unwrap().insert(
+        "topology".into(),
+        serde_json::from_value(json!({
+            "extension": "cgd", "text": "CRYSTAL\nNAME pcu\nEND\n"
+        }))
+        .unwrap(),
+    );
     files
         .write_named_inputs(data.inputs.as_ref().unwrap())
         .unwrap();
@@ -125,27 +153,96 @@ fn named_inputs_are_portable_exact_and_byte_bounded() {
         fs::read_to_string(files.root.join("edge.xyz")).unwrap(),
         XYZ
     );
-    assert_eq!(fs::read_dir(&files.root).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_to_string(files.root.join("topology.cgd")).unwrap(),
+        "CRYSTAL\nNAME pcu\nEND\n"
+    );
+    assert_eq!(fs::read_dir(&files.root).unwrap().count(), 3);
+    let mut manifest = parameterized();
+    manifest["steps"][1]["inputs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "topology", "extension": "cgd"}));
+    let pipeline: Pipeline = serde_json::from_value(manifest).unwrap();
+    pipeline.validate().unwrap();
+    pipeline.validate_candidate("", &data).unwrap();
     let mut missing = data;
     missing.inputs.as_mut().unwrap().remove("edge");
-    let pipeline: Pipeline = serde_json::from_value(parameterized()).unwrap();
     assert!(pipeline.validate_candidate("", &missing).is_err());
 }
 
 #[test]
 fn candidate_confirmation_lists_every_choice_in_one_message() {
     let pipeline: Pipeline = serde_json::from_value(parameterized()).unwrap();
-    let message = dialogs::build_confirmation(
-        &pipeline,
-        "",
-        &[candidate("exit"), candidate("1x1x1")],
-        &[None, None],
-        &[],
-        None,
-        true,
+    let candidates = [candidate("exit"), candidate("1x1x1")];
+    let compositions = candidates
+        .each_ref()
+        .map(|input| dialogs::candidate_composition(input).unwrap());
+    let message =
+        dialogs::build_confirmation(&pipeline, "", &candidates, &compositions, &[], None, true);
+    assert!(message.contains("Candidate 1\n2 XYZ files: CX2 (3 atoms each)\nRepeat: exit"));
+    assert!(message.contains("Candidate 2\n2 XYZ files: CX2 (3 atoms each)\nRepeat: 1x1x1"));
+}
+
+#[test]
+fn named_xyz_uses_single_input_validation_and_groups_the_build_and_rebuild_details() {
+    let mut manifest = parameterized();
+    manifest["combinations"] = json!({"small": {"rebuildAs": "large"}, "large": {}});
+    let mut input = candidate("1x1x1");
+    let files = input.inputs.as_mut().unwrap();
+    let block = files["edge"].clone();
+    for index in 0..28 {
+        files.insert(format!("block{index}"), block.clone());
+    }
+    files.insert(
+        "topology".into(),
+        serde_json::from_value(json!({"extension": "cgd", "text": "NAME pcu"})).unwrap(),
     );
-    assert!(message.contains("Candidate 1\nInput files: edge.xyz, nodeA.xyz\nRepeat: exit"));
-    assert!(message.contains("Candidate 2\nInput files: edge.xyz, nodeA.xyz\nRepeat: 1x1x1"));
+    manifest["steps"][1]["inputs"] = Value::Array(
+        files
+            .iter()
+            .map(|(name, file)| json!({"name": name, "extension": file.extension}))
+            .collect(),
+    );
+    let pipeline: Pipeline = serde_json::from_value(manifest).unwrap();
+    pipeline.validate().unwrap();
+    pipeline.validate_candidate("small", &input).unwrap();
+    let composition = dialogs::candidate_composition(&input).unwrap();
+    let details = composition.details(&pipeline, &input);
+    let confirm =
+        dialogs::confirmation_snapshot(&pipeline, "App", "Plugin", "small", &details, &[], None)
+            .unwrap();
+    let rebuild = details
+        .add_to_snapshot(
+            serde_json::to_value(dialogs::result_snapshot(
+                &pipeline,
+                "App",
+                "Plugin",
+                "small",
+                "large",
+                None,
+                &[],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    for snapshot in [confirm, rebuild] {
+        assert_eq!(
+            snapshot["namedCompositions"],
+            json!([{"formula": "CX2", "atomCount": 3, "fileCount": 30}])
+        );
+        assert_eq!(snapshot["topologyFileCount"], 1);
+    }
+    input
+        .inputs
+        .as_mut()
+        .unwrap()
+        .get_mut("block0")
+        .unwrap()
+        .text = "1\nInvalid\nC NaN 0 0\n".into();
+    assert!(dialogs::candidate_composition(&input)
+        .unwrap_err()
+        .contains("block0.xyz"));
 }
 
 fn assistant_call(invocation: &MenuInvocation) -> Value {
@@ -161,12 +258,18 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
     let state = State::default();
     let now = Instant::now();
     let mut invocation = state
-        .arm_assistant(PLUGIN, "request-one", "invocation-one", now, || false)
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-invocation-one",
+            now,
+            || false,
+        )
         .unwrap();
     assert!(authorize_call(&State::default(), assistant_call(&invocation), now).is_err());
     let old = std::mem::replace(
         &mut invocation.command_id,
-        "assistant:invocation-two".into(),
+        "assistant:build_framework-invocation-two".into(),
     );
     assert!(authorize_call(&state, assistant_call(&invocation), now).is_err());
     invocation.command_id = old;
@@ -215,7 +318,8 @@ fn batch_preflights_once_continues_after_failure_and_opens_only_once() {
     };
     assert!(matches!(
         &candidates[0],
-        CandidateResult::Failed { index: 0, .. }
+        CandidateResult::Failed { index: 0, code: RunCode::ExitNonzero, message, .. }
+            if message == "Companion step \"build\" exited unsuccessfully."
     ));
     assert!(matches!(
         &candidates[1],
@@ -226,13 +330,16 @@ fn batch_preflights_once_continues_after_failure_and_opens_only_once() {
         ["capabilities", "run", "run", "inspect"]
     );
     assert!(host.opened.borrow().is_empty());
-    let outputs = proof.0.take_candidate_outputs().ok().unwrap();
+    // Failed and out-of-range candidates leave a later valid choice available.
+    assert!(proof.0.take_candidate_outputs(0).is_err());
+    assert!(proof.0.take_candidate_outputs(5).is_err());
+    let outputs = proof.0.take_candidate_outputs(1).ok().unwrap();
     assert!(matches!(
         outputs.open(&host, &proof, 1).unwrap(),
         OpenResult::Opened
     ));
     assert_eq!(host.opened.borrow().len(), 1);
-    assert!(proof.0.take_candidate_outputs().is_err());
+    assert!(proof.0.take_candidate_outputs(1).is_err());
 }
 
 #[test]

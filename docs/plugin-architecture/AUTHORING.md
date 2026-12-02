@@ -332,12 +332,14 @@ digit, or underscore and may additionally contain dots, plus signs, and hyphens.
 are refused. An argument can use `{param.topology}` or a fixed prefix such as `topology={param.topology}`. Supply one
 value for every declared parameter. The build and rebuild confirmations show each label and value.
 
-Declare `inputs: [{ name, extension: "xyz" }]` on one step for up to four named XYZ files. File names start with an ASCII
+Declare `inputs: [{ name, extension }]` on one step for up to 32 named XYZ or CGD files. File names start with an ASCII
 letter and contain at most 32 ASCII letters, digits, or underscores. Names must be unique when
-compared without case and portable to Windows. Run with `inputs: { [name]: { extension: "xyz", text } }`. The
-host writes the files as `<name>.xyz` in a fresh directory. Refer to that directory with `{inputDir}`
+compared without case and portable to Windows. Run with `inputs: { [name]: { extension, text } }` using
+the declared extension (`"xyz"` or `"cgd"`). The host writes each file as `<name>.<extension>` in a fresh directory. Refer to that directory with `{inputDir}`
 and to a declared stem with `{inputStem.<name>}`. Each file can contain up to 1 MiB of UTF-8 text,
-and all named files in one candidate can total up to 2 MiB. Single `input` with `{inputStem}`
+and all named files in one candidate can total up to 4 MiB. The host validates the XYZ files and
+groups identical formulas and atom counts in the build and rebuild confirmations. CGD topology files
+must be UTF-8 text without NUL. Single XYZ `input` with `{inputStem}`
 is also supported.
 
 Pass one to six `candidates: [{ parameters?, inputs?, input? }]` instead of the top-level parameters and inputs. The same
@@ -345,10 +347,11 @@ Pass one to six `candidates: [{ parameters?, inputs?, input? }]` instead of the 
 every candidate in order. The host checks the companion version once, then runs the remaining
 steps independently for each candidate, continuing after individual failures. The 600-second
 limit covers the entire batch, including preflight. The done result contains a `candidates` array
-with zero-based indexes, candidate status, completed step reports, and an optional diagnostic
-for failures. Candidate step reports cover the steps after the shared preflight. Batch runs open
+with zero-based indexes, candidate status, and completed step reports. A failed candidate includes
+its failure code and message and can include a diagnostic. Candidate step reports cover the steps after the shared preflight. Batch runs open
 no files. After the run, call `apps.openCompanionOutput({ candidate: index })` once in the same invocation
-to open a successful candidate's output in the chosen app. Batch runs are incompatible with `retry`
+to open a successful candidate's output in the chosen app. If the index has no output, you can
+correct it and try again within the same invocation. Batch runs are incompatible with `retry`
 and `openOutput: true`.
 
 For example, a pipeline declaring a `topology` parameter and named `node` and `edge` inputs can be

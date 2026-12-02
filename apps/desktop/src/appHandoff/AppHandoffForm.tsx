@@ -102,6 +102,13 @@ export function AppHandoffForm({
             ` · ${name === "topology" ? "net" : name} ${value ?? "removed"}`)
         }</p>
       </>}
+      {snapshot.namedCompositions?.map(({ formula, atomCount, fileCount }) =>
+        <p key={formula + ":" + atomCount} style={{ overflowWrap: "anywhere" }}>
+          {fileCount} XYZ {fileCount === 1 ? "file" : "files"}: {formula} · {atomCount} {atomCount === 1 ? "atom" : "atoms"} each
+        </p>)}
+      {snapshot.topologyFileCount && <p>
+        {snapshot.topologyFileCount} CGD topology {snapshot.topologyFileCount === 1 ? "file" : "files"}
+      </p>}
       {snapshot.parameters && snapshot.parameters.length > 0 &&
         <dl style={{ overflowWrap: "anywhere" }}>
           {snapshot.parameters.map(({ name, label, value }) =>

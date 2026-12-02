@@ -26,6 +26,8 @@ export const PluginAppHandoffLimits = {
   warningCount: 20,
   warningCharacters: 300,
   inputBytes: 1024 * 1024,
+  namedInputCount: 32,
+  namedInputBytes: 4 * 1024 * 1024,
   stepJsonBytes: 1024 * 1024,
   stderrTailBytes: 4 * 1024,
   parameterCharacters: 32,

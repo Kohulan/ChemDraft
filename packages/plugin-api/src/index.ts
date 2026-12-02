@@ -5,7 +5,8 @@ import {
   boundedHandoffText, PluginAppHandoffLimits, PluginAppHandoffSchemas as legacyHandoffSchemas,
   PluginCompanionPipelineSchema as legacyCompanionPipeline,
   PluginCompanionStepSchema as legacyCompanionStep, PluginCompanionRetrySchema,
-  PluginHandoffDiagnosticSchema, PluginHandoffRunCompanionResultSchema as legacyCompanionResult,
+  PluginHandoffDiagnosticSchema, PluginHandoffRunCompanionFailureCodeSchema,
+  PluginHandoffRunCompanionResultSchema as legacyCompanionResult,
   type PluginAppsAPI as LegacyPluginAppsAPI
 } from "./appHandoff";
 import { SharedAssistantToolContributionSchema, SharedAssistantToolPermission } from "./sharedAssistantTools";
@@ -67,7 +68,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  *   confirmation, differing from the first only in atom coordinates and by at most 0.1 Å per atom, tried
  *   only after a completed attempt whose declared report row is a finite number other than the declared
  *   one, with `attempts` and `variant` in the result.
- * 0.1.30 adds declared companion parameters, named XYZ inputs and consented candidate batches,
+ * 0.1.30 adds declared companion parameters, named XYZ and CGD inputs and consented candidate batches,
  *   plus shared assistant tools with the `assistant.tools.share` permission.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
@@ -106,11 +107,12 @@ export const PluginCompanionParameterSchema = z.object({
   maxLength: z.number().int().min(1).max(64)
 }).strict();
 
-const namedCompanionInput = z.object({ name: companionInputName, extension: z.literal("xyz") }).strict();
+const namedCompanionExtension = z.enum(["xyz", "cgd"]);
+const namedCompanionInput = z.object({ name: companionInputName, extension: namedCompanionExtension }).strict();
 const namesUnique = (names: string[]) => new Set(names.map(name => name.toLowerCase())).size === names.length;
 
 export const PluginCompanionStepSchema = legacyCompanionStep.extend({
-  inputs: z.array(namedCompanionInput).min(1).max(4)
+  inputs: z.array(namedCompanionInput).min(1).max(PluginAppHandoffLimits.namedInputCount)
     .refine(inputs => namesUnique(inputs.map(input => input.name)), "Companion input names must be unique, ignoring case.").optional()
 }).refine(step => step.input === undefined || step.inputs === undefined, "Declare single or named companion inputs.");
 
@@ -168,14 +170,18 @@ export type PluginCompanionParameter = z.infer<typeof PluginCompanionParameterSc
 const legacyCompanionRequest = legacyHandoffSchemas.runCompanion.request.innerType();
 const companionTextInput = legacyCompanionRequest.shape.input.unwrap();
 const companionEncoder = new TextEncoder();
-const namedCompanionInputs = z.record(companionInputName, companionTextInput).superRefine((inputs, ctx) => {
+const namedCompanionText = companionTextInput.extend({ extension: namedCompanionExtension })
+  .refine(input => input.extension !== "cgd" || !/[\u0000\uD800-\uDFFF]/u.test(input.text), {
+    path: ["text"], message: "CGD input must be UTF-8 text without NUL."
+  });
+const namedCompanionInputs = z.record(companionInputName, namedCompanionText).superRefine((inputs, ctx) => {
   const names = Object.keys(inputs);
-  if (names.length < 1 || names.length > 4 || !namesUnique(names)) {
-    ctx.addIssue({ code: "custom", message: "Supply one to four unique named XYZ inputs." });
+  if (names.length < 1 || names.length > PluginAppHandoffLimits.namedInputCount || !namesUnique(names)) {
+    ctx.addIssue({ code: "custom", message: "Supply one to 32 unique named companion inputs." });
   }
   if (Object.values(inputs).reduce((sum, input) => sum + companionEncoder.encode(input.text).length, 0) >
-      2 * PluginAppHandoffLimits.inputBytes) {
-    ctx.addIssue({ code: "custom", message: "Named inputs exceed 2 MiB in total." });
+      PluginAppHandoffLimits.namedInputBytes) {
+    ctx.addIssue({ code: "custom", message: "Named inputs exceed 4 MiB in total." });
   }
 });
 const candidateFields = {
@@ -213,7 +219,8 @@ const candidateResultFields = { index: candidateIndex, steps: candidateSteps };
 const candidateResults = z.array(z.discriminatedUnion("status", [
   z.object({ ...candidateResultFields, status: z.literal("done") }).strict(),
   z.object({
-    ...candidateResultFields, status: z.literal("failed"), diagnostic: PluginHandoffDiagnosticSchema.optional()
+    ...candidateResultFields, status: z.literal("failed"), code: PluginHandoffRunCompanionFailureCodeSchema,
+    message: z.string().min(1), diagnostic: PluginHandoffDiagnosticSchema.optional()
   }).strict()
 ])).min(1).max(6).refine(results => results.every((result, index) => result.index === index));
 

@@ -2,7 +2,7 @@ use super::{
     temp_files,
     wire::{
         id, input_name, optional, parameter_name, parameter_value, Candidate, Extension,
-        Parameters, MAX_NAMED_INPUTS, MAX_PARAMETERS,
+        NamedInputExtension, Parameters, MAX_NAMED_INPUTS, MAX_PARAMETERS,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -82,7 +82,7 @@ struct StepInput {
 #[serde(deny_unknown_fields)]
 struct NamedInput {
     name: String,
-    extension: Extension,
+    extension: NamedInputExtension,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,12 +108,17 @@ impl Parameter {
         {
             return Err("A companion parameter needs a safe name, plain label, anchored pattern, and length limit.".into());
         }
-        // An alternation or inline flag cannot escape the outer whole-value anchors.
-        RegexBuilder::new(&format!(r"\A(?:{})\z", self.pattern))
-            .size_limit(1024 * 1024)
-            .dfa_size_limit(1024 * 1024)
-            .build()
-            .map_err(|_| "A companion parameter pattern could not be compiled.".into())
+        let compile = |pattern: &str| {
+            RegexBuilder::new(pattern)
+                .size_limit(1024 * 1024)
+                .dfa_size_limit(1024 * 1024)
+                .build()
+                .map_err(|_| "A companion parameter pattern could not be compiled.".to_owned())
+        };
+        // Reject invalid syntax before wrapping it. An unmatched parenthesis could close the
+        // host's group and move an alternative outside the whole-value anchors.
+        compile(&self.pattern)?;
+        compile(&format!(r"\A(?:{})\z", self.pattern))
     }
 }
 
@@ -260,12 +265,10 @@ impl Pipeline {
             let mut names = BTreeSet::new();
             if !(1..=MAX_NAMED_INPUTS).contains(&inputs.len())
                 || inputs.iter().any(|input| {
-                    input.extension != Extension::Xyz
-                        || !input_name(&input.name)
-                        || !names.insert(input.name.to_ascii_lowercase())
+                    !input_name(&input.name) || !names.insert(input.name.to_ascii_lowercase())
                 })
             {
-                return Err("Declare up to four safe, unique XYZ input names.".into());
+                return Err("Declare up to 32 safe, unique companion input names.".into());
             }
         }
         if self.parameters.len() > MAX_PARAMETERS

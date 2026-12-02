@@ -336,7 +336,10 @@ describe("shared assistant tools", () => {
         const approved = await confirm();
         if (!approved) return { status: "declined" };
         outputAvailable = true;
-        return { status: "done", candidates: [{ index: 0, status: "failed", steps: [] }, { index: 1, status: "done", steps: [] }] };
+        return { status: "done", candidates: [
+          { index: 0, status: "failed", code: "exit-nonzero", message: "The candidate build failed.", steps: [] },
+          { index: 1, status: "done", steps: [] }
+        ] };
       }
       expect(args).toMatchObject({ method: "openCompanionOutput", request: { candidate: 1 } });
       if (!outputAvailable) throw "There is no confirmed companion output left to open.";
@@ -361,7 +364,9 @@ describe("shared assistant tools", () => {
       expect(call.name).toBe("build_framework");
       const apps = context.apps!;
       const build = await apps.runCompanion(request);
-      expect(build).toMatchObject({ status: "done", candidates: [{ status: "failed" }, { status: "done" }] });
+      expect(build).toMatchObject({ status: "done", candidates: [
+        { status: "failed", code: "exit-nonzero", message: "The candidate build failed." }, { status: "done" }
+      ] });
       expect(await apps.openCompanionOutput!({ candidate: 1 })).toEqual({ status: "opened" });
       await expect(apps.openCompanionOutput!({ candidate: 1 })).rejects.toThrow("no confirmed companion output left");
       return result;
@@ -379,6 +384,7 @@ describe("shared assistant tools", () => {
       expect(handler).toHaveBeenCalledOnce();
       expect(confirm).toHaveBeenCalledOnce();
       expect(launchOutput).toHaveBeenCalledOnce();
+      expect(invocationId).toMatch(/^build_framework-/);
       expect(native).toHaveBeenCalledWith("app_handoff_assistant_invocation", { action: {
         phase: "arm", pluginId: crystalBuilder.id, requestId, invocationId
       } }, undefined);

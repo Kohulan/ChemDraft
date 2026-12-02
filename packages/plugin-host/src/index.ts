@@ -3252,16 +3252,32 @@ export class PluginHost {
     if (!transport) throw new PluginHostError("App handoff requires the desktop app.");
     const manifest = this.requireRegisteredPlugin(pluginId).manifest;
     if (method === "runCompanion") {
-      const { pipeline, combination, input, retry, candidates } = parsed.data as PluginHandoffCompanionBuildRequest;
+      const build = parsed.data as PluginHandoffCompanionBuildRequest;
+      const { pipeline, combination, retry, candidates } = build;
       const declared = manifest.companions?.find(row => row.id === pipeline);
       if (!declared || (combination === undefined
         ? Object.keys(declared.combinations).length > 0
         : !Object.hasOwn(declared.combinations, combination))) {
         throw new PluginHostError("App handoff requires a pipeline and combination declared by the plugin.");
       }
-      const extension = declared.steps.find(step => step.input)?.input?.extension;
-      if ((candidates ?? [{ input }]).some(candidate => candidate.input?.extension !== extension)) {
-        throw new PluginHostError("App handoff requires the input extension declared by the companion pipeline.");
+      const inputStep = declared.steps.find(step => step.input || step.inputs);
+      const named = inputStep?.inputs ?? [];
+      const parameters = declared.parameters ?? [];
+      for (const candidate of candidates ?? [build]) {
+        if (candidate.input?.extension !== inputStep?.input?.extension) {
+          throw new PluginHostError("App handoff requires the input extension declared by the companion pipeline.");
+        }
+        if (Object.keys(candidate.inputs ?? {}).length !== named.length ||
+            named.some(({ name, extension }) => !Object.hasOwn(candidate.inputs!, name) ||
+              candidate.inputs![name].extension !== extension)) {
+          throw new PluginHostError("App handoff requires exactly the named inputs declared by the companion pipeline.");
+        }
+        // Rust checks pattern matches and input contents against the installed manifest before consent.
+        if (Object.keys(candidate.parameters ?? {}).length !== parameters.length ||
+            parameters.some(({ name, maxLength }) => !Object.hasOwn(candidate.parameters!, name) ||
+              candidate.parameters![name].length > maxLength)) {
+          throw new PluginHostError("App handoff requires exactly the parameters and lengths declared by the companion pipeline.");
+        }
       }
       // API 0.1.29: the retry condition names a step of this pipeline. Native code checks the inputs.
       if (retry && !declared.steps.some(step => step.id === retry.when.step)) {

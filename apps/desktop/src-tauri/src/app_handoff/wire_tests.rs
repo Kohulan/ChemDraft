@@ -35,7 +35,10 @@ fn crystal_builder_warning_bytes_match_the_documented_dialog_budget() {
             APP_NAME,
             PLUGIN_NAME,
             BUILD,
-            Some(&composition),
+            &dialogs::BuildDetails {
+                composition: Some(&composition),
+                ..Default::default()
+            },
             warnings,
             None,
         )
@@ -75,8 +78,17 @@ fn preflight_rejects_an_oversized_rebuild_even_without_warnings() {
     parameters.insert("rebuildAs".into(), "b".into());
     pipeline.combinations = [("a".into(), parameters), ("b".into(), BTreeMap::new())].into();
     assert!(pipeline.validate().is_ok());
-    let confirm =
-        |id| dialogs::confirmation_snapshot(&pipeline, APP_NAME, PLUGIN_NAME, id, None, &[], None);
+    let confirm = |id| {
+        dialogs::confirmation_snapshot(
+            &pipeline,
+            APP_NAME,
+            PLUGIN_NAME,
+            id,
+            &dialogs::BuildDetails::default(),
+            &[],
+            None,
+        )
+    };
     let snapshot = encode(dialogs::Snapshot::Confirm {
         title: "Confirm companion build",
         app_name: APP_NAME,
@@ -270,8 +282,8 @@ fn app_handoff_wire_fixtures_are_current() {
                     parameters: Some(BTreeMap::from([("topology".into(), "pcu".into())])),
                     inputs: Some(BTreeMap::from([(
                         "edge".into(),
-                        Input {
-                            extension: Extension::Xyz,
+                        NamedInput {
+                            extension: NamedInputExtension::Xyz,
                             text: "1\nedge\nC 0 0 0\n".into(),
                         },
                     )])),
@@ -281,8 +293,8 @@ fn app_handoff_wire_fixtures_are_current() {
                     parameters: Some(BTreeMap::from([("topology".into(), "dia".into())])),
                     inputs: Some(BTreeMap::from([(
                         "edge".into(),
-                        Input {
-                            extension: Extension::Xyz,
+                        NamedInput {
+                            extension: NamedInputExtension::Xyz,
                             text: "1\nedge\nN 0 0 0\n".into(),
                         },
                     )])),
@@ -309,6 +321,8 @@ fn app_handoff_wire_fixtures_are_current() {
                 CandidateResult::Failed {
                     index: 1,
                     steps: vec![],
+                    code: RunCode::ExitNonzero,
+                    message: "The companion build exited unsuccessfully.".into(),
                     diagnostic: Some(Box::new(Diagnostic {
                         step: "build".into(),
                         exit_code: Some(2),
@@ -387,7 +401,10 @@ fn app_handoff_wire_fixtures_are_current() {
             APP_NAME,
             PLUGIN_NAME,
             BUILD,
-            Some(&composition),
+            &dialogs::BuildDetails {
+                composition: Some(&composition),
+                ..Default::default()
+            },
             &[],
             Some(dialogs::RetryNotice::new(3, &when)),
         )
@@ -401,7 +418,10 @@ fn app_handoff_wire_fixtures_are_current() {
             APP_NAME,
             PLUGIN_NAME,
             BUILD,
-            Some(&composition),
+            &dialogs::BuildDetails {
+                composition: Some(&composition),
+                ..Default::default()
+            },
             &warnings,
             None,
         )
@@ -427,7 +447,10 @@ fn app_handoff_wire_fixtures_are_current() {
             APP_NAME,
             PLUGIN_NAME,
             BUILD,
-            Some(&composition),
+            &dialogs::BuildDetails {
+                composition: Some(&composition),
+                ..Default::default()
+            },
             &[],
             None,
         )

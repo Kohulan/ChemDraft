@@ -604,7 +604,7 @@ fn confirmation_size_preflight_uses_the_private_dialog_envelope() {
             "Crystal Builder",
             "Send to Crystal Builder",
             "small",
-            None,
+            &dialogs::BuildDetails::default(),
             warnings,
             None,
         )
@@ -647,7 +647,7 @@ fn confirmation_and_result_show_the_same_sanitized_warning_lines() {
         "Crystal Builder",
         "ChemDraft",
         "small",
-        None,
+        &dialogs::BuildDetails::default(),
         &warnings,
         None,
     )
@@ -833,9 +833,27 @@ fn provenance_follows_the_native_build_identifier() {
         );
     }
     let mut updated = manifest;
-    updated["permissions"] = json!(["native.execute"]);
-    fs::write(package.join("manifest.json"), updated.to_string()).unwrap();
-    assert!(catalog::load(&dir.0, PLUGIN, stable).is_err());
+    updated["contributes"]["assistantTools"] = json!([{ "name": "build_framework" }]);
+    let save_manifest = |manifest: &Value| {
+        fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
+    };
+    save_manifest(&updated);
+    assert!(!catalog::load(&dir.0, PLUGIN, stable)
+        .unwrap()
+        .declares_shared_assistant_tool("build_framework"));
+    updated["permissions"] = json!(["apps.handoff", "native.execute", "assistant.tools.share"]);
+    save_manifest(&updated);
+    let plugin = catalog::load(&dir.0, PLUGIN, stable).unwrap();
+    assert!(plugin.declares_shared_assistant_tool("build_framework"));
+    assert!(!plugin.declares_shared_assistant_tool("other"));
+    for permissions in [
+        ["native.execute", "assistant.tools.share"],
+        ["apps.handoff", "assistant.tools.share"],
+    ] {
+        updated["permissions"] = json!(permissions);
+        save_manifest(&updated);
+        assert!(catalog::load(&dir.0, PLUGIN, stable).is_err());
+    }
     assert!(State::default().live(PLUGIN, Instant::now()).is_err());
 
     record["id"] = json!("org.other");
@@ -3286,7 +3304,7 @@ fn the_confirmation_states_the_bounded_retry() {
         "Crystal Builder",
         "ChemDraft",
         "small",
-        None,
+        &dialogs::BuildDetails::default(),
         &[],
         Some(dialogs::RetryNotice::new(3, &when)),
     )
@@ -3300,7 +3318,7 @@ fn the_confirmation_states_the_bounded_retry() {
         "Crystal Builder",
         "ChemDraft",
         "small",
-        None,
+        &dialogs::BuildDetails::default(),
         &[],
         None,
     )

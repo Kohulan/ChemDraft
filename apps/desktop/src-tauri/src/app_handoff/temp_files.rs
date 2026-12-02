@@ -206,19 +206,21 @@ impl TempFiles {
         extension: Extension,
         text: &str,
     ) -> io::Result<PathBuf> {
-        let path = self
-            .root
-            .join(format!("{}.{}", safe_name(name), extension.as_str()));
+        self.write_text(name, extension.as_str(), text)
+    }
+
+    fn write_text(&self, name: &str, extension: &str, text: &str) -> io::Result<PathBuf> {
+        let path = self.root.join(format!("{}.{extension}", safe_name(name)));
         create_file(&path)?.write_all(text.as_bytes())?;
         Ok(path)
     }
 
     pub(super) fn write_named_inputs(&self, inputs: &NamedInputs) -> io::Result<()> {
         for (name, input) in inputs {
-            if !input_name(name) || input.extension != Extension::Xyz {
+            if !input_name(name) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            self.write(name, input.extension, &input.text)?;
+            self.write_text(name, input.extension.as_str(), &input.text)?;
         }
         Ok(())
     }
