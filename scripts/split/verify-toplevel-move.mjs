@@ -16,6 +16,7 @@
 // `FAIL <message>`. Exit 0: a pure move. Exit 1: at least one error. Exit 2: a usage or input
 // problem, reported as one `USAGE <reason>` line on stderr with stdout empty.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -26,6 +27,9 @@ export const SPLIT_DIR = "apps/desktop/src/documentWindow";
 
 const VITE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
 const isTestOrDeclaration = file => /\.(test|spec)\.(?:[cm]?[jt]s|[jt]sx)$|\.d\.[cm]?ts$/.test(file);
+const { initializers, globalMemberWrites } = JSON.parse(readFileSync(new URL("./pure-allowlist.json", import.meta.url), "utf8"));
+const pureAllowlist = new Map(initializers.map(({ name, sha256 }) => [name, sha256]));
+const sha256 = text => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** The rule of mainWindowSourceFiles() in apps/desktop/src/testSupport/mainWindowSources.ts. */
 export function isSplitSource(name) {
@@ -281,8 +285,13 @@ function hasExecution(ts, st) {
   if (ts.isVariableStatement(st)) {
     const isConst = (st.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
     // Destructuring can execute code through property reads, iterators, or defaults.
-    return st.declarationList.declarations.some(d => d.initializer &&
-      (!isConst || !ts.isIdentifier(d.name) || !isPureInitializer(ts, d.initializer)));
+    return st.declarationList.declarations.some(({ name, initializer }) => {
+      if (!initializer) return false;
+      if (!ts.isIdentifier(name)) return true;
+      const pinned = pureAllowlist.get(name.text);
+      if (pinned && sha256(initializer.getText()) === pinned) return false;
+      return !isConst || !isPureInitializer(ts, initializer);
+    });
   }
   return !ts.isFunctionDeclaration(st) && !ts.isTypeAliasDeclaration(st) && !ts.isInterfaceDeclaration(st) &&
     !ts.isExportDeclaration(st) && !ts.isEmptyStatement(st);
@@ -452,6 +461,176 @@ function isMemberName(ts, n) {
     (ts.isJsxNamespacedName?.(p) ?? false) || ts.isMetaProperty(p);
 }
 
+function bindingDeclarations({ ts, checker }, node) {
+  const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+  return symbol?.declarations ?? [];
+}
+
+const COLLECTION_NAMES = new Set(["Map", "Set", "WeakMap", "WeakSet"]);
+const GLOBAL_OBJECT_NAMES = new Set(["globalThis", "window", "self", "global"]);
+const SPREAD_SOURCE_NAMES = new Set(["exportDialogHintStyle", "exportDialogButtonStyle"]);
+const MEMO_ARGUMENT_NAMES = new Set(["PageSvgSurfaceContent", "DocumentObjectViewContent"]);
+const REACT_IMPORT_NAMES = new Set(["memo", "lazy"]);
+
+function isPinnedGlobalMemberWrite(ts, expression) {
+  const statement = expression.parent;
+  if (!ts.isExpressionStatement(statement) || statement.expression !== expression) return false;
+  for (let node = statement.parent; node; node = node.parent) {
+    if (!ts.isFunctionLike(node) || !node.name) continue;
+    if (!ts.isIdentifier(node.name)) return false;
+    const hash = sha256(statement.getText());
+    return globalMemberWrites.some(pin => pin.functionName === node.name.text && pin.sha256 === hash);
+  }
+  return false;
+}
+
+function isHostStyleValue(ts, node) {
+  const expression = node.parent;
+  if (!ts.isJsxExpression(expression) || expression.expression !== node) return false;
+  const attribute = expression.parent;
+  if (!ts.isJsxAttribute(attribute) || attribute.initializer !== expression ||
+      !ts.isIdentifier(attribute.name) || attribute.name.text !== "style") return false;
+  const { tagName } = attribute.parent.parent;
+  return ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
+}
+
+function isObjectSpreadUse(ts, node) {
+  let operand = node;
+  while (ts.isOuterExpression(operand.parent) && operand.parent.expression === operand) operand = operand.parent;
+  if (!ts.isSpreadAssignment(operand.parent) || !ts.isObjectLiteralExpression(operand.parent.parent)) return false;
+  for (let parent = operand.parent; parent; parent = parent.parent) {
+    if (ts.isJsxAttribute(parent) || ts.isJsxSpreadAttribute(parent)) return false;
+  }
+  return true;
+}
+
+/** Visit assignment targets, including member accesses, rest targets and nested defaults. */
+function assignmentTargets(ts, node, visit) {
+  const target = ts.skipOuterExpressions(node);
+  if (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+    visit(target);
+  } else if (ts.isArrayLiteralExpression(target)) {
+    for (const item of target.elements) assignmentTargets(ts, item, visit);
+  } else if (ts.isObjectLiteralExpression(target)) {
+    for (const property of target.properties) {
+      if (ts.isShorthandPropertyAssignment(property)) visit(property.name);
+      else if (ts.isPropertyAssignment(property)) assignmentTargets(ts, property.initializer, visit);
+      else if (ts.isSpreadAssignment(property)) assignmentTargets(ts, property.expression, visit);
+    }
+  } else if (ts.isSpreadElement(target)) {
+    assignmentTargets(ts, target.expression, visit);
+  } else if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    assignmentTargets(ts, target.left, visit);
+  }
+}
+
+/** Refuse syntax that can invalidate the assumptions behind the pinned initializers. */
+function checkTripwires(side, inv, label) {
+  const { ts } = side;
+  const protectedBindings = new Map(), protectedExports = new Map();
+  const styleNames = new Set(SPREAD_SOURCE_NAMES);
+  const protect = (file, name, declaration, kind) => {
+    protectedBindings.set(declaration, kind);
+    protectedExports.set(`${file}\0${name}`, kind);
+  };
+  for (const { node, file } of inv.decls.values()) {
+    if (ts.isVariableStatement(node)) {
+      for (const d of node.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name)) continue;
+        if (SPREAD_SOURCE_NAMES.has(d.name.text)) protect(file, d.name.text, d, "spread source");
+        if (MEMO_ARGUMENT_NAMES.has(d.name.text)) protect(file, d.name.text, d, "pinned memo argument");
+      }
+    } else if (MEMO_ARGUMENT_NAMES.has(node.name?.text)) {
+      protect(file, node.name.text, node, "pinned memo argument");
+    }
+  }
+  for (const binding of inv.importByNode.values()) {
+    const home = binding.statement.request.resolved;
+    const kind = binding.statement.specifier === "react" && REACT_IMPORT_NAMES.has(binding.imported)
+      ? "React import" : protectedExports.get(`${home}\0${binding.imported}`);
+    if (kind) protectedBindings.set(binding.node, kind);
+    if (kind === "spread source") styleNames.add(binding.local);
+  }
+
+  for (const [file, sf] of side.sources) {
+    const refuse = (pos, reason) => {
+      const { line, character } = sf.getLineAndCharacterOfPosition(pos);
+      throw new InputError(`${label} ${file}:${line + 1}:${character + 1}: ${reason}`);
+    };
+    const pragma = /@jsx(?:Frag|ImportSource)?(?=\s|:|\*\/|$)/i;
+    if (pragma.test(sf.text)) {
+      for (const { pos, end, kind } of commentRangesBefore(ts, sf, sf.text.length)) {
+        if (kind !== ts.SyntaxKind.SingleLineCommentTrivia && kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
+        const match = pragma.exec(sf.text.slice(pos, end));
+        if (!match) continue;
+        const start = pos + match.index;
+        if (!ts.isJsxText(ts.getTokenAtPosition(sf, start))) refuse(start, `JSX pragma ${match[0]}`);
+      }
+    }
+    const checkWrite = (target, expression) => {
+      if (ts.isIdentifier(target)) {
+        if (COLLECTION_NAMES.has(target.text)) refuse(target.getStart(sf), `write to collection name ${target.text}`);
+        for (const d of bindingDeclarations(side, target)) {
+          const kind = protectedBindings.get(d);
+          if (kind === "pinned memo argument" || kind === "React import") {
+            refuse(target.getStart(sf), `write to ${kind} binding ${target.text}`);
+          }
+          if (kind === "spread source") {
+            refuse(target.getStart(sf), `write to spread source ${target.text}`);
+          }
+        }
+      } else {
+        let receiver = ts.skipOuterExpressions(target.expression);
+        while (ts.isPropertyAccessExpression(receiver) || ts.isElementAccessExpression(receiver)) {
+          receiver = ts.skipOuterExpressions(receiver.expression);
+        }
+        if (ts.isIdentifier(receiver) && GLOBAL_OBJECT_NAMES.has(receiver.text) &&
+            !isPinnedGlobalMemberWrite(ts, expression)) {
+          refuse(target.getStart(sf), `write to a member of ${receiver.text}`);
+        }
+      }
+    };
+    const checkStyleUse = node => {
+      const p = node.parent;
+      const exportRef = ts.isExportSpecifier(p) && (p.propertyName ?? p.name) === node && !p.parent.parent.moduleSpecifier;
+      if (!exportRef && (isMemberName(ts, node) || (ts.isDeclarationName(node) && !ts.isShorthandPropertyAssignment(p)))) return;
+      const declarations = exportRef ? side.checker.getExportSpecifierLocalTargetSymbol(p)?.declarations ?? [] :
+        bindingDeclarations(side, node);
+      if (!declarations.some(d => protectedBindings.get(d) === "spread source")) return;
+      if (!isHostStyleValue(ts, node) && !isObjectSpreadUse(ts, node)) {
+        refuse(node.getStart(sf), `reference to spread source ${node.text} outside an object spread or host style value`);
+      }
+    };
+    const walk = node => {
+      if (ts.isCallExpression(node) && !node.questionDotToken) {
+        const callee = ts.skipOuterExpressions(node.expression);
+        if (ts.isIdentifier(callee) && callee.text === "eval") refuse(callee.getStart(sf), "direct eval call");
+      }
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+        assignmentTargets(ts, node.left, target => checkWrite(target, node));
+      } else if (ts.isDeleteExpression(node) || ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+          (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))) {
+        assignmentTargets(ts, ts.isDeleteExpression(node) ? node.expression : node.operand, target => checkWrite(target, node));
+      } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+        assignmentTargets(ts, node.initializer, target => checkWrite(target, node));
+      }
+      if (ts.isEnumMember(node) && COLLECTION_NAMES.has(node.name.text)) {
+        refuse(node.name.getStart(sf), `enum member named ${node.name.text}`);
+      }
+      if (node.parent && (ts.isModuleBlock(node.parent) ||
+          (ts.isModuleDeclaration(node) && ts.isModuleDeclaration(node.parent)))) {
+        const names = ts.isVariableStatement(node) ? declarationNames(ts, node) : [node.name?.text];
+        const name = names.find(n => COLLECTION_NAMES.has(n));
+        if (name) refuse(node.getStart(sf), `namespace member named ${name}`);
+      }
+      if (ts.isIdentifier(node) && styleNames.has(node.text)) checkStyleUse(node);
+      ts.forEachChild(node, walk);
+    };
+    walk(sf);
+  }
+}
+
 /** "value" for a run-time use, "typeof" for a value named inside a type, "type" for a type. */
 function usage(ts, node) {
   let child = node;
@@ -460,15 +639,22 @@ function usage(ts, node) {
     if (ts.isExpressionWithTypeArguments(p)) {
       if (child !== p.expression) return "type";
       if (ts.isHeritageClause(p.parent)) {
-        return p.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(p.parent.parent) ? "value" : "type";
+        if (p.parent.token !== ts.SyntaxKind.ExtendsKeyword || !ts.isClassLike(p.parent.parent)) return "type";
       }
       continue;
     }
     if (ts.isTypeNode(p)) return "type";
+    // Computed type member keys name values, but the expressions themselves are erased.
+    if (ts.isComputedPropertyName(p)) {
+      const member = p.parent;
+      if (ts.isPropertySignature(member) || ts.isMethodSignature(member) ||
+          hasModifier(ts, member, ts.SyntaxKind.AbstractKeyword)) return "typeof";
+    }
     if ((ts.isTypeAliasDeclaration(p) || ts.isInterfaceDeclaration(p)) && p.name === child) return "type";
     if (ts.isTypeParameterDeclaration(p)) return "type";
+    if (ts.isFunctionLike(p) && !p.body) return "typeof";
   }
-  return "value";
+  return node.flags & ts.NodeFlags.Ambient ? "typeof" : "value";
 }
 const spaceOfUse = meaning => (meaning === "type" ? "type" : "value");
 const topStatement = node => { while (node.parent && node.parent.parent) node = node.parent; return node; };
@@ -490,14 +676,12 @@ function describeImport(side, inv, binding, meaning) {
 /** One entry per identifier use in a declaration, in source order: { text, binding, meaning, imports }. */
 function bindingSequence(side, inv, record) {
   if (record.sequence) return record.sequence;
-  const { ts, checker } = side;
+  const { ts } = side;
   const out = [];
   const visit = node => {
     if (ts.isIdentifier(node) && !isMemberName(ts, node)) {
       const meaning = usage(ts, node);
-      const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
-        ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
-      const declarations = symbol?.declarations ?? [];
+      const declarations = bindingDeclarations(side, node);
       const targets = new Set(), imports = [];
       for (const declaration of declarations) {
         const dsf = declaration.getSourceFile();
@@ -709,11 +893,12 @@ function removedSplitImports(ts, base, head, fail) {
   return removed;
 }
 
-function isBareImportReplacement(ts, was, now) {
+function isBareImportReplacement(ts, was, now, movedValueBindings) {
   const clause = was.node.importClause;
   const named = clause?.namedBindings;
-  return now && !now.node.importClause && named && ts.isNamedImports(named) &&
-    !clause.isTypeOnly && !clause.name && named.elements.some(element => !element.isTypeOnly) &&
+  return now && !now.node.importClause && clause && !clause.isTypeOnly &&
+    (!named || ts.isNamedImports(named)) && was.bindings.some(binding => !binding.typeOnly) &&
+    (!clause.name || was.bindings.every(binding => binding.typeOnly || movedValueBindings.has(binding))) &&
     !was.node.attributes &&
     now.node.getText() === `import ${was.node.moduleSpecifier.getText()};`;
 }
@@ -721,7 +906,7 @@ function isBareImportReplacement(ts, was, now) {
 // ---------------------------------------------------------------------------------------------
 // Module evaluation
 
-/** The named imports that survive the TypeScript transform, including value re-exports. */
+/** The bound imports that survive the TypeScript transform, including value re-exports. */
 function valueImports(side, inv) {
   const { ts } = side;
   const used = new Set();
@@ -792,6 +977,8 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   if (!headFiles?.has?.(MAIN)) throw new InputError(`${MAIN} missing on the head side`);
   const base = analyse(ts, baseFiles), head = analyse(ts, headFiles);
   const b = inventory(base), h = inventory(head);
+  checkTripwires(base, b, "base");
+  checkTripwires(head, h, "head");
   const errors = [];
   const fail = message => errors.push(message);
   for (const problem of h.problems) fail(problem);
@@ -819,7 +1006,7 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
     if (limit >= 0 && commentsBefore(ts, sf, limit).length) fail(`${file}: comment before or between imports`);
     const first = sf.statements[0];
     const top = commentsBefore(ts, sf, first ? first.getStart(sf) : sf.text.length);
-    if (top.some(c => /@ts-nocheck|@ts-check|@jsx|^\/\/\/\s*</.test(c))) fail(`${file}: pragma comment at the top of the file`);
+    if (top.some(c => /@ts-nocheck|@ts-check|^\/\/\/\s*</.test(c))) fail(`${file}: pragma comment at the top of the file`);
   }
   {
     const mainBase = base.sources.get(MAIN), mainHead = head.sources.get(MAIN);
@@ -944,13 +1131,22 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   const olderImports = imports => imports.filter(s => !s.request.split);
   const baseOlder = olderImports(baseImports), headOlder = olderImports(headImports);
   {
-    const movedUses = new Set(moved.flatMap(({ key }) => bindingSequence(base, b, b.decls.get(key))
-      .flatMap(use => use.imports.map(binding => binding.statement))));
+    const movedImportStatements = new Set(), movedValueBindings = new Set();
+    for (const { key } of moved) {
+      const record = b.decls.get(key);
+      const ambient = hasModifier(ts, record.node, ts.SyntaxKind.DeclareKeyword);
+      for (const use of bindingSequence(base, b, record)) {
+        for (const binding of use.imports) {
+          movedImportStatements.add(binding.statement);
+          if (!ambient && use.meaning === "value" && !binding.typeOnly) movedValueBindings.add(binding);
+        }
+      }
+    }
     const i = baseOlder.findIndex((was, index) => {
       const now = headOlder[index];
       if (was.node.getText() === now?.node.getText()) return false;
       return !(baseImports[index] === was && headImports[index] === now &&
-        movedUses.has(was) && usedBefore.has(was) && isBareImportReplacement(ts, was, now));
+        movedImportStatements.has(was) && usedBefore.has(was) && isBareImportReplacement(ts, was, now, movedValueBindings));
     });
     // The binding and export proofs reject any use of a removed binding that stays in MainWindow.
     if (i >= 0 || baseOlder.length !== headOlder.length) {
@@ -971,8 +1167,14 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
     }
   }
   const bindingKey = x => JSON.stringify([x.local, x.statement.request.identity, x.imported]);
+  const attributesOf = statement => statement.node.attributes?.getText();
   for (const [file, statements] of h.importStatements) {
-    const known = new Set([...b.imports.get(MAIN), ...(b.imports.get(file) ?? [])].map(bindingKey));
+    const known = new Map();
+    for (const binding of [...b.imports.get(MAIN), ...(b.imports.get(file) ?? [])]) {
+      const key = bindingKey(binding);
+      if (!known.has(key)) known.set(key, new Set());
+      known.get(key).add(attributesOf(binding.statement));
+    }
     const seen = new Set();
     const seenSplitExports = new Set();
     for (const statement of statements) {
@@ -1010,8 +1212,12 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
               fail(`${file}: imports "${x.imported}" as a value, but ${resolved} only exports a declare declaration for it`);
             }
           }
-        } else if (!known.has(bindingKey(x))) {
-          fail(`${file}: new outside import ${x.local} from ${target}`);
+        } else {
+          const attributes = known.get(bindingKey(x));
+          if (!attributes) fail(`${file}: new outside import ${x.local} from ${target}`);
+          else if (file !== MAIN && !attributes.has(attributesOf(statement))) {
+            fail(`${file}: import attributes changed for ${x.local} from ${target}`);
+          }
         }
       }
     }
