@@ -1,4 +1,4 @@
-import { basename } from "@tauri-apps/api/path";
+import "@tauri-apps/api/path";
 import { interactive3dWorkspaceStatusText, Interactive3dWorkspaceStatus } from "./Interactive3dWorkspaceStatus";
 import { CanvasContextMenu, NATIVE_CANVAS_MENU_CLOSED_EVENT } from "./CanvasContextMenu";
 import { PLUGIN_CHANGE_REFUSED, RECOGNITION_REFUSED, chemistryRefusalOf, refusalSentence } from "./plugins/requestWrites/chemistryRefusal";
@@ -1188,6 +1188,19 @@ import {
   documentObjectCenter, findDocumentObject, graphicObjectIsFreehandPath, isNativeMoleculeGraph
 } from "./documentWindow/documentLookup";
 import {
+  formatOpenFailure, formatOpenStatus, formatSaveStatus, openSourceLabel, resolveOpenResultDocument
+} from "./documentWindow/files/documentOpenStatus";
+import {
+  type DocumentOpenRequest, NATIVE_OPEN_DEDUPE_WINDOW_MS, type NativeOpenDocumentPayload, type OpenDocumentContentsOptions,
+  confirmNativeOpen, downloadExportResult, downloadText, listenForNativeOpenDocuments, pickNativeExportPath, pickNativeExportTarget,
+  pickNativeMoleculeTemplateOpenPath, pickNativeMoleculeTemplateSavePath, pickNativeOpenPaths, pickNativeSavePath,
+  prewarmNativeDialogModule, readNativeBinaryFile, takePendingNativeOpenDocuments, writeNativeExportResult, writeNativeTextFile
+} from "./documentWindow/files/nativeFiles";
+import {
+  documentTabPathKey, ensureChemDraftFileExtension, nativePathBasename, nativePathDirname, nativePathJoin, nativePathWithBasename,
+  resolveNativePathBasename
+} from "./documentWindow/files/nativePaths";
+import {
   type RetainedObjectMoveTarget, graphicObjectIdsForCssDragPreview, mechanismArrowIdsForMovePreview, objectIdsForRetainedMovePreview,
   restoreRetainedObjectMoveTargets, retainedObjectMoveTargets, translateRetainedObjectMoveTargets
 } from "./documentWindow/gestures/objectMovePreview";
@@ -1291,24 +1304,25 @@ export {
   TapeMeasureOverlay, activeNativeTargetShortcutCommand, applyEraserSweep, applyLayerCommandToDocumentSelection,
   bondDepthCommandIdForObjectLayerCommand, bondDepthContextFromNativeSelection, bondDepthRefsFromNativeSelection,
   crossingClearPatchesForObjectLayerPlacement, cumulativeObjectResizeScale, cumulativeRotationReadoutDegrees,
-  documentObjectProjectedPlaneTiltVectorFromDrag, editorPageSvgSurfaceIncludesObject, electronMarkSpecStatusNoun,
+  documentObjectProjectedPlaneTiltVectorFromDrag, documentTabPathKey, editorPageSvgSurfaceIncludesObject, electronMarkSpecStatusNoun,
   eraserSweepInSelectionRect, eraserSweepMoleculePart, eraserSweepStatus, graphicArtTransformPreviewSvgDataUrl,
   groupedDragObjectIdsForPointer, hoveredNativeTargetShortcutCommand, initialSelectionClipboardPasteState, isSelectionDoublePress,
   manualRotationDeltaDegrees, nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit,
   nativeDeleteTargetFromSelectionPart, nativeMoleculeFragmentSelections, nativeMoleculeObjectAtPoint,
   nativeMoleculeRingSelectionFromPoint, nativeMoleculeRingSelectionFromPointerTarget, nativeMoleculeSelectionDragIntent,
-  nativeMoleculeSelectionHasVisibleTargets, nativePlaceholderAtomStatus, nativePlacementRotationDegrees, nativeSelectionFromHit,
-  nativeSelectionWithHitToggled, nativeTemplateFallbackReasonText, nativeTemplatePreviewKey, nativeTemplatePreviewTargetKey,
-  nativeTemplateStatusForApplication, nativeWarningSuppressionScopeForSelection, nextSelectionClipboardPastePlacement,
-  objectResizeInputDraftPercent, objectResizeReadoutPercent, objectResizeScaleFromDrag, objectResizeStretches,
-  pagePointFromRenderedPageRect, parseObjectResizeInputPercent, parseRotationInputDegrees, planBondDepthPatches,
-  projectedPlaneTiltCommitHistory, projectedPlaneTiltRadiansFromDrag, projectedPlaneTiltReadoutDegrees, projectedPlaneTiltReadoutLabel,
-  projectedPlaneTiltVectorFromDrag, proposalReviewAfterOpen, proposalWindowLifecycle, pruneNativeMoleculePart,
-  reorderSelectedDocumentObjectWithCrossingDefaults, rotationInputDraftDegrees, rotationInputHomeDraftDegrees, rotationReadoutDegrees,
-  selectionClipboardPastePoint, selectionClipboardPayloadKey, selectionClipboardTextItems, selectionInSelectionLasso,
-  selectionInSelectionPolygon, selectionInSelectionRect, settleAnalysisWindowOpen, shouldActivateDocumentObject,
-  shouldBlockPendingInlineEditorCanvasKey, shouldDragDocumentObject, shouldLetSystemClipboardHandleCommand,
-  shouldOpenMoleculeEditorFromObjectClick, shouldReplanNativeTemplatePreview, shouldUseViewportWheelZoom, visualSelectionBounds
+  nativeMoleculeSelectionHasVisibleTargets, nativePathBasename, nativePathDirname, nativePathJoin, nativePathWithBasename,
+  nativePlaceholderAtomStatus, nativePlacementRotationDegrees, nativeSelectionFromHit, nativeSelectionWithHitToggled,
+  nativeTemplateFallbackReasonText, nativeTemplatePreviewKey, nativeTemplatePreviewTargetKey, nativeTemplateStatusForApplication,
+  nativeWarningSuppressionScopeForSelection, nextSelectionClipboardPastePlacement, objectResizeInputDraftPercent,
+  objectResizeReadoutPercent, objectResizeScaleFromDrag, objectResizeStretches, pagePointFromRenderedPageRect,
+  parseObjectResizeInputPercent, parseRotationInputDegrees, planBondDepthPatches, projectedPlaneTiltCommitHistory,
+  projectedPlaneTiltRadiansFromDrag, projectedPlaneTiltReadoutDegrees, projectedPlaneTiltReadoutLabel, projectedPlaneTiltVectorFromDrag,
+  proposalReviewAfterOpen, proposalWindowLifecycle, pruneNativeMoleculePart, reorderSelectedDocumentObjectWithCrossingDefaults,
+  rotationInputDraftDegrees, rotationInputHomeDraftDegrees, rotationReadoutDegrees, selectionClipboardPastePoint,
+  selectionClipboardPayloadKey, selectionClipboardTextItems, selectionInSelectionLasso, selectionInSelectionPolygon,
+  selectionInSelectionRect, settleAnalysisWindowOpen, shouldActivateDocumentObject, shouldBlockPendingInlineEditorCanvasKey,
+  shouldDragDocumentObject, shouldLetSystemClipboardHandleCommand, shouldOpenMoleculeEditorFromObjectClick,
+  shouldReplanNativeTemplatePreview, shouldUseViewportWheelZoom, visualSelectionBounds
 };
 export type {
   BondDepthCommandId, BondDepthContext, EraserMoleculePart, EraserSweep, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart,
@@ -1325,25 +1339,6 @@ type NativeFileState = {
   path?: string;
   dirty: boolean;
   restoreSavePathError?: string;
-};
-type ResolvedOpenDocument = {
-  document: ChemDraftDocument;
-  source: ReturnType<typeof openNativeDocument>["source"];
-  statusSourceLabel?: string;
-};
-type OpenDocumentContentsOptions = {
-  onOpened?: () => void;
-  onRefused?: (message: string) => void;
-  /** Restore-session path: the contents hold edits never written to `path`. */
-  dirty?: boolean;
-  /** Replaces the "Opened …" status line (e.g. "Restored last session — …"). */
-  statusOverride?: string;
-  /**
-   * The open's own status line once its tab is in front, for a drop's outcome: the "Opened …" line
-   * (or `statusOverride`) without the page-size clause, which is stale once the prompt is answered,
-   * or that the file was already open.
-   */
-  onStatus?: (status: string) => void;
 };
 
 // Width/height are kept as strings so the inputs stay editable (mid-typing "1." etc.);
@@ -1609,30 +1604,6 @@ export function flattenWarningMessages(warnings: readonly FlattenWarning[]): str
 
 /** Persisted per-tool "draw new arrows like this" defaults (documentWorkflow's session registry). */
 const ARROW_STYLE_DEFAULTS_STORAGE_KEY = "chemdraft.arrowStyleDefaults.v1";
-const nativeOpenDocumentEvent = "chemdraft://open-document";
-// Coalesce repeated same-path + same-content OS requests arriving close together,
-// while still allowing a deliberate later re-open.
-const NATIVE_OPEN_DEDUPE_WINDOW_MS = 1500;
-
-interface NativeOpenReceipt {
-  batch: number;
-  file: number;
-}
-
-interface NativeOpenDocumentPayload {
-  receipt?: NativeOpenReceipt;
-  path: string;
-  displayName: string;
-  contents: string;
-  bytes?: number[];
-}
-
-interface DocumentOpenRequest {
-  receipt?: NativeOpenReceipt;
-  contents: DocumentContents | (() => Promise<DocumentContents>);
-  displayName: string;
-  path?: string;
-}
 
 interface ChemDraftAgentArtDebugSnapshot {
   ok: true;
@@ -24960,54 +24931,6 @@ function metadataNumberValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-async function resolveOpenResultDocument(result: ReturnType<typeof openNativeDocument>): Promise<ResolvedOpenDocument | undefined> {
-  if (result.document) {
-    return { document: result.document, source: result.source };
-  }
-  if (!result.conflict) {
-    return undefined;
-  }
-
-  if (result.conflict.visibleDocument) {
-    const importVisible = await nativePrompt({
-      title: "Modified visible CDXML",
-      message: "This file's visible CDXML was modified outside ChemDraft. Import the edited visible CDXML subset, or restore the embedded ChemDraft document instead?",
-      kind: "warning",
-      // Cancel keeps the outcome a dismissal always had: the embedded document.
-      choices: [
-        { id: "visible", label: "Import Visible CDXML" },
-        { id: "embedded", label: "Restore Embedded" },
-        { id: "cancel", label: "Cancel", cancel: true }
-      ]
-    }) === "visible";
-    return importVisible
-      ? {
-          document: result.conflict.visibleDocument,
-          source: "external-cdxml",
-          statusSourceLabel: "edited visible CDXML subset"
-        }
-      : {
-          document: result.conflict.embeddedDocument,
-          source: "native-payload",
-          statusSourceLabel: "embedded ChemDraft document"
-        };
-  }
-
-  const restoreEmbedded = await nativePrompt({
-    title: "Restore embedded document?",
-    message: "This file's visible CDXML was modified outside ChemDraft, but ChemDraft could not import a visible subset. Restore the embedded ChemDraft document?",
-    kind: "warning",
-    choices: [{ id: "restore", label: "Restore Embedded" }, { id: "cancel", label: "Cancel", cancel: true }]
-  }) === "restore";
-  return restoreEmbedded
-    ? {
-        document: result.conflict.embeddedDocument,
-        source: "native-payload",
-        statusSourceLabel: "embedded ChemDraft document"
-      }
-    : undefined;
-}
-
 function shouldEnableAgentBridge(): boolean {
   if (typeof window === "undefined") {
     return false;
@@ -25106,12 +25029,6 @@ function agentBridgeDocumentPayloadFromHash(): { contents: string; displayName: 
   } catch {
     return undefined;
   }
-}
-
-function formatSaveStatus(filename: string, warnings: readonly { code: string; message: string }[]): string {
-  return warnings.length > 0
-    ? `Saved ${filename} with ${warnings.length} compatibility warning(s)`
-    : `Saved ${filename}`;
 }
 
 /** Bound the complete JSON-encoded notice, leaving room for the delivery envelope. */
@@ -25309,256 +25226,8 @@ export async function createDialogExportResult(
   throw new Error(`${descriptor.menuLabel} export is not implemented.`);
 }
 
-function downloadExportResult(filename: string, result: ExportResult): void {
-  if (result.kind === "text") {
-    downloadText(filename, result.contents, result.mimeType);
-    return;
-  }
-
-  downloadBlob(filename, new Blob([arrayBufferFromBytes(result.bytes)], { type: result.mimeType }));
-}
-
-/** With `createNew`, fails instead of replacing a file already at `path`. */
-async function writeNativeExportResult(path: string, result: ExportResult, createNew = false): Promise<void> {
-  if (result.kind === "text") {
-    await writeNativeTextFile(path, result.contents, createNew);
-    if (perfProbe) perfHook(() => perfProbe?.signal("export-written"));
-    return;
-  }
-
-  await writeNativeBinaryFile(path, result.bytes, createNew);
-  if (perfProbe) perfHook(() => perfProbe?.signal("export-written"));
-}
-
 function sanitizedDialogNumber(value: number, fallback: number, min: number, max: number): number {
   return Number.isFinite(value) ? clamp(value, min, max) : fallback;
-}
-
-function openSourceLabel(source: ReturnType<typeof openNativeDocument>["source"], statusSourceLabel?: string): string {
-  return statusSourceLabel ?? (
-    source === "legacy-json"
-      ? "legacy ChemDraft JSON"
-      : source === "external-cdxml"
-        ? "external CDXML subset"
-        : "ChemDraft CDXML envelope"
-  );
-}
-
-function formatOpenStatus(filename: string, sourceLabel: string, warnings: readonly { code: string; message: string }[]): string {
-  return warnings.length > 0
-    ? `Opened ${filename} as ${sourceLabel} with ${warningCountLabel(warnings.length)}`
-    : `Opened ${filename} as ${sourceLabel}`;
-}
-
-function formatOpenFailure(warnings: readonly { code: string; message: string }[]): string {
-  if (warnings.length === 0) {
-    return "Open failed without a compatibility warning.";
-  }
-  return warnings.map((warning) => warning.message).join(" ");
-}
-
-async function pickNativeOpenPaths(): Promise<string[]> {
-  const { open } = await loadTauriDialogModule();
-  const selected = await open({
-    title: "Open ChemDraft, CDXML or CDX Document",
-    multiple: true,
-    fileAccessMode: "scoped"
-  });
-  return typeof selected === "string" ? [selected] : selected ?? [];
-}
-
-async function pickNativeSavePath(
-  defaultPath: string,
-  options?: { title: string; extension: string },
-  ownPath?: string,
-  platform?: ShortcutPlatform
-): Promise<string | undefined> {
-  const { save } = await loadTauriDialogModule();
-  const selected = await save({
-    title: options?.title ?? "Save ChemDraft Document",
-    defaultPath,
-    filters: options ? [{ name: "Saved document", extensions: [options.extension] }] : [
-      { name: "ChemDraft", extensions: ["chemdraft"] },
-      { name: "CDXML", extensions: ["cdxml"] },
-      { name: "CDX (*.cdx)", extensions: ["cdx"] }
-    ]
-  });
-  return selected ? resolveNativeSavePanelPath(selected, options ? [options.extension] : DOCUMENT_SAVE_EXTENSIONS, { ownPath, platform }) : undefined;
-}
-
-async function pickNativeExportTarget(
-  defaultPath: string,
-  formatLabel: string,
-  extensions: readonly string[],
-  focusExportSessionId?: string,
-  platform?: ShortcutPlatform
-): Promise<RepeatedExtensionSaveTarget | undefined> {
-  const { save } = await loadTauriDialogModule();
-  const selected = await save({
-    title: `Export ${formatLabel}`,
-    defaultPath: exportDefaultPath(defaultPath, extensions),
-    filters: [{ name: formatLabel, extensions: [...extensions] }]
-  }, focusExportSessionId);
-  return selected ? resolveNativeSavePanelTarget(selected, extensions, { platform }) : undefined;
-}
-
-/** For callers that write right after the pick. */
-async function pickNativeExportPath(
-  defaultPath: string,
-  formatLabel: string,
-  extensions: readonly string[],
-  focusExportSessionId?: string
-): Promise<string | undefined> {
-  return (await pickNativeExportTarget(defaultPath, formatLabel, extensions, focusExportSessionId))?.path;
-}
-
-async function pickNativeMoleculeTemplateOpenPath(): Promise<string | undefined> {
-  const { open } = await loadTauriDialogModule();
-  const selected = await open({
-    title: "Import Drawn Structure Settings Template",
-    multiple: false,
-    fileAccessMode: "scoped",
-    filters: [
-      { name: "Drawn Structure Settings Templates", extensions: ["template", "cds"] },
-      { name: "Style Sheets (.cds)", extensions: ["cds"] },
-      { name: "ChemDraft Templates", extensions: ["template"] }
-    ]
-  });
-  return typeof selected === "string" ? selected : undefined;
-}
-
-async function pickNativeMoleculeTemplateSavePath(defaultPath: string): Promise<string | undefined> {
-  const { save } = await loadTauriDialogModule();
-  const selected = await save({
-    title: "Export Drawn Structure Settings Template",
-    defaultPath,
-    filters: [{ name: "Drawn Structure Settings Template", extensions: ["template"] }]
-  });
-  const resolved = selected ? await resolveNativeSavePanelPath(selected, ["template"]) : undefined;
-  return resolved ? resolveNativeAppendedExtensionPath(resolved, ensureExportFileExtension(resolved, ["template"])) : undefined;
-}
-
-type TauriDialogModule = typeof import("./nativeFileDialog");
-let tauriDialogModulePromise: Promise<TauriDialogModule> | undefined;
-
-function loadTauriDialogModule(): Promise<TauriDialogModule> {
-  tauriDialogModulePromise ??= import("./nativeFileDialog");
-  return tauriDialogModulePromise;
-}
-
-function prewarmNativeDialogModule(): void {
-  if (!isDesktopRuntime()) {
-    return;
-  }
-
-  void loadTauriDialogModule().then((dialogs) => dialogs.prewarmNativeFileDialogs()).catch(() => {
-    tauriDialogModulePromise = undefined;
-  });
-}
-
-async function readNativeBinaryFile(path: string): Promise<Uint8Array> {
-  const { readFile } = await import("@tauri-apps/plugin-fs");
-  return readFile(path);
-}
-
-async function confirmNativeOpen(receipt: NativeOpenReceipt, opened: boolean): Promise<void> {
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("take_pending_open_document", { confirmation: { receipt, opened } });
-}
-
-async function takePendingNativeOpenDocuments(): Promise<NativeOpenDocumentPayload[]> {
-  const { invoke } = await import("@tauri-apps/api/core");
-  const payloads = await invoke<NativeOpenDocumentPayload[]>("take_pending_open_document");
-  return payloads.filter(isNativeOpenDocumentPayload);
-}
-
-async function listenForNativeOpenDocuments(
-  handler: () => void
-): Promise<() => void> {
-  return listenTauriEvent<null>(nativeOpenDocumentEvent, handler);
-}
-
-function isNativeOpenDocumentPayload(value: unknown): value is NativeOpenDocumentPayload {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as NativeOpenDocumentPayload).path === "string" &&
-    typeof (value as NativeOpenDocumentPayload).displayName === "string" &&
-    typeof (value as NativeOpenDocumentPayload).contents === "string" &&
-    ((value as NativeOpenDocumentPayload).bytes === undefined ||
-      Array.isArray((value as NativeOpenDocumentPayload).bytes))
-  );
-}
-
-async function writeNativeTextFile(path: string, contents: string, createNew = false): Promise<void> {
-  const { writeTextFile } = await import("@tauri-apps/plugin-fs");
-  if (createNew) await writeTextFile(path, contents, { createNew: true });
-  else await writeTextFile(path, contents);
-}
-
-async function writeNativeBinaryFile(path: string, bytes: Uint8Array, createNew = false): Promise<void> {
-  const { writeFile } = await import("@tauri-apps/plugin-fs");
-  if (createNew) await writeFile(path, bytes, { createNew: true });
-  else await writeFile(path, bytes);
-}
-
-function ensureChemDraftFileExtension(path: string): string {
-  return /\.(chemdraft|cdxml|cdx)$/i.test(path) ? path : `${path}.chemdraft`;
-}
-
-function ensureExportFileExtension(path: string, extensions: readonly string[]): string {
-  if (extensions.length === 0) {
-    return path;
-  }
-  const escapedExtensions = extensions.map((extension) => extension.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const extensionPattern = new RegExp(`\\.(${escapedExtensions.join("|")})$`, "i");
-  return extensionPattern.test(path) ? path : `${path}.${extensions[0]}`;
-}
-
-export function documentTabPathKey(path: string, platform = detectDesktopShortcutPlatform()): string {
-  const key = path.replace(/\\/g, "/");
-  return platform === "windows" ? key.toLowerCase() : key;
-}
-
-export function nativePathBasename(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
-}
-
-async function resolveNativePathBasename(path: string): Promise<string> {
-  return await basename(path).catch(() => undefined) ?? nativePathBasename(path);
-}
-
-export function nativePathDirname(path: string): string | undefined {
-  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
-  const separatorIndex = normalized.lastIndexOf("/");
-  if (separatorIndex <= 0) {
-    return undefined;
-  }
-  return normalized.slice(0, separatorIndex);
-}
-
-export function nativePathJoin(directory: string | undefined, filename: string): string | undefined {
-  if (!directory) {
-    return undefined;
-  }
-  return `${directory.replace(/[\\/]+$/, "")}/${filename}`;
-}
-
-export function nativePathWithBasename(path: string | undefined, filename: string): string | undefined {
-  return nativePathJoin(path ? nativePathDirname(path) : undefined, filename);
-}
-
-function downloadText(filename: string, contents: string, mimeType: string): void {
-  downloadBlob(filename, new Blob([contents], { type: mimeType }));
-}
-
-function downloadBlob(filename: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = globalThis.document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 function createExportFilename(document: ChemDraftDocument, extension: string, savedDocumentPath?: string): string {
@@ -25568,12 +25237,6 @@ function createExportFilename(document: ChemDraftDocument, extension: string, sa
   // The dialog contract caps filenames at 256 UTF-16 units. The sanitized stem is
   // ASCII, so slicing it cannot split a surrogate pair. Preserve the full extension.
   return `${baseName.slice(0, 256 - extension.length - 1)}.${extension}`;
-}
-
-function arrayBufferFromBytes(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
 }
 
 function agentObjectSummary(object: DocumentObject): AgentSnapshot["objects"][number] {
