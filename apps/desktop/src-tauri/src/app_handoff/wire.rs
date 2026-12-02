@@ -322,15 +322,22 @@ pub(super) fn input_name(name: &str) -> bool {
 }
 
 pub(super) fn parameter_value(value: &str, limit: usize) -> bool {
+    safe_value(value, limit, true)
+}
+
+pub(super) fn combination_value(value: &str, limit: usize) -> bool {
+    safe_value(value, limit, false)
+}
+
+fn safe_value(value: &str, limit: usize, assignments: bool) -> bool {
     value.len() <= limit
         && value.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
         && !value.contains("..")
-        && value
-            .bytes()
-            .all(|ch| {
-                ch.is_ascii_alphanumeric()
-                    || matches!(ch, b'_' | b'.' | b'+' | b'-' | b',' | b'=')
-            })
+        && value.bytes().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, b'_' | b'.' | b'+' | b'-')
+                || (assignments && matches!(ch, b',' | b'='))
+        })
 }
 
 #[cfg(test)]

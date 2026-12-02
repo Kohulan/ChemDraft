@@ -124,9 +124,10 @@ impl SessionCatalog {
             .iter()
             .find(|entry| entry.name == name)
             .map(|entry| {
-                entry
-                    .timeout_seconds
-                    .map_or_else(|| entry.deadline.ceiling(), Duration::from_secs)
+                entry.timeout_seconds.map_or_else(
+                    || entry.deadline.ceiling(),
+                    |seconds| Duration::from_secs(seconds.saturating_add(15).min(615)),
+                )
             })
     }
 

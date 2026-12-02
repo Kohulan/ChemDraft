@@ -1,8 +1,8 @@
 use super::{
     temp_files,
     wire::{
-        id, input_name, optional, parameter_name, parameter_value, Candidate, Extension,
-        NamedInputExtension, Parameters, MAX_NAMED_INPUTS, MAX_PARAMETERS,
+        combination_value, id, input_name, optional, parameter_name, parameter_value, Candidate,
+        Extension, NamedInputExtension, Parameters, MAX_NAMED_INPUTS, MAX_PARAMETERS,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -309,7 +309,7 @@ impl Pipeline {
                     if value == combo || !self.combinations.contains_key(value) {
                         return Err("A rebuild must name another declared combination.".into());
                     }
-                } else if !parameter(name) || !parameter_value(value, 32) {
+                } else if !parameter(name) || !combination_value(value, 32) {
                     return Err(
                         "A companion parameter must be a safe single value of up to 32 characters."
                             .into(),
@@ -510,7 +510,7 @@ impl Pipeline {
                     let value = combination
                         .and_then(|row| row.get(key))
                         .filter(|value| {
-                            key != "rebuildAs" && parameter(key) && parameter_value(value, 32)
+                            key != "rebuildAs" && parameter(key) && combination_value(value, 32)
                         })
                         .ok_or(
                             "The companion placeholder needs a declared, safe combination value.",

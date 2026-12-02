@@ -90,7 +90,7 @@ const companionId = nonempty.regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/u, "Use letters,
 const parameterName = nonempty.regex(/^[A-Za-z_][A-Za-z0-9_-]*$/u, "Expected a companion parameter name.")
   .refine(name => name !== "__proto__", "Reserved companion parameter name.");
 const safeCombinationValue = nonempty.max(limits.parameterCharacters)
-  .regex(/^[A-Za-z0-9_][A-Za-z0-9_.+,=-]*$/u, "Expected a single companion value without paths, options, or shell characters.")
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/u, "Expected a single companion value without paths, options, or shell characters.")
   .refine(value => !value.includes(".."), "A companion value cannot contain '..'.");
 
 // Each row contains literal argument values, with rebuildAs reserved for the host's result session.

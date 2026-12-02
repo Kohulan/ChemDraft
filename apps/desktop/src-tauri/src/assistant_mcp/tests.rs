@@ -619,7 +619,7 @@ fn tool_deadlines_preserve_reads_and_allow_bounded_confirmation() {
         if valid {
             assert_eq!(
                 catalog.deadline("tools/call", &json!({"name":"shared"})),
-                Some(Duration::from_secs(seconds))
+                Some(Duration::from_secs(seconds + 15))
             );
         }
     }

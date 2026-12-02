@@ -108,7 +108,7 @@ describe("app handoff manifest", () => {
 
   it.each([
     "-o", "--help", "@response", "/tmp/file", "a\\b", "a..b", "a b", "a\nb",
-    "$(command)", "a|b", "a;b", "a*b", "a&b", "x".repeat(limits.parameterCharacters + 1)
+    "$(command)", "a|b", "a;b", "a*b", "a&b", "a=b", "a,b", "x".repeat(limits.parameterCharacters + 1)
   ])("refuses unsafe or oversized combination values (%j)", node => {
     const combinations = { selected: { topology: "pcu", node, repeat: "1x1x1" } };
     expect(PluginCompanionPipelineSchema.safeParse({ ...pipeline, combinations }).success).toBe(false);
