@@ -85,7 +85,7 @@ import { snapPlacementDegrees } from "./placementSnap";
 import { listenCurrentWindowEvent, listenTauriEvent } from "./window-manager/tauriEvents";
 import { reactionConditionsDraft, setReactionArrowConditions, type ReactionConditionsDraft } from "@chemdraft/document-workflow-core";
 import { arrowAttachmentFrame, atomProblemBadgeCentre, atomProblemBadgePlacementZoom, moleculeLayoutLabelBoxes, type AtomProblemBadgeMark } from "@chemdraft/layout-engine";
-import { OpenWarningsList } from "./OpenWarningsList";
+import "./OpenWarningsList";
 import { useNativeFileWarnings } from "./useNativeFileWarnings";
 import { lastExportDirectory } from "./exportDirectory";
 import { ImportedPageFitGate } from "./importedPageFitGate";
@@ -1133,6 +1133,16 @@ import {
   type AgentSnapshot
 } from "./agentBridge";
 import { ArtTransformDragPreviewProxy } from "./documentWindow/canvas/artTransformDragPreview";
+import { PageInteractionPortal, objectHoverOwner } from "./documentWindow/canvas/pageInteraction";
+import {
+  objectOverlayFragmentsByObjectId, renderPageSvgFragment, renderStaticPageSvgFragment, reuseUnchangedFragments,
+  stripPageSvgFragmentByKey
+} from "./documentWindow/canvas/pageSvgFragments";
+import { svgEffectFilterRegionForPlan } from "./documentWindow/canvas/svgEffectRegion";
+import {
+  TextObjectContent, textScriptForTextObject, textScriptForTextRange, textStyleForTextRange
+} from "./documentWindow/canvas/textObjectContent";
+import { useStableCallbacks } from "./documentWindow/canvas/useStableCallbacks";
 import {
   DOCUMENT_OBJECT_LAYER_OFFSET, capitalizeLabel, clamp, clientPointDistance, clientPointIsInsideRect, cssEscapeIdentifier,
   degreesToRadians, formatSvgNumber, markFrame, pageScaledCssPx, radiansToDegrees
@@ -1140,6 +1150,7 @@ import {
 import {
   documentObjectCenter, findDocumentObject, graphicObjectIsFreehandPath, isNativeMoleculeGraph
 } from "./documentWindow/documentLookup";
+import { FileWarningsList } from "./documentWindow/prompts/FileWarningsList";
 import type {
   ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
   WebKitGestureEvent
@@ -25874,28 +25885,6 @@ function previewSvgEffectSourceShape(
   return attrs ? `<${tag} ${geometry} ${attrs}${transform}/>` : "";
 }
 
-type SvgEffectFilterRegion = { x: number; y: number; width: number; height: number };
-
-function svgEffectPadding(effect: NativeArtVisualPlan["effects"][number]): number {
-  if (effect.kind === "shadow") {
-    return Math.max(Math.abs(effect.offsetX), Math.abs(effect.offsetY)) + effect.blurPx * 4 + 2;
-  }
-  if (effect.kind === "glow") {
-    return effect.blurPx * 4 + effect.spreadPx * 2 + 2;
-  }
-  return 0;
-}
-
-function svgEffectFilterRegionForPlan(plan: NativeArtVisualPlan): SvgEffectFilterRegion {
-  const padding = Math.max(24, ...plan.effects.map(svgEffectPadding));
-  return {
-    x: plan.frameBounds.x - padding,
-    y: plan.frameBounds.y - padding,
-    width: Math.max(plan.frameBounds.width + padding * 2, 1),
-    height: Math.max(plan.frameBounds.height + padding * 2, 1)
-  };
-}
-
 function previewSvgEffectDefinition(plan: NativeArtVisualPlan, id: string): string {
   const effects = plan.effects.filter((effect): effect is Extract<NativeArtVisualPlan["effects"][number], { kind: "shadow" | "glow" }> =>
     effect.kind === "shadow" || effect.kind === "glow"
@@ -29723,18 +29712,6 @@ function selectionStatusLabel(selection: {
   return "No selection";
 }
 
-function objectHoverOwner(target: EventTarget | null): string | undefined {
-  if (!(target instanceof Element)) return undefined;
-  const owner = target.closest("[data-page-svg-object-visual], [data-object-controls], [data-object-chrome], [data-object-id]");
-  return owner?.getAttribute("data-page-svg-object-visual") ?? owner?.getAttribute("data-object-controls") ??
-    owner?.getAttribute("data-object-chrome") ?? owner?.getAttribute("data-object-id") ?? undefined;
-}
-
-function PageInteractionPortal({ target, children }: { target: HTMLDivElement | null; children: ReactNode }) {
-  // Static rendering has no mounted DOM target. Keep its affordance markup available.
-  return target ? createPortal(children, target) : <>{children}</>;
-}
-
 // Object paint does not change on hover. Its handlers use the same stable wrappers as the views.
 const PageSvgSurface = memo(PageSvgSurfaceContent);
 
@@ -29904,215 +29881,6 @@ function objectTransformPreviewSvgTransform(preview: ObjectTransformPreviewState
 
 export function editorPageSvgSurfaceIncludesObject(object: DocumentObject): boolean {
   return object.type !== "molecule" || !isNativeMoleculeGraph(object);
-}
-
-function objectOverlayFragmentsByObjectId(plan: PageSvgRenderPlan): ReadonlyMap<string, readonly PageSvgElementFragment[]> {
-  const byObjectId = new Map<string, PageSvgElementFragment[]>();
-  for (const fragment of plan.fragments) {
-    const objectId = fragment.attrs["data-object-id"];
-    if (typeof objectId !== "string") continue;
-    const fragments = byObjectId.get(objectId) ?? [];
-    fragments.push(fragment);
-    byObjectId.set(objectId, fragments);
-  }
-  return byObjectId;
-}
-
-/**
- * `next`, with each object's fragments replaced by the previous array when the two are structurally
- * identical. The page is planned as a whole (a bond crossing gaps the bond beneath it, so a molecule's
- * drawing depends on its neighbours) and every plan yields new arrays; without this, every molecule's
- * memoized view saw a changed prop on every edit and re-rendered.
- */
-function reuseUnchangedFragments(
-  previous: ReadonlyMap<string, readonly PageSvgElementFragment[]> | undefined,
-  next: ReadonlyMap<string, readonly PageSvgElementFragment[]>
-): ReadonlyMap<string, readonly PageSvgElementFragment[]> {
-  if (!previous || previous.size === 0) {
-    return next;
-  }
-  const result = new Map<string, readonly PageSvgElementFragment[]>();
-  for (const [objectId, fragments] of next) {
-    const before = previous.get(objectId);
-    result.set(objectId, before && pageSvgFragmentListsEqual(before, fragments) ? before : fragments);
-  }
-  return result;
-}
-
-function pageSvgFragmentListsEqual(a: readonly PageSvgFragment[], b: readonly PageSvgFragment[]): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  for (let index = 0; index < a.length; index += 1) {
-    if (!pageSvgFragmentsEqual(a[index]!, b[index]!)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function pageSvgFragmentsEqual(a: PageSvgFragment, b: PageSvgFragment): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a.kind !== b.kind || a.key !== b.key) {
-    return false;
-  }
-  if (a.kind === "text" || b.kind === "text") {
-    return a.kind === "text" && b.kind === "text" && a.text === b.text;
-  }
-  if (a.tag !== b.tag) {
-    return false;
-  }
-  const names = Object.keys(a.attrs);
-  if (names.length !== Object.keys(b.attrs).length) {
-    return false;
-  }
-  for (const name of names) {
-    if (a.attrs[name] !== b.attrs[name]) {
-      return false;
-    }
-  }
-  return pageSvgFragmentListsEqual(a.children, b.children);
-}
-
-function renderPageSvgFragment(
-  fragment: PageSvgFragment,
-  handlers: {
-    onPointerDown(objectId: string, event: ObjectPointerEvent): void;
-    onPointerMove(objectId: string, event: ObjectPointerEvent): void;
-    onPointerUp(objectId: string, event: ObjectPointerEvent): void;
-    onPointerCancel(event: ObjectPointerEvent): void;
-    onPointerLeave(objectId: string, event: ObjectPointerEvent): void;
-    onContextMenu(objectId: string, event: ObjectMouseEvent): void;
-  }
-): ReturnType<typeof createElement> | string {
-  if (fragment.kind === "text") {
-    return fragment.text;
-  }
-
-  const objectId = typeof fragment.attrs["data-object-id"] === "string"
-    ? fragment.attrs["data-object-id"]
-    : undefined;
-  const props = reactSvgProps(fragment.attrs);
-  if (objectId) {
-    Object.assign(props, {
-      onContextMenu: (event: ObjectMouseEvent) => handlers.onContextMenu(objectId, event),
-      onPointerCancel: (event: ObjectPointerEvent) => handlers.onPointerCancel(event),
-      onPointerDown: (event: ObjectPointerEvent) => handlers.onPointerDown(objectId, event),
-      onPointerLeave: (event: ObjectPointerEvent) => handlers.onPointerLeave(objectId, event),
-      onPointerMove: (event: ObjectPointerEvent) => handlers.onPointerMove(objectId, event),
-      onPointerUp: (event: ObjectPointerEvent) => handlers.onPointerUp(objectId, event)
-    });
-  }
-
-  return createElement(
-    fragment.tag,
-    { ...props, key: fragment.key },
-    ...fragment.children.map((child) => renderPageSvgFragment(child, handlers))
-  );
-}
-
-/** Drop one fragment subtree (by key) from a rendered fragment tree — used to hide the edited
- *  atom's rendered label while the label editor is open, so the draft in the input is the only
- *  visible text (the live-applied label can be wider than the input, e.g. "C" → "CH3"). */
-function stripPageSvgFragmentByKey(
-  fragment: PageSvgElementFragment,
-  key: string
-): PageSvgElementFragment {
-  if (!fragment.children.some((child) => child.key === key || child.kind === "element")) {
-    return fragment;
-  }
-  return {
-    ...fragment,
-    children: fragment.children
-      .filter((child) => child.key !== key)
-      .map((child) => child.kind === "element" ? stripPageSvgFragmentByKey(child, key) : child)
-  };
-}
-
-function renderStaticPageSvgFragment(
-  fragment: PageSvgFragment
-): ReturnType<typeof createElement> | string {
-  if (fragment.kind === "text") {
-    return fragment.text;
-  }
-
-  return createElement(
-    fragment.tag,
-    { ...staticSvgProps(fragment.attrs), key: fragment.key },
-    ...fragment.children.map((child) => renderStaticPageSvgFragment(child))
-  );
-}
-
-function staticSvgProps(attrs: Record<string, PageSvgAttributeValue>): Record<string, unknown> {
-  const props = reactSvgProps(attrs);
-  delete props["data-object-id"];
-  delete props["data-layer-index"];
-  delete props["data-object-type"];
-  return props;
-}
-
-function reactSvgProps(attrs: Record<string, PageSvgAttributeValue>): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(attrs)
-      .filter(([, value]) => value !== undefined && value !== false && value !== "")
-      .map(([key, value]) => [reactSvgAttributeName(key), value])
-  );
-}
-
-function reactSvgAttributeName(name: string): string {
-  return {
-    class: "className",
-    "baseline-shift": "baselineShift",
-    "clip-path": "clipPath",
-    "color-interpolation-filters": "colorInterpolationFilters",
-    "dominant-baseline": "dominantBaseline",
-    "fill-opacity": "fillOpacity",
-    "fill-rule": "fillRule",
-    "flood-color": "floodColor",
-    "flood-opacity": "floodOpacity",
-    "font-family": "fontFamily",
-    "font-size": "fontSize",
-    "font-style": "fontStyle",
-    "font-weight": "fontWeight",
-    "letter-spacing": "letterSpacing",
-    "marker-end": "markerEnd",
-    "marker-start": "markerStart",
-    "paint-order": "paintOrder",
-    "pointer-events": "pointerEvents",
-    "stop-color": "stopColor",
-    "stop-opacity": "stopOpacity",
-    "stroke-dasharray": "strokeDasharray",
-    "stroke-dashoffset": "strokeDashoffset",
-    "stroke-linecap": "strokeLinecap",
-    "stroke-linejoin": "strokeLinejoin",
-    "stroke-miterlimit": "strokeMiterlimit",
-    "stroke-opacity": "strokeOpacity",
-    "stroke-width": "strokeWidth",
-    "text-anchor": "textAnchor",
-    "text-decoration": "textDecoration",
-    "vector-effect": "vectorEffect"
-  }[name] ?? name;
-}
-
-/**
- * Stable wrappers around `callbacks`: each keeps its identity for the component's lifetime and calls
- * whichever callback the latest render supplied, so a memoized child is not re-rendered just because
- * a handler closed over new state. For event handlers only; the ref is written during render (child
- * layout effects run before the parent's), so a call from an event always sees the committed render.
- */
-function useStableCallbacks<T extends Record<string, (...args: never[]) => unknown>>(callbacks: T): T {
-  const latest = useRef(callbacks);
-  latest.current = callbacks;
-  const [stable] = useState(() => {
-    const wrappers: Record<string, (...args: unknown[]) => unknown> = {};
-    for (const key of Object.keys(callbacks)) {
-      wrappers[key] = (...args) => (latest.current[key] as (...args: unknown[]) => unknown)(...args);
-    }
-    return wrappers as unknown as T;
-  });
-  return stable;
 }
 
 // Memoized: an edit to one object of a large page re-renders that object's view, not every view.
@@ -34086,136 +33854,6 @@ function metadataNumberValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-function TextObjectContent({ object, noWrap = false }: {
-  object: TextObject; noWrap?: boolean;
-}) {
-  return (
-    <span className="text-object-content"
-      style={noWrap ? { whiteSpace: "pre", overflowWrap: "normal" } : undefined}>
-      {textObjectSpansForRendering(object).map((span, index) => (
-        <span
-          className="text-object-run"
-          data-text-script={span.script}
-          style={textSpanCss(span)}
-          key={`${span.script}-${index}-${span.text}`}
-        >
-          {span.text}
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function textScriptForTextObject(object: TextObject): TextSpan["script"] {
-  const scripts = new Set(
-    textObjectSpansForRendering(object)
-      .filter((span) => span.text.length > 0)
-      .map((span) => span.script)
-  );
-
-  return scripts.size === 1 ? [...scripts][0] ?? "normal" : "normal";
-}
-
-function textScriptForTextRange(stored: TextObject, range: NativeTextSelectionRange): TextSpan["script"] {
-  // The range is the editor's (LF line breaks); read an older CRLF object the same way.
-  const object = textObjectWithNormalizedLineBreaks(stored);
-  const start = Math.max(0, Math.min(range.start, range.end, object.text.length));
-  const end = Math.max(0, Math.min(Math.max(range.start, range.end), object.text.length));
-  if (start === end) {
-    return textScriptForTextObject(object);
-  }
-
-  let offset = 0;
-  const scripts = new Set<TextSpan["script"]>();
-  textObjectSpansForRendering(object).forEach((span) => {
-    const spanStart = offset;
-    const spanEnd = offset + span.text.length;
-    offset = spanEnd;
-    if (spanEnd > start && spanStart < end) {
-      scripts.add(span.script);
-    }
-  });
-
-  return scripts.size === 1 ? [...scripts][0] ?? "normal" : "normal";
-}
-
-function textStyleForTextRange(stored: TextObject, range: NativeTextSelectionRange): Record<string, unknown> {
-  // The range is the editor's (LF line breaks); read an older CRLF object the same way.
-  const object = textObjectWithNormalizedLineBreaks(stored);
-  const start = Math.max(0, Math.min(range.start, range.end, object.text.length));
-  const end = Math.max(0, Math.min(Math.max(range.start, range.end), object.text.length));
-  if (start === end) {
-    return {};
-  }
-
-  let offset = 0;
-  const values = new Map<string, Set<unknown>>();
-  textObjectSpansForRendering(object).forEach((span) => {
-    const spanStart = offset;
-    const spanEnd = offset + span.text.length;
-    offset = spanEnd;
-    if (spanEnd <= start || spanStart >= end) {
-      return;
-    }
-
-    Object.entries(span.style).forEach(([key, value]) => {
-      const set = values.get(key) ?? new Set<unknown>();
-      set.add(value);
-      values.set(key, set);
-    });
-  });
-
-  return Object.fromEntries(
-    [...values.entries()]
-      .filter(([, valueSet]) => valueSet.size === 1)
-      .map(([key, valueSet]) => [key, [...valueSet][0]])
-  );
-}
-
-function textSpanCss(span: TextSpan): CSSProperties | undefined {
-  const style = span.style;
-  const css: CSSProperties = {};
-  const color = textSpanString(style.color);
-  const fontFamily = textSpanString(style.fontFamily);
-  const fontSizePx = textSpanNumber(style.fontSizePx);
-  const letterSpacingPx = textSpanNumber(style.letterSpacingPx);
-  const fontWeight = textSpanNumber(style.fontWeight);
-  const fontStyle = textSpanString(style.fontStyle);
-  const textDecoration = textSpanString(style.textDecoration);
-
-  if (color) {
-    css.color = color;
-  }
-  if (fontFamily) {
-    css.fontFamily = fontFamily;
-  }
-  if (fontSizePx !== undefined) {
-    css.fontSize = `calc(${fontSizePx}px * var(--page-scale))`;
-  }
-  if (letterSpacingPx !== undefined) {
-    css.letterSpacing = `calc(${letterSpacingPx}px * var(--page-scale))`;
-  }
-  if (fontWeight !== undefined) {
-    css.fontWeight = fontWeight;
-  }
-  if (fontStyle === "italic" || fontStyle === "normal") {
-    css.fontStyle = fontStyle;
-  }
-  if (textDecoration) {
-    css.textDecoration = textDecoration;
-  }
-
-  return Object.keys(css).length > 0 ? css : undefined;
-}
-
-function textSpanString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function textSpanNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
 // BASE colors (the user's chosen per-part color, NO perspective depth tint) — used by
 // the toolbar color reflection. The depth-cued renderer colors live in layout-engine
 // (`nativeMoleculeBondColor` there) and intentionally do NOT share these names.
@@ -34875,62 +34513,6 @@ function openBrowserUtilityWindow(windowKind: string, section = ""): boolean {
     "popup,width=960,height=720"
   );
   return opened !== null;
-}
-
-/** One list and focus boundary, with import findings before the latest save findings. */
-function FileWarningsList({ reports, document, onShow, onClose }: {
-  reports: readonly OpenWarningsReport[];
-  document: ChemDraftDocument;
-  onShow: (selection: OpenWarningSelection, label: string) => void;
-  onClose: () => void;
-}) {
-  if (reports.length === 1) {
-    return <OpenWarningsList report={reports[0]!} document={document} onShow={onShow} onClose={onClose} />;
-  }
-  const heading = reports.map(openWarningsHeading).join("; ");
-  const keepFocus = (event: ReactMouseEvent) => event.preventDefault();
-  return (
-    <div id={OPEN_WARNINGS_LIST_ID} className="open-warnings-list" data-open-warnings-list role="dialog" aria-label={heading}>
-      <div className="open-warnings-header">
-        <h2 className="open-warnings-heading">Open and save warnings</h2>
-        <button type="button" className="open-warnings-close" aria-label="Close the warnings list" onMouseDown={keepFocus} onClick={onClose}>
-          ×
-        </button>
-      </div>
-      <div className="open-warnings-items">
-        {reports.map((report, reportIndex) => (
-          <section key={reportIndex} aria-label={openWarningsHeading(report)}>
-            <div className="open-warnings-header">
-              <h3 className="open-warnings-heading">{openWarningsHeading(report)}</h3>
-            </div>
-            <ol className="open-warnings-items">
-              {report.warnings.map((warning, index) => {
-                const target = describeOpenWarningTarget(document, warning);
-                const selection = target.selection;
-                return (
-                  <li key={index} className="open-warnings-item" data-open-warning-row data-warning-code={warning.code}>
-                    <p className="open-warnings-message">{warning.message}</p>
-                    <div className="open-warnings-meta">
-                      <span className={target.missing ? "open-warnings-target missing" : "open-warnings-target"} data-open-warning-target>
-                        {target.label}
-                      </span>
-                      <code className="open-warnings-code">{warning.code}</code>
-                      {selection ? (
-                        <button type="button" className="open-warnings-show" data-open-warning-show
-                          onMouseDown={keepFocus} onClick={() => onShow(selection, target.label)}>
-                          Show
-                        </button>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
-        ))}
-      </div>
-    </div>
-  );
 }
 
 function agentBridgeDocumentPayloadFromHash(): { contents: string; displayName: string; path?: string } | undefined {
