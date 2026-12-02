@@ -1166,15 +1166,28 @@ import {
   exportDialogFooterStyle, exportDialogHintStyle, exportDialogPanelStyle, exportDialogTitleStyle, exportDialogWarningStyle,
   pageFitPromptLayoutLabel, pageFitRecommendedLabel
 } from "./documentWindow/prompts/inViewportPrompts";
+import {
+  DOUBLE_PRESS_SCREEN_PX, type SelectionPressSample, type TransformHandlePressKind, type TransformHandlePressSample,
+  isSelectionDoublePress, isTransformHandleDoublePress
+} from "./documentWindow/selection/doublePress";
 import { normalizedRect } from "./documentWindow/selection/hitGeometry";
+import {
+  applyLayerCommandToDocumentSelection, bondDepthCommandIdForObjectLayerCommand, bondDepthContextFromNativeSelection,
+  bondDepthRefsFromNativeSelection, bondDepthStatusForCommand, crossingClearPatchesForObjectLayerPlacement, isBondDepthCommandId,
+  planBondDepthPatches, reorderSelectedDocumentObjectWithCrossingDefaults
+} from "./documentWindow/selection/layerCommands";
 import {
   isWholeNativeMoleculeSelected, nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit,
   nativeMoleculeFragmentSelections, nativeMoleculeRingSelectionFromPoint, nativeMoleculeRingSelectionFromPointerTarget,
-  nativeMoleculeSelectionDragIntent, nativeMoleculeSelectionHasVisibleTargets, nativeRingSelectionItems, nativeSelectionAtomIds,
-  nativeSelectionBondIds, nativeSelectionColorTarget, nativeSelectionContextContainsHit, nativeSelectionFromHit,
-  nativeSelectionIncludesAtom, nativeSelectionIncludesBond, nativeSelectionRenderKey, nativeSelectionWithHitToggled,
-  nativeTransformableSelectionPart, nativeWarningSuppressionScopeForSelection, pruneNativeMoleculePart
+  nativeMoleculeSelectionDragIntent, nativeMoleculeSelectionHasVisibleTargets, nativeRingSelectionItems, nativeSelectionColorTarget,
+  nativeSelectionContextContainsHit, nativeSelectionFromHit, nativeSelectionIncludesAtom, nativeSelectionIncludesBond,
+  nativeSelectionRenderKey, nativeSelectionWithHitToggled, nativeTransformableSelectionPart, nativeWarningSuppressionScopeForSelection,
+  pruneNativeMoleculePart
 } from "./documentWindow/selection/nativeSelectionParts";
+import {
+  activeNativeTargetShortcutCommand, hoveredNativeTargetShortcutCommand, nativeDeleteTargetFromSelectionPart,
+  shouldActivateDocumentObject, shouldDragDocumentObject, shouldOpenMoleculeEditorFromObjectClick
+} from "./documentWindow/selection/objectActivation";
 import {
   contextMenuObjectOccupiesPoint, contextMenuSelectionAtPoint, displayedGroupSelectionBounds, groupedDragObjectIdsForPointer,
   moleculeTransformFrameForSelection, nativeMoleculeObjectAtPoint, parentGroupForDocumentObject, selectableDocumentObjectIdForPointer,
@@ -1202,24 +1215,28 @@ import type {
   TapeMeasureOverlayState, TextResizeEdge, TextResizeState
 } from "./documentWindow/types/gestureStateTypes";
 import type {
-  BondDepthCommandId, BondDepthContext, BondDepthMenuCrossing, ContextMenuSelection, LayerCommandSelectionResult,
-  NativeMoleculeRingSelectionPart, NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart,
-  NativeMoleculeTransformableSelectionPart, ObjectContextMenuState, SelectionLassoState, SelectionMarqueeState,
-  ToolbarStyleTargetSnapshot
+  BondDepthCommandId, BondDepthContext, ContextMenuSelection, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart,
+  NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart, ObjectContextMenuState,
+  SelectionLassoState, SelectionMarqueeState, ToolbarStyleTargetSnapshot
 } from "./documentWindow/types/selectionTypes";
 
 // Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
 export {
-  ObjectLayerContextMenu, PageContextMenu, TapeMeasureOverlay, applyEraserSweep, eraserSweepInSelectionRect, eraserSweepMoleculePart,
-  eraserSweepStatus, groupedDragObjectIdsForPointer, nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit,
+  ObjectLayerContextMenu, PageContextMenu, TapeMeasureOverlay, activeNativeTargetShortcutCommand, applyEraserSweep,
+  applyLayerCommandToDocumentSelection, bondDepthCommandIdForObjectLayerCommand, bondDepthContextFromNativeSelection,
+  bondDepthRefsFromNativeSelection, crossingClearPatchesForObjectLayerPlacement, eraserSweepInSelectionRect, eraserSweepMoleculePart,
+  eraserSweepStatus, groupedDragObjectIdsForPointer, hoveredNativeTargetShortcutCommand, isSelectionDoublePress,
+  nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit, nativeDeleteTargetFromSelectionPart,
   nativeMoleculeFragmentSelections, nativeMoleculeObjectAtPoint, nativeMoleculeRingSelectionFromPoint,
   nativeMoleculeRingSelectionFromPointerTarget, nativeMoleculeSelectionDragIntent, nativeMoleculeSelectionHasVisibleTargets,
-  nativeSelectionFromHit, nativeSelectionWithHitToggled, nativeWarningSuppressionScopeForSelection, pruneNativeMoleculePart,
-  selectionInSelectionLasso, selectionInSelectionPolygon, selectionInSelectionRect, visualSelectionBounds
+  nativeSelectionFromHit, nativeSelectionWithHitToggled, nativeWarningSuppressionScopeForSelection, planBondDepthPatches,
+  pruneNativeMoleculePart, reorderSelectedDocumentObjectWithCrossingDefaults, selectionInSelectionLasso, selectionInSelectionPolygon,
+  selectionInSelectionRect, shouldActivateDocumentObject, shouldDragDocumentObject, shouldOpenMoleculeEditorFromObjectClick,
+  visualSelectionBounds
 };
 export type {
   BondDepthCommandId, BondDepthContext, EraserMoleculePart, EraserSweep, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart,
-  NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart
+  NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, SelectionPressSample
 };
 
 // Re-exported so existing tests can keep importing it from "./MainWindow" while the
@@ -1728,78 +1745,7 @@ function eyedropperSameTargetStatusLabel(target: GraphicStylePaintTarget): strin
   const targetLabel = target === "fill" ? "Fill" : "Stroke";
   return `Eyedropper: ${targetLabel} target selected; click different source art; switch Fill/Stroke, ${modifierLabels().optionGlyph} click copies all; Esc exits`;
 }
-// Whole-molecule double-click is normally read from the browser's `event.detail` click
-// counter. That counter is unreliable when the first press mutates the DOM/selection under
-// the pointer (seen at low zoom, where the wide bond catcher routes the press to the object
-// handler and the first click selects a part, so the second press never reaches detail 2).
-// We OR `event.detail` with a self-tracked detector keyed on wall-clock time and SCREEN
-// distance (zoom-independent), shared by the page and object selection handlers.
-const DOUBLE_PRESS_MS = 400;
-const DOUBLE_PRESS_SCREEN_PX = 6;
 
-export interface SelectionPressSample {
-  time: number;
-  x: number;
-  y: number;
-  /** The document object resolved under the press, if any. */
-  objectId?: string;
-  /**
-   * The molecule sub-part the press resolved to (atom/bond/ring), if any. Different parts count
-   * only when both presses stay on the same molecule and are spatially tight; clicking a distant
-   * ring or a neighboring molecule remains ordinary part selection.
-   */
-  partKey?: string;
-}
-
-type TransformHandlePressKind =
-  | "rotate-z"
-  | "rotate-xy"
-  | `resize-${ObjectResizeCorner}`;
-
-interface TransformHandlePressSample extends SelectionPressSample {
-  objectId: string;
-  handleKind: TransformHandlePressKind;
-}
-
-/**
- * True when `current` is the second press of a double-click. Two presses that resolve to the
- * same object within the time window count, even when they land on different visible parts —
- * a small low-zoom object can span more than the screen-distance fallback, and the first press
- * mutates selection so the browser's `event.detail` counter is unreliable. Empty-canvas /
- * cross-target presses fall back to a tight screen-distance check.
- */
-export function isSelectionDoublePress(
-  previous: SelectionPressSample | undefined,
-  current: SelectionPressSample,
-  windowMs: number = DOUBLE_PRESS_MS,
-  radiusPx: number = DOUBLE_PRESS_SCREEN_PX
-): boolean {
-  if (!previous || current.time - previous.time > windowMs) {
-    return false;
-  }
-  // When both presses resolve to an object, the double-click is defined by the same object
-  // (regardless of screen distance — a small low-zoom object exceeds the fallback radius).
-  if (previous.objectId !== undefined && current.objectId !== undefined) {
-    return previous.objectId === current.objectId;
-  }
-  // Empty-canvas / unresolved presses fall back to a tight screen-distance check.
-  return Math.hypot(current.x - previous.x, current.y - previous.y) <= radiusPx;
-}
-
-function isTransformHandleDoublePress(
-  previous: TransformHandlePressSample | undefined,
-  current: TransformHandlePressSample,
-  windowMs: number = DOUBLE_PRESS_MS,
-  radiusPx: number = 18
-): boolean {
-  return Boolean(
-    previous &&
-    current.time - previous.time <= windowMs &&
-    previous.objectId === current.objectId &&
-    previous.handleKind === current.handleKind &&
-    Math.hypot(current.x - previous.x, current.y - previous.y) <= radiusPx
-  );
-}
 /** Persisted per-tool "draw new arrows like this" defaults (documentWorkflow's session registry). */
 const ARROW_STYLE_DEFAULTS_STORAGE_KEY = "chemdraft.arrowStyleDefaults.v1";
 const nativeOpenDocumentEvent = "chemdraft://open-document";
@@ -26343,56 +26289,6 @@ function updateVisibleToolsets(current: ReadonlySet<string>, toolsetId: string, 
   return next;
 }
 
-export function shouldActivateDocumentObject(object: DocumentObject | undefined, activeToolKind: string): boolean {
-  return object !== undefined && activeToolKind === "selection";
-}
-
-export function shouldDragDocumentObject(object: DocumentObject | undefined, activeToolKind: string, directElectronMarkEditing = false): boolean {
-  if (activeToolKind === "selection") {
-    return true;
-  }
-
-  return activeToolKind === "charge" && object?.type === "electron-mark" &&
-    (directElectronMarkEditing || object.markKind === "charge");
-}
-
-export function shouldOpenMoleculeEditorFromObjectClick(
-  object: DocumentObject | undefined,
-  activeToolKind: string,
-  clickCount: number
-): object is MoleculeObject {
-  void object;
-  void activeToolKind;
-  void clickCount;
-  return false;
-}
-
-export function hoveredNativeTargetShortcutCommand(
-  target: NativeMoleculeDeleteTarget | undefined,
-  key: string,
-  tables?: HoverShortcutTables
-): string | undefined {
-  if (target?.kind !== "atom" && target?.kind !== "bond") return undefined;
-  if (tables) return tables[target.kind].get(key);
-  const defaults = defaultHoverShortcuts(target.kind);
-  return Object.hasOwn(defaults, key) ? defaults[key] : undefined;
-}
-
-export function activeNativeTargetShortcutCommand(
-  document: ChemDraftDocument,
-  selectedPart: NativeMoleculeSelectionPart | undefined,
-  hoveredTarget: NativeMoleculeDeleteTarget | undefined,
-  key: string,
-  tables?: HoverShortcutTables
-): string | undefined {
-  if (key === "." && hoveredTarget?.kind !== "atom") return undefined;
-  return hoveredNativeTargetShortcutCommand(
-    hoveredTarget ?? nativeDeleteTargetFromSelectionPart(document, selectedPart),
-    key,
-    tables
-  );
-}
-
 export function shouldLetSystemClipboardHandleCommand(commandId: string): boolean {
   return (
     commandId === "clipboard.copy" ||
@@ -26538,47 +26434,6 @@ function clampSelectionClipboardPastePoint(
     x: clamp(point.x, minX, maxX),
     y: clamp(point.y, minY, maxY)
   };
-}
-
-export function nativeDeleteTargetFromSelectionPart(
-  document: ChemDraftDocument,
-  part: NativeMoleculeSelectionPart | undefined
-): NativeMoleculeDeleteTarget | undefined {
-  if (!part) {
-    return undefined;
-  }
-
-  const object = findDocumentObject(document, part.objectId);
-  if (object?.type !== "molecule") {
-    return undefined;
-  }
-
-  if (part.kind === "atom") {
-    return object.atoms.some((atom) => atom.id === part.atomId)
-      ? {
-          objectId: part.objectId,
-          kind: "atom",
-          atomId: part.atomId,
-          distanceToPointer: 0
-        }
-      : undefined;
-  }
-
-  if (part.kind !== "bond") {
-    return undefined;
-  }
-
-  const bond = object.bonds.find((candidate) => candidate.id === part.bondId);
-  return bond
-    ? {
-        objectId: part.objectId,
-        kind: "bond",
-        bondId: bond.id,
-        fromAtomId: bond.fromAtomId,
-        toAtomId: bond.toAtomId,
-        distanceToPointer: 0
-      }
-    : undefined;
 }
 
 function isLayerCommandId(commandId: string): boolean {
@@ -27110,295 +26965,6 @@ function lassoPathD(points: readonly ClientPoint[]): string {
     `${index === 0 ? "M" : "L"} ${formatSvgNumber(point.x)} ${formatSvgNumber(point.y)}`
   );
   return points.length >= 3 ? `${commands.join(" ")} Z` : commands.join(" ");
-}
-
-export function bondDepthRefsFromNativeSelection(
-  part: NativeMoleculeSelectionPart | undefined,
-  document?: ChemDraftDocument
-): BondRef[] {
-  const molecule = part && document
-    ? nativeMoleculeForSelectionPart(document, part)
-    : undefined;
-  const atomIds = new Set(nativeSelectionAtomIds(part));
-  const explicitBondIds = nativeSelectionBondIds(part);
-  const incidentBondIds = molecule
-    ? molecule.bonds
-        .filter((bond) => atomIds.has(bond.fromAtomId) || atomIds.has(bond.toAtomId))
-        .map((bond) => bond.id)
-    : [];
-
-  return uniqueBondRefs([...explicitBondIds, ...incidentBondIds].map((bondId) => ({
-    objectId: part?.objectId ?? "",
-    bondId
-  })).filter((ref) => ref.objectId.length > 0));
-}
-
-export function bondDepthContextFromNativeSelection(
-  part: NativeMoleculeSelectionPart | undefined,
-  crossings: readonly ResolvedBondCrossing[],
-  document?: ChemDraftDocument
-): BondDepthContext | undefined {
-  const targetBondRefs = uniqueBondRefs(bondDepthRefsFromNativeSelection(part, document));
-  if (targetBondRefs.length === 0) {
-    return undefined;
-  }
-
-  const relevantCrossings = crossings
-    .filter((crossing) => crossing.bonds.some((ref) => bondRefInSet(ref, targetBondRefs)))
-    .map(menuCrossingFromResolved);
-  if (relevantCrossings.length === 0) {
-    return undefined;
-  }
-
-  return {
-    targetBondRefs,
-    relevantCrossings,
-    hasOverrides: relevantCrossings.some((crossing) => crossing.hasOverride)
-  };
-}
-
-export function applyLayerCommandToDocumentSelection(
-  document: ChemDraftDocument,
-  commandId: string,
-  options: {
-    selectedNativeMoleculePart?: NativeMoleculeSelectionPart;
-    crossings?: readonly ResolvedBondCrossing[];
-  } = {}
-): LayerCommandSelectionResult {
-  const placement = objectLayerPlacementForCommandId(commandId);
-  if (!placement) {
-    return { document };
-  }
-
-  const bondDepthCommandId = bondDepthCommandIdForObjectLayerCommand(commandId);
-  if (options.selectedNativeMoleculePart && bondDepthCommandId) {
-    const page = document.pages[0];
-    const crossings = options.crossings ?? planPageSvgRender(page).crossings;
-    const bondDepthContext = bondDepthContextFromNativeSelection(
-      options.selectedNativeMoleculePart,
-      crossings,
-      document
-    );
-    const patches = planBondDepthPatches(page.id, bondDepthContext, bondDepthCommandId);
-    return {
-      document: patches.length > 0 ? applyPatches(document, patches) : document,
-      placement,
-      bondDepthCommandId,
-      bondDepthContext
-    };
-  }
-
-  return {
-    document: reorderSelectedDocumentObjectWithCrossingDefaults(document, placement),
-    placement
-  };
-}
-
-export function bondDepthCommandIdForObjectLayerCommand(commandId: string): BondDepthCommandId | undefined {
-  if (commandId === "layout.bringToFront" || commandId === "layout.bringForward") {
-    return "bondDepth.bringInFront";
-  }
-
-  if (commandId === "layout.sendToBack" || commandId === "layout.sendBackward") {
-    return "bondDepth.sendBehind";
-  }
-
-  return undefined;
-}
-
-function objectLayerPlacementForCommandId(commandId: string): ObjectReorderPlacement | undefined {
-  if (commandId === "layout.bringToFront") {
-    return "front";
-  }
-
-  if (commandId === "layout.bringForward") {
-    return "forward";
-  }
-
-  if (commandId === "layout.sendToBack") {
-    return "back";
-  }
-
-  if (commandId === "layout.sendBackward") {
-    return "backward";
-  }
-
-  return undefined;
-}
-
-function nativeMoleculeForSelectionPart(
-  document: ChemDraftDocument,
-  part: NativeMoleculeSelectionPart
-): MoleculeObject | undefined {
-  return document.pages
-    .flatMap((page) => page.objects)
-    .find((object): object is MoleculeObject =>
-      object.type === "molecule" && object.id === part.objectId
-    );
-}
-
-export function planBondDepthPatches(
-  pageId: string,
-  context: BondDepthContext | undefined,
-  commandId: BondDepthCommandId
-): DocumentPatch[] {
-  if (!context) {
-    return [];
-  }
-
-  if (commandId === "bondDepth.useDefault") {
-    return context.relevantCrossings
-      .filter((crossing) => crossing.hasOverride)
-      .map((crossing) => ({
-        op: "clearCrossingOverride",
-        pageId,
-        bonds: crossing.bonds
-      }));
-  }
-
-  return context.relevantCrossings.flatMap((crossing) => {
-    const crossingTargets = crossing.bonds.filter((ref) => bondRefInSet(ref, context.targetBondRefs));
-    if (crossingTargets.length !== 1) {
-      return [];
-    }
-
-    const target = crossingTargets[0];
-    if (commandId === "bondDepth.bringInFront") {
-      return sameBondRef(crossing.front, target)
-        ? []
-        : [{
-            op: "setCrossingOverride",
-            pageId,
-            crossing: { bonds: crossing.bonds, front: target }
-          }];
-    }
-
-    const other = crossing.bonds.find((ref) => !sameBondRef(ref, target));
-    return other && sameBondRef(crossing.front, target)
-      ? [{
-          op: "setCrossingOverride",
-          pageId,
-          crossing: { bonds: crossing.bonds, front: other }
-        }]
-      : [];
-  });
-}
-
-function isBondDepthCommandId(commandId: string): commandId is BondDepthCommandId {
-  return commandId === "bondDepth.bringInFront" ||
-    commandId === "bondDepth.sendBehind" ||
-    commandId === "bondDepth.useDefault";
-}
-
-export function crossingClearPatchesForObjectLayerPlacement(
-  page: ChemDraftDocument["pages"][number],
-  objectIds: string | readonly string[],
-  placement: ObjectReorderPlacement
-): DocumentPatch[] {
-  const selectedObjectIds = Array.isArray(objectIds) ? objectIds : [objectIds];
-  const affectedObjectIds = objectLayerPlacementAffectedObjectIds(page.objects, selectedObjectIds, placement);
-  if (affectedObjectIds.length === 0) {
-    return [];
-  }
-
-  const selected = new Set(selectedObjectIds);
-  const affected = new Set(affectedObjectIds);
-  return page.crossings
-    .filter((crossing) => crossingTouchesSelectedAndAffectedObject(crossing.bonds, selected, affected))
-    .map((crossing) => ({
-      op: "clearCrossingOverride",
-      pageId: page.id,
-      bonds: crossing.bonds
-    }));
-}
-
-export function reorderSelectedDocumentObjectWithCrossingDefaults(
-  document: ChemDraftDocument,
-  placement: ObjectReorderPlacement
-): ChemDraftDocument {
-  const objectIds = selectedLayerObjectIds(document);
-  if (objectIds.length === 0) {
-    return document;
-  }
-
-  const page = document.pages.find((candidate) => objectIds.some((objectId) =>
-    candidate.objects.some((object) => object.id === objectId)
-  ));
-  if (!page) {
-    return document;
-  }
-
-  const crossingPatches = crossingClearPatchesForObjectLayerPlacement(page, objectIds, placement);
-  const reordered = reorderSelectedDocumentObject(document, placement);
-  return crossingPatches.length > 0 ? applyPatches(reordered, crossingPatches) : reordered;
-}
-
-function objectLayerPlacementAffectedObjectIds(
-  objects: readonly DocumentObject[],
-  objectIds: string | readonly string[],
-  placement: ObjectReorderPlacement
-): string[] {
-  const currentOrder = objects.map((object) => object.id);
-  const candidateObjectIds = Array.isArray(objectIds) ? objectIds : [objectIds];
-  const selected = new Set(candidateObjectIds.filter((objectId) => currentOrder.includes(objectId)));
-  if (selected.size === 0) {
-    return [];
-  }
-
-  if (placement === "front" || placement === "back") {
-    return currentOrder.filter((objectId) => !selected.has(objectId));
-  }
-
-  const nextOrder = reorderedLayerObjectIds(currentOrder, candidateObjectIds, placement);
-  return currentOrder.filter((objectId, index) =>
-    !selected.has(objectId) && nextOrder[index] !== objectId
-  );
-}
-
-function crossingTouchesSelectedAndAffectedObject(
-  bonds: readonly [BondRef, BondRef],
-  selectedObjectIds: ReadonlySet<string>,
-  affectedObjectIds: ReadonlySet<string>
-): boolean {
-  const [first, second] = bonds;
-  return (selectedObjectIds.has(first.objectId) && affectedObjectIds.has(second.objectId)) ||
-    (selectedObjectIds.has(second.objectId) && affectedObjectIds.has(first.objectId));
-}
-
-function bondDepthStatusForCommand(commandId: BondDepthCommandId): string {
-  if (commandId === "bondDepth.bringInFront") {
-    return "Brought bond depth forward";
-  }
-  if (commandId === "bondDepth.sendBehind") {
-    return "Sent bond depth behind";
-  }
-  return "Restored default bond depth";
-}
-
-function menuCrossingFromResolved(crossing: ResolvedBondCrossing): BondDepthMenuCrossing {
-  return {
-    key: crossing.key,
-    bonds: crossing.bonds,
-    front: crossing.front,
-    back: crossing.back,
-    hasOverride: crossing.hasOverride
-  };
-}
-
-function uniqueBondRefs(refs: readonly BondRef[]): BondRef[] {
-  const seen = new Set<string>();
-  return refs.filter((ref) => {
-    const key = bondRefKey(ref);
-    if (seen.has(key)) {
-      return false;
-    }
-    seen.add(key);
-    return true;
-  });
-}
-
-function bondRefInSet(ref: BondRef, refs: readonly BondRef[]): boolean {
-  return refs.some((candidate) => sameBondRef(candidate, ref));
 }
 
 // Object paint does not change on hover. Its handlers use the same stable wrappers as the views.
