@@ -327,7 +327,23 @@ pub(super) fn parameter_value(value: &str, limit: usize) -> bool {
         && !value.contains("..")
         && value
             .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b'+' | b'-'))
+            .all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, b'_' | b'.' | b'+' | b'-' | b',' | b'=')
+            })
+}
+
+#[cfg(test)]
+mod parameter_value_tests {
+    use super::parameter_value;
+
+    #[test]
+    fn companion_parameter_values_allow_assignments_but_not_paths_or_options() {
+        assert!(parameter_value("0=BTC1395,1=N409_D2h_075", 64));
+        for value in ["a/b", "a\\b", "a..b", "-option", "has space"] {
+            assert!(!parameter_value(value, 64), "accepted {value:?}");
+        }
+    }
 }
 
 impl Candidate {

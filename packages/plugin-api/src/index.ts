@@ -87,7 +87,7 @@ const legacyPipelineFields = legacyCompanionPipeline.innerType().shape;
 const companionParameterName = z.string().regex(/^[a-z][a-zA-Z0-9]{0,31}$/u);
 const companionInputName = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/u)
   .refine(name => !/^(?:con|prn|aux|nul|(?:com|lpt)[1-9])$/iu.test(name));
-const companionParameterValue = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/u)
+const companionParameterValue = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+,=-]{0,63}$/u)
   .refine(value => !value.includes(".."));
 const companionParameterPattern = z.string().max(400).refine(pattern => {
   if ([...pattern].length > 200 || !pattern.startsWith("^") ||

@@ -786,6 +786,15 @@ describe("0.1.30 companion handoff", () => {
     }
   });
 
+  it("accepts comma and equals in companion parameter values while refusing separators and options", () => {
+    const schema = PluginAppHandoffSchemas.runCompanion.request;
+    const request = { appId: "app", pipeline: "mofBuild", parameters: { topology: "0=BTC1395,1=N409_D2h_075" } };
+    expect(schema.safeParse(request).success).toBe(true);
+    for (const value of ["a/b", "a\\b", "a..b", "-option", "has space"]) {
+      expect(schema.safeParse({ ...request, parameters: { topology: value } }).success).toBe(false);
+    }
+  });
+
   it("accepts up to 32 named XYZ and CGD inputs within the byte limits", () => {
     const request = { appId: "app", pipeline: "mofBuild" };
     const schema = PluginAppHandoffSchemas.runCompanion.request;

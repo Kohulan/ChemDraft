@@ -328,9 +328,10 @@ or digits for the name. Labels are plain text
 up to 60 characters. Patterns must start with `^` and end with `$`, be at most 200 characters,
 and compile in the host's Rust regex engine. The host matches the entire value. Values are safe
 single arguments of up to `maxLength` characters, with a maximum of 64. They start with a letter,
-digit, or underscore and may additionally contain dots, plus signs, and hyphens. Consecutive dots
-are refused. An argument can use `{param.topology}` or a fixed prefix such as `topology={param.topology}`. Supply one
-value for every declared parameter. The build and rebuild confirmations show each label and value.
+digit, or underscore and may additionally contain dots, plus signs, hyphens, commas, and equals
+signs. Consecutive dots are refused. An argument can use `{param.topology}` or a fixed prefix such
+as `topology={param.topology}`. Supply one value for every declared parameter. The build and rebuild
+confirmations show each label and value.
 
 Declare `inputs: [{ name, extension }]` on one step for up to 32 named XYZ or CGD files. File names start with an ASCII
 letter and contain at most 32 ASCII letters, digits, or underscores. Names must be unique when

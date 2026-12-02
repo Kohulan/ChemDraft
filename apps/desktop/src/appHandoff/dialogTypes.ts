@@ -7,13 +7,13 @@ const attributedText = (limit: number) => z.string().min(1).refine(value =>
   value.length <= limit * 2 && boundedHandoffText(value, limit, false) === value);
 export const CompanionDialogIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/u);
 const parameterName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]*$/u).refine(name => name !== "__proto__");
-const parameterValue = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,31}$/u).refine(value => !value.includes(".."));
+const parameterValue = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+,=-]{0,31}$/u).refine(value => !value.includes(".."));
 const combination = z.record(parameterName, z.string()).refine(row => Object.entries(row).every(([name, value]) =>
   (name === "rebuildAs" ? CompanionDialogIdSchema : parameterValue).safeParse(value).success));
 const parameters = z.array(z.object({
   name: z.string().regex(/^[a-z][A-Za-z0-9]{0,31}$/u),
   label: attributedText(60),
-  value: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}$/u).refine(value => !value.includes(".."))
+  value: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+,=-]{0,63}$/u).refine(value => !value.includes(".."))
 }).strict()).max(8).optional();
 const composition = z.object({ formula: z.string().regex(/^(?:[A-Z][a-z]?[0-9]*)+$/u),
   atomCount: z.number().int().safe().positive() });
