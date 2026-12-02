@@ -500,9 +500,51 @@ copying the verified M19 tree into that copy.
 | `pnpm lint` on M19 | Passed, `tsc -p tsconfig.json --noEmit` exited 0 |
 | `node scripts/split/verify-toplevel-move.mjs --base HEAD` in the worker checkout | Passed, moved 0, declarations 632, split files 0, errors 0 |
 
-Apple-silicon macOS and Windows x64 were outside this worker run. The integrator's lint,
-full suite, build, chunk and cross-host digest results are pending, including the integrated
-Intel run. M3b's production import order is the first outstanding import check.
+The completed cross-host and generated-tree checks are recorded in Integrator results.
+
+## Integrator results
+
+On macOS Apple silicon (darwin arm64, Node 26.9.0), the reviewer replay of `68083cbd` exited
+0. The tooling digest was `b7bf1475…670a`; all 22 rows and the final digest
+`c8bf19ea0819db32911124abf5a0d60a3959adca714aefce560c5c8a541dddac` matched, and both
+extra-file probes were rejected.
+
+On Windows x64 (win32 x64, Node 24.19.0) at `b7474c18`, the replay exited 0 using the
+fallback form: the JS block was saved as `replay.cjs` and run with
+`node -e "require('./replay.cjs')"`, because the replay reads `process.argv.slice(1)`.
+All 22 digests and the final digest matched, the tooling digest was `b7bf1475…670a`, and
+both probes were rejected.
+
+On macOS Intel (darwin x64, 2026-12-02), a disposable checkout followed For the integrator
+steps 1–4. The unsplit build:web passed, the `--retain-final` replay was identical across
+22 steps, and the copy of the M19 sources passed its digest checks. On the split tree,
+`pnpm lint` and build:web passed. `pnpm vitest run --maxWorkers=4` passed 28,582 tests,
+failed 3 and skipped 147. The failures were 5 s timeouts in
+`ringFillLayering.dom.test.ts` ("keeps molecule handles, hover rings and label editor above a
+later 400 labels") and `toolbarZoomCells.dom.test.tsx` ("stays four cells with working
+buttons after reorder, drag-out, gallery re-add and Restore Defaults", macos and windows).
+The same three failed identically when run alone on the unsplit tree on that host; they are
+inherited host-speed timeouts, not caused by the split.
+
+Of 115 hash-stripped asset groups, 111 were identical in bytes, startup role and static and
+dynamic edges. Four differed in bytes only, with unchanged edges and startup set:
+AboutWindow +6, ToolPalette -6 and startup index +12 from build-stamp text; MainWindow +85
+from preload-dependency order and minified alias names. No chunk or lazy boundary moved.
+
+The outstanding M3b production import check is resolved as benign: in both production builds
+the Ruler class sits at the same offset in the MainWindow chunk, and the Daybrush DOM probe
+is absent from every chunk (tree-shaken).
+
+For the macOS Intel Fast Refresh observation, `./run-app --dev` ran on the split tree. Editing
+the aria-label "Close the warnings list" at
+`apps/desktop/src/documentWindow/prompts/FileWarningsList.tsx:24` produced
+`[vite] (client) hmr update /src/documentWindow/prompts/FileWarningsList.tsx` without a page
+reload, and the drawing survived the hot swap. This was observed through the dev server in a
+browser on the same Vite server, not the native window.
+
+Known limits, logged for 1.2.5: the probe check asserts only exit 1, not the specific
+non-source-file diagnostic; step 3's build replaces dist, so the unsplit chunk files are not
+kept for steps 4 and 6; and step 4 grouping collapses same-named chunks.
 
 ## For the integrator
 
