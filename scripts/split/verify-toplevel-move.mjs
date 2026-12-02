@@ -709,6 +709,15 @@ function removedSplitImports(ts, base, head, fail) {
   return removed;
 }
 
+function isBareImportReplacement(ts, was, now) {
+  const clause = was.node.importClause;
+  const named = clause?.namedBindings;
+  return now && !now.node.importClause && named && ts.isNamedImports(named) &&
+    !clause.isTypeOnly && !clause.name && named.elements.some(element => !element.isTypeOnly) &&
+    !was.node.attributes &&
+    now.node.getText() === `import ${was.node.moduleSpecifier.getText()};`;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Module evaluation
 
@@ -928,23 +937,33 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   for (const [key, was] of b.decls) checkBindings(was, h.decls.get(key));
   for (const [i, was] of otherBefore.entries()) checkBindings(was, otherAfter[i]);
 
-  // 4. Imports: MainWindow.tsx's older imports frozen, split imports after them, nothing new from
-  // outside, every split import names an exported declaration, no way back to MainWindow.tsx, no cycle.
-  const olderImports = inv => inv.importStatements.get(MAIN).filter(s => !s.request.split);
+  // 4. Imports: older imports keep their order, then split imports. No new outside bindings.
+  // Every split import names an exported declaration, with no way back to MainWindow.tsx or cycle.
+  const usedBefore = valueImports(base, b);
+  const baseImports = b.importStatements.get(MAIN), headImports = h.importStatements.get(MAIN);
+  const olderImports = imports => imports.filter(s => !s.request.split);
+  const baseOlder = olderImports(baseImports), headOlder = olderImports(headImports);
   {
-    const was = olderImports(b).map(s => s.node.getText(base.sources.get(MAIN)));
-    const now = olderImports(h).map(s => s.node.getText(head.sources.get(MAIN)));
-    if (!sameSequence(was, now)) {
-      const i = was.findIndex((text, j) => text !== now[j]);
-      const at = i < 0 ? was.length : i;
-      fail(`older imports of ${MAIN} changed: statement ${at + 1} was ${JSON.stringify(firstLine(was[at] ?? "(none)"))}, is ${JSON.stringify(firstLine(now[at] ?? "(none)"))}`);
+    const movedUses = new Set(moved.flatMap(({ key }) => bindingSequence(base, b, b.decls.get(key))
+      .flatMap(use => use.imports.map(binding => binding.statement))));
+    const i = baseOlder.findIndex((was, index) => {
+      const now = headOlder[index];
+      if (was.node.getText() === now?.node.getText()) return false;
+      return !(baseImports[index] === was && headImports[index] === now &&
+        movedUses.has(was) && usedBefore.has(was) && isBareImportReplacement(ts, was, now));
+    });
+    // The binding and export proofs reject any use of a removed binding that stays in MainWindow.
+    if (i >= 0 || baseOlder.length !== headOlder.length) {
+      const at = i < 0 ? baseOlder.length : i;
+      const was = baseOlder[at]?.node.getText(), now = headOlder[at]?.node.getText();
+      fail(`older imports of ${MAIN} changed: statement ${at + 1} was ${JSON.stringify(firstLine(was ?? "(none)"))}, is ${JSON.stringify(firstLine(now ?? "(none)"))}`);
     }
   }
   // The binding and export proofs also cover uses of pruned imports that remain in MainWindow.tsx.
   const removedImports = removedSplitImports(ts, b, h, fail);
 
   let seenSplit = false;
-  for (const statement of h.importStatements.get(MAIN)) {
+  for (const statement of headImports) {
     if (statement.request.split) seenSplit = true;
     else if (seenSplit) {
       fail(`${MAIN}: an import from the split folder comes before an older import (module evaluation order would change)`);
@@ -1012,7 +1031,7 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   };
   for (const file of [...graph.keys()].sort(compare)) walk(file, []);
 
-  const usedBefore = valueImports(base, b), usedAfter = valueImports(head, h);
+  const usedAfter = valueImports(head, h);
   const evalBefore = evaluationOrder(base, b, usedBefore);
   const evalAfter = evaluationOrder(head, h, usedAfter);
   for (const { specifier, request } of removedImports) {
@@ -1051,9 +1070,8 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   for (const d of h.decls.values()) if (d.mutable && d.exported) fail(`${d.file}: exported mutable binding ${d.names.join(", ")}`);
 
   // Orphaned older imports: a value use in base MainWindow.tsx and none in head (a report, not an error).
-  const headOlder = olderImports(h);
   const orphaned = [];
-  for (const statement of olderImports(b)) {
+  for (const statement of baseOlder) {
     if (statement.typeOnly || !usedBefore.has(statement)) continue;
     const text = statement.node.getText(base.sources.get(MAIN));
     const now = headOlder.find(s => s.node.getText(head.sources.get(MAIN)) === text);
