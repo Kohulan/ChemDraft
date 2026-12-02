@@ -1,15 +1,15 @@
 use super::{
     arming::{self, ApprovedBuild, ApprovedRetry, MenuInvocation, ResultSession, Submission},
     catalog::{self, Plugin},
-    command_line::{Pipeline, Platform},
+    command_line::{Pipeline, Platform, Values},
     consent::{self, Entry, ListedConsent, Row, Store},
     dialogs::{self, Action},
     identity::{App, Error as IdentityError, Opening},
     picker, retry, runner,
     temp_files::{self, TempFiles},
     wire::{
-        self, ChooseResult, ChosenApp, Request, RunCode, RunRequest, RunResult, SendCode,
-        SendRequest, SendResult, Sequence, StatusResult,
+        self, Candidate, CandidateResult, ChooseResult, ChosenApp, OpenResult, Request, RunCode,
+        RunRequest, RunResult, SendCode, SendRequest, SendResult, Sequence, StatusResult,
     },
 };
 use serde::Serialize;
@@ -249,6 +249,77 @@ pub(crate) fn app_handoff_menu_invocation(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "phase",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum AssistantInvocationAction {
+    Arm {
+        plugin_id: String,
+        request_id: String,
+        invocation_id: String,
+    },
+    Disarm {
+        invocation: MenuInvocation,
+    },
+    EndRequest {
+        request_id: String,
+    },
+}
+
+/// The document host issues relay tokens. The worker capability protocol exposes only operations.
+#[tauri::command]
+pub(crate) fn app_handoff_assistant_invocation(
+    window: WebviewWindow,
+    action: AssistantInvocationAction,
+) -> Result<Option<MenuInvocation>, String> {
+    main_only(&window)?;
+    let state = window.state::<State>();
+    match action {
+        AssistantInvocationAction::Arm {
+            plugin_id,
+            request_id,
+            invocation_id,
+        } => {
+            Platform::current()?;
+            let tool = arming::assistant_tool_name(&invocation_id)
+                .ok_or("Invalid assistant handoff invocation.")?;
+            // Reading the installed plugin also enforces provenance and both handoff permissions.
+            if !Plugin::read(window.app_handle(), &plugin_id)?.declares_shared_assistant_tool(tool)
+            {
+                return Err(
+                    "Assistant app handoff requires a declared shared assistant tool.".into(),
+                );
+            }
+            let invocation = state.arms.arm_assistant(
+                &plugin_id,
+                &request_id,
+                &invocation_id,
+                Instant::now(),
+                || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
+            )?;
+            let app = window.app_handle().clone();
+            let expired = invocation.clone();
+            drop(tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(arming::ASSISTANT_LIMIT).await;
+                app.state::<State>().arms.finish_assistant(&expired);
+            }));
+            Ok(Some(invocation))
+        }
+        AssistantInvocationAction::Disarm { invocation } => {
+            state.arms.finish_assistant(&invocation);
+            Ok(None)
+        }
+        AssistantInvocationAction::EndRequest { request_id } => {
+            state.arms.end_assistant_request(&request_id);
+            Ok(None)
+        }
+    }
+}
+
 pub(super) struct AuthorizedCall {
     plugin_id: String,
     arm: Arc<arming::Arm>,
@@ -256,7 +327,7 @@ pub(super) struct AuthorizedCall {
     pub(super) submission: Option<Submission>,
 }
 
-// This is the IPC gate for all four methods, including the non-consuming picker and status calls.
+// This is the IPC gate for all methods, including the non-consuming picker and status calls.
 pub(super) fn authorize_call(
     arms: &arming::State,
     payload: Value,
@@ -264,7 +335,11 @@ pub(super) fn authorize_call(
 ) -> Result<AuthorizedCall, String> {
     let (invocation, request) = wire::Call::parse(payload)?;
     let writing = matches!(request, Request::Send(_) | Request::Run(_));
-    let arm = arms.for_call(&invocation, now, writing)?;
+    let arm = arms.for_call(
+        &invocation,
+        now,
+        writing || matches!(request, Request::Open(_)),
+    )?;
     let submission = if writing {
         Some(arm.submit(now)?)
     } else {
@@ -297,8 +372,8 @@ pub(crate) async fn app_handoff_call(
         submission,
     } = authorize_call(&state.arms, payload.clone(), Instant::now())?;
     let plugin = Plugin::read(app, &plugin_id)?;
-    if !plugin.owns_menu_command(&armed.command) || !current_command(app, &armed.command) {
-        return Err("The armed app handoff menu command is no longer available.".into());
+    if !invocation_allowed(app, &plugin, &armed.command) {
+        return Err("The armed app handoff invocation is no longer available.".into());
     }
     let context = Context {
         window: &window,
@@ -317,11 +392,21 @@ pub(crate) async fn app_handoff_call(
                 .send(submission.expect("side-effecting request"), request)
                 .await?,
         ),
+        Request::Open(request) => wire::encode(context.open_candidate(request.candidate).await?),
         Request::Run(request) => wire::encode(
             context
                 .confirm_and_run(submission.expect("side-effecting request"), request)
                 .await?,
         ),
+    }
+}
+
+fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
+    if arming::is_assistant_command(command) {
+        arming::assistant_command_tool(command)
+            .is_some_and(|tool| plugin.declares_shared_assistant_tool(tool))
+    } else {
+        plugin.owns_menu_command(command) && current_command(app, command)
     }
 }
 
@@ -391,6 +476,7 @@ impl Context<'_> {
         entry: Entry,
         target: &App,
         pipeline: Option<&Pipeline>,
+        confirmation: Option<(&'static str, String)>,
     ) -> Result<Option<Row>, String> {
         let digest = pipeline.map_or_else(send_template_digest, Pipeline::digest);
         let install_id = &self.plugin.handoff_install_id;
@@ -399,7 +485,8 @@ impl Context<'_> {
             return Err("The app handoff consent operation changed.".into());
         }
         proof.bind_consent(entry.row.consent_id())?;
-        if entry.row.grants(target, operation_id, &digest, install_id) {
+        let stored = entry.row.grants(target, operation_id, &digest, install_id);
+        if stored && confirmation.is_none() {
             return Ok(Some(entry.row));
         }
         let operation = match pipeline {
@@ -408,19 +495,29 @@ impl Context<'_> {
             None => "Give this app a temporary file and open it each time you run the command. A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
         };
         let developer_note = self.plugin.consent_note();
+        let (title, details) = confirmation.unwrap_or(("Allow app handoff?", String::new()));
         let text = format!(
-            "{} ({}) requests permission to hand off data to {}.\n\n{}\n\n{}{developer_note}",
+            "{} ({}) requests permission to hand off data to {}.\n\n{}\n\n{}{developer_note}{details}",
             dialogs::plugin_display_name(&self.plugin.manifest.name),
             self.plugin_id,
             target.name,
             target.path.display(),
             operation,
         );
-        if !dialogs::native_choice(self.window, proof, "Allow app handoff?", text, "Allow").await? {
+        let allow = match title {
+            "Confirm companion build" => "Build",
+            "Confirm app handoff" => "Send",
+            _ => "Allow",
+        };
+        if !dialogs::native_choice(self.window, proof, title, text, allow).await? {
             return Ok(None);
         }
+        proof.approve_assistant()?;
         if Plugin::read(self.app(), self.plugin_id)?.handoff_install_id != *install_id {
             return Err("The app handoff plugin was reinstalled while consent was open.".into());
+        }
+        if stored {
+            return Ok(Some(entry.row));
         }
         // A concurrent revoke or uninstall takes precedence over an in-flight confirmation.
         self.store
@@ -452,10 +549,29 @@ impl Context<'_> {
         let app = self.app();
         let state = app.state::<State>();
         state.clear_result(self.plugin_id, None);
-        let Some(grant) = self.consent(&proof, entry, &target, None).await? else {
+        let confirmation = self.arm.is_assistant().then(|| {
+            (
+                "Confirm app handoff",
+                format!(
+                    "\n\n{}",
+                    dialogs::send_warning_message(
+                        &target.name,
+                        &self.plugin.manifest.name,
+                        request.warnings.as_deref().unwrap_or_default()
+                    )
+                ),
+            )
+        });
+        let Some(grant) = self
+            .consent(&proof, entry, &target, None, confirmation)
+            .await?
+        else {
             return Ok(SendResult::Declined);
         };
-        if let Some(warnings) = request.warnings.filter(|warnings| !warnings.is_empty()) {
+        if let Some(warnings) = request
+            .warnings
+            .filter(|warnings| !warnings.is_empty() && !self.arm.is_assistant())
+        {
             let warning =
                 dialogs::send_warning_message(&target.name, &self.plugin.manifest.name, &warnings);
             if !dialogs::native_choice(
@@ -522,8 +638,7 @@ impl Context<'_> {
             |pipeline| plugin.pipeline(&pipeline.id).map(|p| p.digest()),
         )?;
         Ok(!self.app().state::<State>().stopped.load(Ordering::Acquire)
-            && current_command(self.app(), self.command)
-            && plugin.owns_menu_command(self.command)
+            && invocation_allowed(self.app(), &plugin, self.command)
             && grant.grants(
                 target,
                 pipeline.map(|p| p.id.as_str()),
@@ -546,20 +661,24 @@ impl Context<'_> {
             Ok(pipeline) => pipeline,
             Err(message) => return Ok(run_failed(RunCode::BadParam, message)),
         };
-        if !pipeline.combinations.contains_key(&request.combination)
-            || pipeline.input_extension() != request.input.as_ref().map(|input| input.extension)
-        {
-            return Ok(run_failed(
-                RunCode::BadParam,
-                "The companion requires a declared combination and the declared input extension.",
-            ));
+        let combination = request.combination.as_deref().unwrap_or_default();
+        let inputs = request
+            .candidates
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&request.input));
+        let mut compositions = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let validation = pipeline
+                .validate_candidate(combination, input)
+                .and_then(|()| dialogs::candidate_composition(input));
+            match validation {
+                Ok(composition) => compositions.push(composition),
+                Err(message) => return Ok(run_failed(RunCode::BadParam, message)),
+            }
         }
-        let composition = match request.input.as_ref().map(dialogs::composition).transpose() {
-            Ok(composition) => composition,
-            Err(message) => return Ok(run_failed(RunCode::BadParam, message)),
-        };
+        let composition = &compositions[0];
         // API 0.1.29: every alternative input passes `retry::variants` before any box.
-        let retry = match (&request.retry, &request.input) {
+        let retry = match (&request.retry, &request.input.input) {
             (None, _) => None,
             (Some(retry), Some(input))
                 if pipeline.steps.iter().any(|step| step.id == retry.when.step) =>
@@ -605,55 +724,118 @@ impl Context<'_> {
         state.clear_result(self.plugin_id, None);
         let warnings = dialogs::display_warnings(request.warnings.as_deref().unwrap_or_default());
         let plugin_name = dialogs::plugin_display_name(&self.plugin.manifest.name);
-        let Ok(snapshot) = dialogs::confirmation_snapshot(
-            &pipeline,
-            &target.name,
-            &plugin_name,
-            &request.combination,
-            composition.as_ref(),
-            &warnings,
-            retry
-                .as_ref()
-                .map(|retry| dialogs::RetryNotice::new(1 + retry.inputs.len(), &retry.when)),
-        ) else {
-            return Ok(run_failed(
-                RunCode::BadParam,
-                "The companion build choices and warnings exceed the native dialog limit.",
-            ));
+        let retry_notice = retry
+            .as_ref()
+            .map(|retry| dialogs::RetryNotice::new(1 + retry.inputs.len(), &retry.when));
+        let batch = request.candidates.is_some();
+        let native_confirmation = if batch || self.arm.is_assistant() {
+            let details = dialogs::build_confirmation(
+                &pipeline,
+                combination,
+                inputs,
+                &compositions,
+                &warnings,
+                retry_notice.as_ref(),
+                batch,
+            );
+            Some(("Confirm companion build", details))
+        } else {
+            None
         };
+        let snapshot =
+            if native_confirmation.is_none() {
+                let details = composition.details(&pipeline, &request.input);
+                let snapshot = dialogs::confirmation_snapshot(
+                    &pipeline,
+                    &target.name,
+                    &plugin_name,
+                    combination,
+                    &details,
+                    &warnings,
+                    retry_notice,
+                );
+                match snapshot {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(_) => return Ok(run_failed(
+                        RunCode::BadParam,
+                        "The companion build choices and warnings exceed the native dialog limit.",
+                    )),
+                }
+            } else {
+                None
+            };
         let Some(grant) = self
-            .consent(&proof, entry, &target, Some(&pipeline))
+            .consent(&proof, entry, &target, Some(&pipeline), native_confirmation)
             .await?
         else {
             return Ok(RunResult::Declined);
         };
-        let Action::Confirm { combination_id } = self
-            .question(
-                snapshot,
-                proof.invalidated(),
-                None,
-                Duration::from_secs(600),
-                Some(&proof),
-            )
-            .await?
-        else {
-            proof.assert_pending()?;
-            return Ok(RunResult::Declined);
+        let combination = if let Some(snapshot) = snapshot {
+            let Action::Confirm { combination_id } = self
+                .question(
+                    snapshot,
+                    proof.invalidated(),
+                    None,
+                    Duration::from_secs(600),
+                    Some(&proof),
+                )
+                .await?
+            else {
+                proof.assert_pending()?;
+                return Ok(RunResult::Declined);
+            };
+            if let Err(message) = pipeline.validate_candidate(&combination_id, &request.input) {
+                return Ok(run_failed(RunCode::BadParam, message));
+            }
+            combination_id
+        } else {
+            combination.to_owned()
         };
         proof.assert_pending()?;
+        let mut options = request.input;
         let build = ApprovedBuild {
             app_id: request.app_id,
             pipeline: request.pipeline,
-            combination: combination_id,
-            input: request.input,
+            combination,
+            input: options.input.take(),
+            options,
+            candidates: request.candidates.unwrap_or_default().into(),
             open_output: request.open_output.unwrap_or(false),
             warnings,
             retry,
         };
         proof.bind_build(&build)?;
-        let graph = composition.map(|composition| composition.graph_digest);
-        self.run_and_offer_rebuild(proof, pipeline, target, grant, build, graph)
+        if batch {
+            let job = BuildJob {
+                pipeline,
+                target,
+                grant,
+                build,
+                platform: self.platform,
+                command: self.command.to_owned(),
+            };
+            let window = self.window.clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                job.run_candidates(&window, &proof, Instant::now() + runner::PIPELINE_LIMIT)
+                    .or_else(JobError::into_result)
+            })
             .await
+            .map_err(|_| "The native companion supervisor stopped unexpectedly.")?;
+        }
+        self.run_and_offer_rebuild(proof, pipeline, target, grant, build, composition)
+            .await
+    }
+
+    async fn open_candidate(&self, index: usize) -> Result<OpenResult, String> {
+        let window = self.window.clone();
+        let arm = self.arm.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let outputs = arm.take_candidate_outputs(index)?;
+            let proof = Submission(arm);
+            outputs.open(&window, &proof, index)
+        })
+        .await
+        .map_err(|_| "The native companion supervisor stopped unexpectedly.")?
     }
 
     async fn question(
@@ -698,7 +880,7 @@ impl Context<'_> {
         target: App,
         grant: Row,
         build: ApprovedBuild,
-        graph: Option<String>,
+        composition: &dialogs::CandidateComposition,
     ) -> Result<RunResult, String> {
         let state = self.app().state::<State>();
         let marker = state.begin_result(&grant);
@@ -753,7 +935,10 @@ impl Context<'_> {
         let session = ResultSession {
             build: job.build.clone(),
             template_digest: job.pipeline.digest(),
-            handoff_graph_digest: graph,
+            handoff_graph_digest: composition
+                .single
+                .as_ref()
+                .map(|value| value.graph_digest.clone()),
             consent: job.grant.clone(),
             rebuild_as: rebuild.clone(),
             expires: Instant::now() + ttl,
@@ -772,19 +957,21 @@ impl Context<'_> {
             &job.build.warnings,
         );
         // The offer ends with the click that ran the build (reload, close, or a new click).
-        let action = match wire::encode(snapshot) {
-            Ok(snapshot) => {
-                self.question(
-                    snapshot,
-                    marker.subscribe(),
-                    Some(proof.invalidated()),
-                    ttl,
-                    None,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let details = composition.details(&job.pipeline, &job.build.options);
+        let action =
+            match wire::encode(snapshot).and_then(|snapshot| details.add_to_snapshot(snapshot)) {
+                Ok(snapshot) => {
+                    self.question(
+                        snapshot,
+                        marker.subscribe(),
+                        Some(proof.invalidated()),
+                        ttl,
+                        None,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
         let session = state.take_result(self.plugin_id, &marker);
         if !dialogs::rebuild_requested(action) {
             return Ok(result);
@@ -888,8 +1075,7 @@ impl BuildHost for WebviewWindow {
                 let pipeline = plugin
                     .pipeline(&job.build.pipeline)
                     .map_err(|_| refused())?;
-                if !plugin.owns_menu_command(&job.command)
-                    || !current_command(app, &job.command)
+                if !invocation_allowed(app, &plugin, &job.command)
                     || self.stopped().load(Ordering::Acquire)
                     || !row.grants(
                         &job.target,
@@ -977,7 +1163,185 @@ struct Attempt {
     completed: runner::Completed,
 }
 
+pub(super) struct CandidateOutputs {
+    job: BuildJob,
+    outputs: Vec<Option<(TempFiles, PathBuf)>>,
+}
+
+impl CandidateOutputs {
+    pub(super) fn has_output(&self, index: usize) -> bool {
+        self.outputs.get(index).is_some_and(Option::is_some)
+    }
+
+    pub(super) fn open(
+        mut self,
+        host: &impl BuildHost,
+        proof: &Submission,
+        index: usize,
+    ) -> Result<OpenResult, String> {
+        let (mut files, output) = self
+            .outputs
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or("The selected companion candidate has no output to open.")?;
+        let opened = self
+            .job
+            .open_output(host, proof, &files, &output)
+            .map_err(|error| error.message)?;
+        if opened {
+            files.keep_for_open_app();
+            return Ok(OpenResult::Opened);
+        }
+        Ok(OpenResult::Failed {
+            code: SendCode::LaunchFailed,
+            message: "The chosen app could not open the companion output.".into(),
+        })
+    }
+}
+
 impl BuildJob {
+    fn open_output(
+        &self,
+        host: &impl BuildHost,
+        proof: &Submission,
+        files: &TempFiles,
+        output: &Path,
+    ) -> Result<bool, runner::Failure> {
+        let opening = host
+            .authorized(self, |current| {
+                let verified = runner::verified_output(&files.root, output);
+                proof.relaunch_build(&self.build, || {
+                    verified.then(|| host.open(current, self.platform, output))
+                })
+            })?
+            .map_err(|_| stopped())?;
+        Ok(opening.is_some_and(|opening| opening.and_then(Opening::accepted).is_ok()))
+    }
+
+    pub(super) fn run_candidates(
+        self,
+        host: &impl BuildHost,
+        proof: &Submission,
+        deadline: Instant,
+    ) -> Result<RunResult, JobError> {
+        let cache = host.cache().map_err(JobError::Refused)?;
+        let values = Values {
+            combination: &self.build.combination,
+            parameters: None,
+        };
+        let preflight_files = self
+            .candidate_files(&cache, None, &Candidate::default())
+            .map_err(JobError::failed)?;
+        runner::run_range(
+            &self.pipeline,
+            values,
+            &preflight_files,
+            |args, cwd, first, deadline| {
+                self.candidate_step(host, proof, (args, cwd, first, deadline))
+            },
+            host.stopped(),
+            deadline,
+            0..1,
+        )
+        .map_err(|(_, error)| JobError::failed(error))?;
+        drop(preflight_files);
+        let mut results = Vec::new();
+        let mut outputs = Vec::new();
+        for (index, candidate) in self.build.candidates.iter().enumerate() {
+            let outcome = runner::check_launch_time(deadline, host.stopped())
+                .and_then(|()| self.candidate_files(&cache, candidate.input.as_ref(), candidate))
+                .map_err(|error| (Vec::new(), error))
+                .and_then(|files| {
+                    let values = Values {
+                        parameters: candidate.parameters.as_ref(),
+                        ..values
+                    };
+                    let completed = runner::run_range(
+                        &self.pipeline,
+                        values,
+                        &files,
+                        |args, cwd, first, deadline| {
+                            self.candidate_step(host, proof, (args, cwd, first, deadline))
+                        },
+                        host.stopped(),
+                        deadline,
+                        1..self.pipeline.steps.len(),
+                    )?;
+                    Ok(Attempt { files, completed })
+                });
+            match outcome {
+                Ok(Attempt { files, completed }) => {
+                    outputs.push(completed.output.map(|output| (files, output)));
+                    results.push(CandidateResult::Done {
+                        index,
+                        steps: completed.steps,
+                    });
+                }
+                Err((steps, failure)) => {
+                    outputs.push(None);
+                    results.push(CandidateResult::Failed {
+                        index,
+                        steps,
+                        code: failure.code,
+                        message: failure.message,
+                        diagnostic: failure.diagnostic,
+                    });
+                }
+            }
+        }
+        proof
+            .retain_candidate_outputs(CandidateOutputs { job: self, outputs })
+            .map_err(JobError::Refused)?;
+        Ok(RunResult::Candidates {
+            candidates: results,
+        })
+    }
+
+    fn candidate_step(
+        &self,
+        host: &impl BuildHost,
+        proof: &Submission,
+        (args, cwd, first, deadline): (&[OsString], &Path, bool, Instant),
+    ) -> Result<runner::ChildProcess, runner::Failure> {
+        host.authorized(self, |current| {
+            proof
+                .launch_step(&self.build, first, || {
+                    host.spawn(current, args, cwd, deadline)
+                })
+                .map_err(|_| stopped())?
+        })?
+    }
+
+    fn candidate_files(
+        &self,
+        cache: &Path,
+        input: Option<&wire::Input>,
+        candidate: &Candidate,
+    ) -> Result<TempFiles, runner::Failure> {
+        let files = TempFiles::new(cache, &self.grant.plugin_id).map_err(|_| {
+            runner::Failure::new(
+                RunCode::WriteFailed,
+                "ChemDraft could not create the companion handoff folder.",
+            )
+        })?;
+        let written = if let Some(inputs) = &candidate.inputs {
+            files.write_named_inputs(inputs)
+        } else if let Some(input) = input {
+            files
+                .write(&files.stem, input.extension, &input.text)
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        written.map_err(|_| {
+            runner::Failure::new(
+                RunCode::WriteFailed,
+                "ChemDraft could not write the companion input file.",
+            )
+        })?;
+        Ok(files)
+    }
+
     /// Run the approved build. With a declared retry, run the next input only after a completed
     /// attempt meets the plugin's condition, revalidating everything a single run checks before
     /// each attempt and at every launch. Only the final attempt can be opened or returned.
@@ -1013,18 +1377,9 @@ impl BuildJob {
         let mut opened = false;
         if self.build.open_output {
             if let Some(output) = completed.output {
-                // Opening is a launch too: it needs the same live click, in the click's launch
-                // boundary. Only starting the open is inside it; the receipt is read after.
-                let opening = host
-                    .authorized(self, |current| {
-                        let verified = runner::verified_output(&files.root, &output);
-                        proof.relaunch_build(&self.build, || {
-                            verified.then(|| host.open(current, self.platform, &output))
-                        })
-                    })
-                    .map_err(|failure| JobError::Failed(failure, sequence))?
-                    .map_err(|_| JobError::Failed(stopped(), sequence))?;
-                opened = opening.is_some_and(|opening| opening.and_then(Opening::accepted).is_ok());
+                opened = self
+                    .open_output(host, proof, &files, &output)
+                    .map_err(|failure| JobError::Failed(failure, sequence))?;
                 if opened {
                     files.keep_for_open_app();
                 }
@@ -1063,23 +1418,9 @@ impl BuildJob {
         deadline: Instant,
         launched: &Cell<bool>,
     ) -> Result<Attempt, JobError> {
-        let failed = |code, message| JobError::failed(runner::Failure::new(code, message));
-        let files = TempFiles::new(cache, &self.grant.plugin_id).map_err(|_| {
-            failed(
-                RunCode::WriteFailed,
-                "ChemDraft could not create the companion handoff folder.",
-            )
-        })?;
-        if let Some(input) = self.build.variant(index) {
-            files
-                .write(&files.stem, input.extension, &input.text)
-                .map_err(|_| {
-                    failed(
-                        RunCode::WriteFailed,
-                        "ChemDraft could not write the companion input file.",
-                    )
-                })?;
-        }
+        let files = self
+            .candidate_files(cache, self.build.variant(index), &self.build.options)
+            .map_err(JobError::failed)?;
         let mut refused = None;
         let run = runner::run(
             &self.pipeline,

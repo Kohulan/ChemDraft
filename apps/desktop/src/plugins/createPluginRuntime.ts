@@ -71,6 +71,7 @@ import { preparePluginStructureRecognition, type RecognitionStructureValidator }
 import { isTauriHost } from "./pluginStagingFs";
 import { appHandoffRefusal, appHandoffResultStatus, createTauriAppHandoffTransport, type AppHandoffTransportStatus } from "../appHandoff/transport";
 import { nativeAppHandoffConsents, type AppHandoffConsents } from "../appHandoff/consents";
+import { armAssistantToolHandoff, disarmAssistantToolHandoff } from "../appHandoff/assistantInvocation";
 import type { InstalledPluginRecord } from "./installedPluginStore";
 import { ExternalToolsController } from "../externalTools/ExternalToolsController";
 import { TauriExternalToolsEngine, UnsupportedExternalToolsEngine, type ExternalToolsEngine } from "../externalTools/externalToolsEngine";
@@ -125,6 +126,7 @@ function freezeOverlayContent(sections: CanvasOverlayContentSection[]): readonly
 export interface DesktopPluginRuntimeOptions {
   appHandoffProvenance?: PluginHostOptions["appHandoffProvenance"];
   appHandoffTransport?: PluginHostOptions["appHandoffTransport"];
+  assistantHandoffArming?: AssistantToolsControllerOptions["handoffArming"];
   appHandoffConsents?: AppHandoffConsents;
   readAppHandoffRecord?: (pluginId: string, version: string) => Promise<InstalledPluginRecord | undefined>;
   onAppHandoffStatus?: (message: string, feedback?: AppHandoffMenuFeedback, replaceOwnStatus?: boolean) => void;
@@ -388,8 +390,10 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   const assistant = new AssistantToolsController({
     host: (): PluginHost => host,
     engine, calls, createContext,
+    handoffArming: options.assistantHandoffArming ?? (isTauriHost() ? { armAssistantToolHandoff, disarmAssistantToolHandoff } : undefined),
     getActiveTabId: () => options.getActiveDocumentTab?.().id,
     getSelectionIds: () => options.getActiveDocument()?.selection.objectIds ?? [],
+    captureSelection: options.captureSelection,
     runWrite: options.runAssistantWrite ?? (apply => {
       const port = getAssistantHistoryPort();
       if (!port.runWrite) throw new Error("The document window provides no assistant write gate.");
@@ -443,6 +447,10 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
 
     override async invokeAssistantTool(...args: Parameters<PluginHost["invokeAssistantTool"]>) {
       return this.withInvocationFrame(() => super.invokeAssistantTool(...args), args[2]);
+    }
+
+    override async invokeSharedAssistantTool(...args: Parameters<PluginHost["invokeSharedAssistantTool"]>) {
+      return this.withInvocationFrame(() => super.invokeSharedAssistantTool(...args), args[2]);
     }
 
     override async invokeRequestTool(...args: Parameters<PluginHost["invokeRequestTool"]>) {

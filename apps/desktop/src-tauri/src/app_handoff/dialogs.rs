@@ -1,7 +1,7 @@
 use super::{
     arming::Submission,
     command_line::Pipeline,
-    wire::{self, Extension, Input, StepResult},
+    wire::{self, Candidate, Extension, Input, NamedInputExtension, StepResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,12 +142,132 @@ pub(super) fn send_warning_message(
     message
 }
 
+#[derive(Serialize)]
+pub(super) struct ParameterLabel<'a> {
+    name: &'a str,
+    label: &'a str,
+    value: &'a str,
+}
+
+pub(super) fn parameter_labels<'a>(
+    pipeline: &'a Pipeline,
+    input: &'a Candidate,
+) -> Vec<ParameterLabel<'a>> {
+    pipeline
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            Some(ParameterLabel {
+                name: &parameter.name,
+                label: &parameter.label,
+                value: input.parameters.as_ref()?.get(&parameter.name)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(super) struct BuildDetails<'a> {
+    pub composition: Option<&'a Composition>,
+    pub named: &'a [NamedComposition],
+    pub topology_files: usize,
+    pub parameters: Vec<ParameterLabel<'a>>,
+}
+
+impl BuildDetails<'_> {
+    pub(super) fn add_to_snapshot(&self, mut snapshot: Value) -> Result<Value, String> {
+        if !self.parameters.is_empty() {
+            snapshot["parameters"] = wire::encode(&self.parameters)?;
+        }
+        if !self.named.is_empty() {
+            snapshot["namedCompositions"] = wire::encode(self.named)?;
+        }
+        if self.topology_files > 0 {
+            snapshot["topologyFileCount"] = wire::encode(self.topology_files)?;
+        }
+        crate::dialog_windows::validate_app_handoff_snapshot(&snapshot)?;
+        Ok(snapshot)
+    }
+}
+
+pub(super) fn build_confirmation(
+    pipeline: &Pipeline,
+    combination: &str,
+    inputs: &[Candidate],
+    compositions: &[CandidateComposition],
+    warnings: &[String],
+    retry: Option<&RetryNotice<'_>>,
+    batch: bool,
+) -> String {
+    let mut text = String::new();
+    if let Some(row) = pipeline.combinations.get(combination) {
+        text.push_str(&format!("\n\nBuild combination {combination}"));
+        for (name, value) in row.iter().filter(|(name, _)| name.as_str() != "rebuildAs") {
+            text.push_str(&format!("\n{name}: {value}"));
+        }
+    }
+    if batch {
+        text.push_str("\n\nRun these candidates in order. You can open one output after the run.");
+    }
+    for (index, (input, composition)) in inputs.iter().zip(compositions).enumerate() {
+        if batch {
+            text.push_str(&format!("\n\nCandidate {}", index + 1));
+        }
+        if let Some(composition) = &composition.single {
+            text.push_str(&format!(
+                "\nInput formula {} ({} atoms)",
+                composition.formula, composition.atom_count
+            ));
+        }
+        for group in &composition.named {
+            let files = if group.file_count == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            let atoms = if group.atom_count == 1 {
+                "atom"
+            } else {
+                "atoms"
+            };
+            text.push_str(&format!(
+                "\n{} XYZ {files}: {} ({} {atoms} each)",
+                group.file_count, group.formula, group.atom_count
+            ));
+        }
+        if composition.topology_files > 0 {
+            let files = if composition.topology_files == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            text.push_str(&format!(
+                "\n{} CGD topology {files}",
+                composition.topology_files
+            ));
+        }
+        for parameter in parameter_labels(pipeline, input) {
+            text.push_str(&format!("\n{}: {}", parameter.label, parameter.value));
+        }
+    }
+    if let Some(retry) = retry {
+        text.push_str(&format!(
+            "\n\nThis covers up to {} builds. If {} reports “{}” as a number other than {}, ChemDraft tries the next input with the same atoms and bonds. Each atom moves at most 0.1 Å from the first input.",
+            retry.attempts, retry.step, retry.label, retry.not_equal,
+        ));
+    }
+    if !warnings.is_empty() {
+        text.push_str(&format!("\n\nPlugin warnings\n{}", warnings.join("\n")));
+    }
+    text
+}
+
 pub(super) fn confirmation_snapshot(
     pipeline: &Pipeline,
     app_name: &str,
     plugin_name: &str,
     combination: &str,
-    composition: Option<&Composition>,
+    details: &BuildDetails<'_>,
     warnings: &[String],
     retry: Option<RetryNotice<'_>>,
 ) -> Result<Value, String> {
@@ -156,13 +276,13 @@ pub(super) fn confirmation_snapshot(
         app_name,
         plugin_name,
         pipeline: &pipeline.id,
-        composition,
+        composition: details.composition,
         suggested_combination: combination,
         combinations: &pipeline.combinations,
         warnings,
         retry,
     })?;
-    crate::dialog_windows::validate_app_handoff_snapshot(&snapshot)?;
+    let snapshot = details.add_to_snapshot(snapshot)?;
     for (from, to) in pipeline
         .combinations
         .iter()
@@ -179,7 +299,7 @@ pub(super) fn confirmation_snapshot(
         ))?;
         // Reserve room for the serialized value of any finite f64 measurement.
         result["twist"] = Value::String("0".repeat(24));
-        crate::dialog_windows::validate_app_handoff_snapshot(&result)?;
+        details.add_to_snapshot(result)?;
     }
     Ok(snapshot)
 }
@@ -223,7 +343,12 @@ impl Action {
             Self::Cancel {} => true,
             Self::Confirm { combination_id } => {
                 snapshot["mode"] == "confirm"
-                    && snapshot["combinations"].get(combination_id).is_some()
+                    && (snapshot["combinations"].get(combination_id).is_some()
+                        || (combination_id.is_empty()
+                            && snapshot["suggestedCombination"] == ""
+                            && snapshot["combinations"]
+                                .as_object()
+                                .is_some_and(serde_json::Map::is_empty)))
             }
             Self::Rebuild {} => snapshot["mode"] == "result",
         }
@@ -239,17 +364,82 @@ pub(super) struct Composition {
     pub graph_digest: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NamedComposition {
+    formula: String,
+    atom_count: usize,
+    file_count: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CandidateComposition {
+    pub single: Option<Composition>,
+    named: Vec<NamedComposition>,
+    topology_files: usize,
+}
+
+impl CandidateComposition {
+    pub(super) fn details<'a>(
+        &'a self,
+        pipeline: &'a Pipeline,
+        candidate: &'a Candidate,
+    ) -> BuildDetails<'a> {
+        BuildDetails {
+            composition: self.single.as_ref(),
+            named: &self.named,
+            topology_files: self.topology_files,
+            parameters: parameter_labels(pipeline, candidate),
+        }
+    }
+}
+
+pub(super) fn candidate_composition(candidate: &Candidate) -> Result<CandidateComposition, String> {
+    let single = candidate.input.as_ref().map(composition).transpose()?;
+    let mut groups = BTreeMap::new();
+    let mut topology_files = 0;
+    for (name, input) in candidate.inputs.iter().flatten() {
+        match input.extension {
+            NamedInputExtension::Xyz => {
+                let composition = xyz_composition(&input.text)
+                    .map_err(|message| format!("Named input {name}.xyz: {message}"))?;
+                *groups
+                    .entry((composition.formula, composition.atom_count))
+                    .or_insert(0) += 1;
+            }
+            NamedInputExtension::Cgd => topology_files += 1,
+        }
+    }
+    let named = groups
+        .into_iter()
+        .map(|((formula, atom_count), file_count)| NamedComposition {
+            formula,
+            atom_count,
+            file_count,
+        })
+        .collect();
+    Ok(CandidateComposition {
+        single,
+        named,
+        topology_files,
+    })
+}
+
 pub(super) fn composition(input: &Input) -> Result<Composition, String> {
     if input.extension != Extension::Xyz {
         return Err("Build confirmation can display composition for XYZ input only.".into());
     }
+    xyz_composition(&input.text)
+}
+
+fn xyz_composition(text: &str) -> Result<Composition, String> {
     let malformed = "The companion XYZ has an invalid atom count, atom record, or bond record.";
-    let mut lines = input.text.lines();
+    let mut lines = text.lines();
     let atom_count: usize = lines
         .next()
         .and_then(|line| line.trim().parse().ok())
         .ok_or(malformed)?;
-    if atom_count == 0 || atom_count > input.text.len() / 7 || lines.next().is_none() {
+    if atom_count == 0 || atom_count > text.len() / 7 || lines.next().is_none() {
         return Err(malformed.into());
     }
     let mut counts = BTreeMap::new();

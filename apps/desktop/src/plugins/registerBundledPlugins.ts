@@ -1,6 +1,7 @@
 import { createMassRegistration, massFragmentManifest, massFragmentPluginId } from "@chemdraft/plugin-mass-fragment";
 import {
   PluginApiVersion,
+  readSharedAssistantTools,
   type PluginActiveDocumentChangedHandler,
   type PluginAssistantToolHandler,
   type PluginCommandHandler,
@@ -97,6 +98,7 @@ export function createBundledPluginDescriptors(
  *  through exactly this path — that identity is what makes a packaged plugin behave the same as a
  *  bundled one, rather than merely similarly. */
 export function createWorkerRoutedOptions(manifest: PluginManifest, bridge: PluginWorkerBridge): RegisterPluginOptions {
+  const sharesAssistantTools = readSharedAssistantTools(manifest).length > 0;
   const commandHandlers: Record<string, PluginCommandHandler> = {};
   for (const command of manifest.contributes.commands) {
     commandHandlers[command.id] = (context) => bridge.invokeCommand(command.id, context);
@@ -106,7 +108,7 @@ export function createWorkerRoutedOptions(manifest: PluginManifest, bridge: Plug
     commandHandlers,
     onPanelClosed: (panelId) => bridge.notifyPanelClosed(panelId),
     get onAssistantToolCall(): PluginAssistantToolHandler | undefined {
-      return bridge.hasAssistantToolHandler()
+      return sharesAssistantTools || bridge.hasAssistantToolHandler()
         ? (context, call, signal) => bridge.invokeAssistantTool(context, call, signal)
         : undefined;
     },

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  PluginAppHandoffSchemas,
   PluginExternalToolConsentListSchema,
   PluginExternalToolRunErrorSchema,
   PluginExternalToolRunHandleSchema,
@@ -40,5 +41,16 @@ describe("external tools serde/Zod wire parity", () => {
     const request = { tool: "codex", conversationId: "conversation_1", prompt: "draw water", systemPrompt: "help" };
     expect(PluginExternalToolRunRequestSchema.parse(request)).toEqual(request);
     expect(PluginExternalToolRunRequestSchema.parse({ ...request, mcpSessionId: "" }).mcpSessionId).toBe("");
+  });
+});
+
+describe("companion output serde/Zod wire parity", () => {
+  it("parses the native open request and result fixtures", () => {
+    const directory = new URL("../../../apps/desktop/src/appHandoff/__fixtures__/wire/v0.1.30/", import.meta.url);
+    const { request, result } = PluginAppHandoffSchemas.openCompanionOutput;
+    for (const [name, schema] of [["request", request], ["opened", result]] as const) {
+      const value: unknown = JSON.parse(readFileSync(new URL("open-companion-output-" + name + ".json", directory), "utf8"));
+      expect(schema.parse(value)).toEqual(value);
+    }
   });
 });

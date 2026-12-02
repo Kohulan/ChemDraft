@@ -1,15 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  boundedHandoffText, PluginHandoffChooseAppResultSchema, PluginHandoffRunCompanionResultSchema, PluginHandoffSendFileResultSchema, PluginHandoffStatusResultSchema
+  boundedHandoffText, PluginHandoffChooseAppResultSchema, PluginHandoffOpenCompanionOutputResultSchema,
+  PluginHandoffRunCompanionResultSchema, PluginHandoffSendFileResultSchema, PluginHandoffStatusResultSchema
 } from "@chemdraft/plugin-api";
 import type { PluginAppHandoffTransport } from "@chemdraft/plugin-host";
+import { getAssistantToolHandoffInvocation } from "./assistantInvocation";
 
 const endpointUnavailable = "ChemDraft could not reach the native app handoff endpoint.";
 
 export function createTauriAppHandoffTransport(
   call: typeof invoke<unknown> = invoke
 ): PluginAppHandoffTransport {
-  return async (invocation, method, request) => {
+  return async (relay, method, request) => {
+    const invocation = "invocationId" in relay ? getAssistantToolHandoffInvocation(relay) : relay;
+    if (!invocation) throw new Error("The assistant app handoff invocation is no longer armed.");
     try {
       return await call("app_handoff_call", { invocation, method, request });
     } catch (error) {
@@ -45,6 +49,11 @@ export function appHandoffResultStatus(
     if (!result.success) return invalid();
     switch (result.data.status) {
       case "done": {
+        if ("candidates" in result.data) {
+          const done = result.data.candidates.filter(candidate => candidate.status === "done").length;
+          if (!done) return problem("No companion candidate completed.");
+          return { kind: "confirmed", message: `Completed ${done} of ${result.data.candidates.length} companion candidates.` };
+        }
         // API 0.1.29: name the attempt count only when the host actually retried.
         const built = result.data.attempts && result.data.attempts > 1
           ? `Build completed after ${result.data.attempts} attempts` : "Build completed";
@@ -67,6 +76,13 @@ export function appHandoffResultStatus(
     // The picker does not spend the submission, so a later successful pick can clear this.
     if (result.data.status === "cancelled") return problem("App selection cancelled.");
     return { kind: "success" };
+  }
+  if (method === "openCompanionOutput") {
+    const result = PluginHandoffOpenCompanionOutputResultSchema.safeParse(reply);
+    if (!result.success) return invalid();
+    return result.data.status === "opened"
+      ? { kind: "confirmed", message: "Opened the companion output in the chosen app." }
+      : problem(boundedHandoffText(result.data.message));
   }
   // An unavailable app from a status probe can be replaced by the picker.
   const result = PluginHandoffStatusResultSchema.safeParse(reply);

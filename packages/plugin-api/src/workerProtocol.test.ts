@@ -150,7 +150,7 @@ describe("isPluginApiVersionCompatible", () => {
     expect(isPluginApiVersionCompatible("^0.1.14", "0.1.13")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.15", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.15", "0.1.14")).toBe(false);
-    expect(PluginApiVersion).toBe("0.1.29");
+    expect(PluginApiVersion).toBe("0.1.30");
     expect(isPluginApiVersionCompatible("^0.1.23", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.24", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.24", "0.1.23")).toBe(false);
@@ -161,6 +161,8 @@ describe("isPluginApiVersionCompatible", () => {
     expect(isPluginApiVersionCompatible("^0.1.28", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.29", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.29", "0.1.28")).toBe(false);
+    expect(isPluginApiVersionCompatible("^0.1.30", PluginApiVersion)).toBe(true);
+    expect(isPluginApiVersionCompatible("^0.1.30", "0.1.29")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.28", "0.1.27")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.23", "0.1.22")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.16", PluginApiVersion)).toBe(true);
@@ -245,7 +247,7 @@ describe("runPluginWorker", () => {
       }, endpoint);
       endpoint.deliver({ kind: "invokeCommand", commandRequestId: 1, commandId });
       await flush();
-      const methods = ["chooseApp", "status", "sendFile", "runCompanion"];
+      const methods = ["chooseApp", "status", "sendFile", "runCompanion", "openCompanionOutput"];
       expect(PLUGIN_WORKER_CAPABILITY_METHODS.apps).toEqual(methods);
       expect(endpoint.sent.at(-1)).toMatchObject({ kind: "commandSettled", ok: true, value: allowed ? methods : null });
     }

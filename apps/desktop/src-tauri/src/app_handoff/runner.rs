@@ -1,6 +1,6 @@
 use super::{
     arming::ApprovedBuild,
-    command_line::Pipeline,
+    command_line::{Pipeline, Values},
     temp_files::{self, TempFiles},
     wire::{Diagnostic, RunCode, StepResult, INPUT_BYTES, STDERR_BYTES, STDERR_TAIL_BYTES},
 };
@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::{
     ffi::OsString,
     io::{self, Read},
+    ops::Range,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -71,23 +72,72 @@ pub(super) fn run(
     pipeline: &Pipeline,
     build: &ApprovedBuild,
     files: &TempFiles,
-    mut start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
+    start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
     stopped: &AtomicBool,
     deadline: Instant,
 ) -> Result<Completed, Failure> {
+    let values = Values {
+        combination: &build.combination,
+        parameters: build.options.parameters.as_ref(),
+    };
+    run_range(
+        pipeline,
+        values,
+        files,
+        start_step,
+        stopped,
+        deadline,
+        0..pipeline.steps.len(),
+    )
+    .map_err(|(_, failure)| failure)
+}
+
+/// Runs an independent segment so a candidate batch can share its preflight. A failed segment
+/// still reports the steps that completed before the failure.
+pub(super) fn run_range(
+    pipeline: &Pipeline,
+    values: Values<'_>,
+    files: &TempFiles,
+    start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
+    stopped: &AtomicBool,
+    deadline: Instant,
+    range: Range<usize>,
+) -> Result<Completed, (Vec<StepResult>, Failure)> {
+    let mut results = Vec::new();
+    let output = execute_steps(
+        pipeline,
+        values,
+        files,
+        start_step,
+        stopped,
+        deadline,
+        (&mut results, range),
+    );
+    match output {
+        Ok(output) => Ok(Completed {
+            steps: results,
+            output,
+        }),
+        Err(failure) => Err((results, failure)),
+    }
+}
+
+fn execute_steps(
+    pipeline: &Pipeline,
+    values: Values<'_>,
+    files: &TempFiles,
+    mut start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
+    stopped: &AtomicBool,
+    deadline: Instant,
+    (results, range): (&mut Vec<StepResult>, Range<usize>),
+) -> Result<Option<PathBuf>, Failure> {
     let mut previous = None;
     let mut final_output = None;
-    let mut results = Vec::new();
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
-    for (index, step) in pipeline.steps.iter().enumerate() {
+    for index in range {
+        let step = &pipeline.steps[index];
         let rendered = pipeline
-            .render(
-                step,
-                &build.combination,
-                &files.root,
-                &files.stem,
-                previous.as_deref(),
-            )
+            .render_with(step, values, &files.root, &files.stem, previous.as_deref())
             .map_err(|error| Failure::new(RunCode::BadParam, error))?;
         if rendered.reads_previous
             && previous
@@ -192,13 +242,10 @@ pub(super) fn run(
             json,
         });
     }
-    Ok(Completed {
-        steps: results,
-        output: final_output,
-    })
+    Ok(final_output)
 }
 
-fn check_launch_time(deadline: Instant, stopped: &AtomicBool) -> Result<(), Failure> {
+pub(super) fn check_launch_time(deadline: Instant, stopped: &AtomicBool) -> Result<(), Failure> {
     if Instant::now() >= deadline || stopped.load(Ordering::Acquire) {
         return Err(Failure::new(
             RunCode::Timeout,

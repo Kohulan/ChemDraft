@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PluginApiVersion, type PluginAppsAPI, type PluginCommandHandler, type PluginCommandInput
 } from "@chemdraft/plugin-api";
-import { PluginHost, type PluginAppHandoffProvenance, type PluginHostOptions } from "./index";
+import { PluginHost, type PluginAppHandoffProvenance, type PluginAppHandoffTransport, type PluginHostOptions } from "./index";
 
 const pluginId = "org.chemdraft.handoff.crystalBuilder";
 const commandId = "plugin.crystalBuilder.buildMof";
@@ -40,7 +40,7 @@ const send = { ...status, fileName: "model", extension: "cif" as const, text: "t
 function setup(options: PluginHostOptions = {}) {
   let installed: PluginAppHandoffProvenance | undefined = official;
   const forCall = vi.fn(() => installed);
-  const transport = vi.fn(async (_invocation: typeof invocation, method: string, _request: unknown): Promise<unknown> => {
+  const transport = vi.fn<PluginAppHandoffTransport>(async (_invocation, method) => {
     if (method === "status") return { available: true };
     if (method === "chooseApp") return { status: "chosen", app: { appId: "opaque", displayName: "Crystal Builder" } };
     if (method === "runCompanion") return { status: "done", steps: [], opened: false };
@@ -57,6 +57,29 @@ function setup(options: PluginHostOptions = {}) {
 }
 
 describe("PluginHost app handoff", () => {
+  it("relays a parameter-only pipeline and checks declared parameters and inputs for every candidate", async () => {
+    const { host, transport } = setup();
+    const base = manifest.companions[0];
+    const request = { appId: "opaque", pipeline: "mofBuild", parameters: { topology: "pcu" } };
+    host.registerPlugin({
+      ...manifest, companions: [{
+        ...base, combinations: {}, parameters: [{ name: "topology", label: "Topology", pattern: "^[a-z]+$", maxLength: 4 }],
+        steps: [base.steps[0], { ...base.steps[1], args: ["{param.topology}"] }]
+      }]
+    }, { execution: "worker", commandHandlers: { [commandId]: async ({ apps }) => {
+      const run = apps!.runCompanion;
+      await expect(run({ ...request, candidates: undefined, parameters: { topology: "longer" } })).rejects.toThrow("parameters and lengths");
+      await expect(run({ appId: request.appId, pipeline: request.pipeline, candidates: [
+        { parameters: { topology: "pcu" } },
+        { parameters: { topology: "dia" }, inputs: { extra: { extension: "xyz", text: "" } } }
+      ] })).rejects.toThrow("exactly the named inputs");
+      expect(transport).not.toHaveBeenCalled();
+      return run(request);
+    } } });
+    await expect(host.invokeAppHandoffMenuCommand(invocation)).resolves.toMatchObject({ status: "done" });
+    expect(transport).toHaveBeenCalledExactlyOnceWith(invocation, "runCompanion", request);
+  });
+
   it("refuses in-process registration and leaves the registry untouched", () => {
     const { host } = setup();
     expect(() => host.registerPlugin(manifest)).toThrow("must run in a Worker");

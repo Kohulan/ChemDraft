@@ -5,6 +5,7 @@
   "windows": ["main"],
   "permissions": [
     "allow-app-handoff-menu-invocation",
+    "allow-app-handoff-assistant-invocation",
     "allow-app-handoff-call",
     "allow-app-handoff-consent-list",
     "allow-app-handoff-consent-revoke",

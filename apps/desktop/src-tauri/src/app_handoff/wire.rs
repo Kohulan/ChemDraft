@@ -1,7 +1,12 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const INPUT_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_CANDIDATES: usize = 6;
+pub(super) const MAX_NAMED_INPUTS: usize = 32;
+const NAMED_INPUT_BYTES: usize = 4 * INPUT_BYTES;
+pub(super) const MAX_PARAMETERS: usize = 8;
 pub(super) const SEND_BYTES: usize = 5 * INPUT_BYTES;
 pub(super) const STDERR_BYTES: usize = 256 * 1024;
 pub(super) const STDERR_TAIL_BYTES: usize = 4096;
@@ -51,6 +56,7 @@ enum Method {
     Status,
     SendFile,
     RunCompanion,
+    OpenCompanionOutput,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -80,11 +86,60 @@ pub(super) struct SendRequest {
     pub warnings: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Input {
     pub extension: Extension,
     pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum NamedInputExtension {
+    Xyz,
+    Cgd,
+}
+
+impl NamedInputExtension {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Xyz => "xyz",
+            Self::Cgd => "cgd",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NamedInput {
+    pub extension: NamedInputExtension,
+    pub text: String,
+}
+
+pub(super) type Parameters = BTreeMap<String, String>;
+pub(super) type NamedInputs = BTreeMap<String, NamedInput>;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Candidate {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub parameters: Option<Parameters>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub inputs: Option<NamedInputs>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub input: Option<Input>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -92,13 +147,20 @@ pub(super) struct Input {
 pub(super) struct RunRequest {
     pub app_id: String,
     pub pipeline: String,
-    pub combination: String,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "optional"
     )]
-    pub input: Option<Input>,
+    pub combination: Option<String>,
+    #[serde(flatten)]
+    pub input: Candidate,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub candidates: Option<Vec<Candidate>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -117,6 +179,12 @@ pub(super) struct RunRequest {
         deserialize_with = "optional"
     )]
     pub retry: Option<Retry>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OpenRequest {
+    pub candidate: usize,
 }
 
 /// API 0.1.29: alternative inputs, tried in order after a completed attempt whose report meets
@@ -150,6 +218,7 @@ pub(super) enum Request {
     Status(StatusRequest),
     Send(SendRequest),
     Run(RunRequest),
+    Open(OpenRequest),
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, String> {
@@ -195,33 +264,145 @@ impl Call {
             Method::RunCompanion => {
                 let request: RunRequest = decode(request)?;
                 check_app_id(&request.app_id)?;
-                if !id(&request.pipeline) || !id(&request.combination) {
+                if !id(&request.pipeline)
+                    || request
+                        .combination
+                        .as_deref()
+                        .is_some_and(|id_value| !id(id_value))
+                {
                     return Err(
                         "A companion pipeline and combination must use declared IDs.".into(),
                     );
                 }
-                if request
-                    .input
-                    .as_ref()
-                    .is_some_and(|input| input.extension != Extension::Xyz)
-                {
-                    return Err("Companion confirmation supports only XYZ input.".into());
-                }
-                if request
-                    .input
-                    .as_ref()
-                    .is_some_and(|input| input.text.len() > INPUT_BYTES)
-                {
-                    return Err("The companion input exceeds 1 MiB.".into());
-                }
                 check_warnings(request.warnings.as_deref())?;
-                if let Some(retry) = &request.retry {
-                    super::retry::check_request(retry, request.input.as_ref())?;
+                if let Some(candidates) = &request.candidates {
+                    if !(1..=MAX_CANDIDATES).contains(&candidates.len())
+                        || request.input != Candidate::default()
+                        || request.retry.is_some()
+                        || request.open_output == Some(true)
+                    {
+                        return Err("Supply one to six candidates in place of top-level build inputs, automatic opening, or retry.".into());
+                    }
+                    for candidate in candidates {
+                        candidate.validate()?;
+                    }
+                } else {
+                    request.input.validate()?;
+                    if let Some(retry) = &request.retry {
+                        super::retry::check_request(retry, request.input.input.as_ref())?;
+                    }
                 }
                 Request::Run(request)
             }
+            Method::OpenCompanionOutput => {
+                let request: OpenRequest = decode(request)?;
+                if request.candidate >= MAX_CANDIDATES {
+                    return Err("Invalid companion candidate index.".into());
+                }
+                Request::Open(request)
+            }
         };
         Ok((invocation, request))
+    }
+}
+
+pub(super) fn parameter_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name.bytes().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+pub(super) fn input_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+        && !super::temp_files::reserved_name(name)
+}
+
+pub(super) fn parameter_value(value: &str, limit: usize) -> bool {
+    safe_value(value, limit, true)
+}
+
+pub(super) fn combination_value(value: &str, limit: usize) -> bool {
+    safe_value(value, limit, false)
+}
+
+fn safe_value(value: &str, limit: usize, assignments: bool) -> bool {
+    value.len() <= limit
+        && value.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+        && !value.contains("..")
+        && value.bytes().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, b'_' | b'.' | b'+' | b'-')
+                || (assignments && matches!(ch, b',' | b'='))
+        })
+}
+
+#[cfg(test)]
+mod parameter_value_tests {
+    use super::parameter_value;
+
+    #[test]
+    fn companion_parameter_values_allow_assignments_but_not_paths_or_options() {
+        assert!(parameter_value("0=BTC1395,1=N409_D2h_075", 64));
+        for value in ["a/b", "a\\b", "a..b", "-option", "has space"] {
+            assert!(!parameter_value(value, 64), "accepted {value:?}");
+        }
+    }
+}
+
+impl Candidate {
+    fn validate(&self) -> Result<(), String> {
+        if self.parameters.as_ref().is_some_and(|parameters| {
+            parameters.len() > MAX_PARAMETERS
+                || parameters
+                    .iter()
+                    .any(|(name, value)| !parameter_name(name) || !parameter_value(value, 64))
+        }) {
+            return Err(
+                "Companion parameters must be named, safe single values of up to 64 characters."
+                    .into(),
+            );
+        }
+        if self.input.is_some() && self.inputs.is_some() {
+            return Err("A companion request cannot mix single and named inputs.".into());
+        }
+        if let Some(input) = &self.input {
+            if input.extension != Extension::Xyz {
+                return Err("Companion confirmation supports only XYZ single input.".into());
+            }
+            Self::validate_size(&input.text)?;
+        }
+        if let Some(inputs) = &self.inputs {
+            let mut names = BTreeSet::new();
+            if !(1..=MAX_NAMED_INPUTS).contains(&inputs.len()) {
+                return Err("Supply one to 32 named companion inputs.".into());
+            }
+            for (name, input) in inputs {
+                if !input_name(name) || !names.insert(name.to_ascii_lowercase()) {
+                    return Err(
+                        "Companion input names must be safe and unique, ignoring case.".into(),
+                    );
+                }
+                Self::validate_size(&input.text)?;
+                if input.extension == NamedInputExtension::Cgd && input.text.contains('\0') {
+                    return Err("CGD input must be UTF-8 text without NUL.".into());
+                }
+            }
+            if inputs.values().map(|input| input.text.len()).sum::<usize>() > NAMED_INPUT_BYTES {
+                return Err("The named companion inputs exceed 4 MiB in total.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_size(text: &str) -> Result<(), String> {
+        if text.len() > INPUT_BYTES {
+            return Err("The companion input exceeds 1 MiB.".into());
+        }
+        Ok(())
     }
 }
 
@@ -349,6 +530,10 @@ pub(super) enum RunResult {
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         sequence: Option<Sequence>,
     },
+    #[serde(rename = "done")]
+    Candidates {
+        candidates: Vec<CandidateResult>,
+    },
     Declined,
     Failed {
         code: RunCode,
@@ -358,6 +543,30 @@ pub(super) enum RunResult {
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         sequence: Option<Sequence>,
     },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(super) enum CandidateResult {
+    Done {
+        index: usize,
+        steps: Vec<StepResult>,
+    },
+    Failed {
+        index: usize,
+        steps: Vec<StepResult>,
+        code: RunCode,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<Box<Diagnostic>>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(super) enum OpenResult {
+    Opened,
+    Failed { code: SendCode, message: String },
 }
 
 pub(super) fn encode(value: impl Serialize) -> Result<Value, String> {

@@ -46,11 +46,19 @@ pub(super) struct Manifest {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Contributions {
     #[serde(default)]
     commands: Vec<Command>,
     #[serde(default)]
     menus: Vec<Menu>,
+    #[serde(default)]
+    assistant_tools: Vec<AssistantTool>,
+}
+
+#[derive(Deserialize)]
+struct AssistantTool {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +109,21 @@ impl Plugin {
                 .menus
                 .iter()
                 .any(|menu| menu.command_id == id)
+    }
+
+    pub(super) fn declares_shared_assistant_tool(&self, name: &str) -> bool {
+        self.manifest
+            .permissions
+            .iter()
+            .any(|permission| permission == "assistant.tools.share")
+            && self
+                .manifest
+                .contributes
+                .assistant_tools
+                .iter()
+                .filter(|tool| tool.name == name)
+                .count()
+                == 1
     }
 
     pub(super) fn pipeline(&self, id: &str) -> Result<Pipeline, String> {

@@ -30,19 +30,19 @@ import { Chemistry3dQueue } from "./chemistry3dQueue";
 import { chemistry3dTimeoutMs } from "./chemistry3dDeadline";
 import { chemistry3dResultError } from "./chemistry3dResult";
 import {
-  appHandoffProvenanceError, type AppHandoffMenuInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
+  appHandoffProvenanceError, type AppHandoffMenuInvocation, type AssistantAppHandoffInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
   type PluginAppHandoffTransport
 } from "./appHandoff";
 export type { AppHandoffMenuInvocation, PluginAppHandoffProvenance, PluginAppHandoffProvenanceProvider, PluginAppHandoffTransport } from "./appHandoff";
 export { chemistry3dTimeoutMs, CHEMISTRY3D_STARTUP_TIMEOUT_MS, pauseChemistry3dDeadlineForStartup } from "./chemistry3dDeadline";
 import {
   PluginChemistryPropertiesRequestSchema, PluginChemistryPropertiesResultSchema,
-  PluginAppHandoffPermissions, PluginAppHandoffSchemas, type PluginAppsAPI, type PluginHandoffRunCompanionRequest,
+  PluginAppHandoffPermissions, PluginAppHandoffSchemas, readSharedAssistantTools, type PluginAppsAPI, type PluginHandoffCompanionBuildRequest,
   PluginAddConnectionPointsRequestSchema, PluginHandoffGraphRequestSchema, PluginSuggestConnectionPointsRequestSchema, PluginSuggestConnectionPointsResultSchema,
   type PluginHandoffGraphRequest, type PluginHandoffGraphResult,
   type PluginAddConnectionPointsRequest, type PluginSuggestConnectionPointsRequest, type PluginSuggestConnectionPointsResult,
   AssistantCapabilityPermissions, supportsPluginTableInsertion, type PluginAssistantAPI,
-  bindPluginRequestCapabilities, getPluginRequestCapability, pluginRequestFailure, pluginRequestPermissions,
+  bindPluginRequestCapabilities, getPluginRequestCapability, PluginRequestCapabilities, pluginRequestFailure, pluginRequestPermissions,
   requestValidationCode, supportsPluginHandoffSelection, supportsPluginRequestTools, type PluginActiveDocumentChangedHandler,
   PluginBoundWritePayloadSchema, PluginRequestLimits, PluginRequestPatchSchema, type PluginRequestPatch,
   type PluginRequestPrecondition, type PluginRequestArguments,
@@ -1162,6 +1162,23 @@ export interface PluginHostOptions {
 
 /** The worker bridge checks the exact context created by the host for this request tool call. */
 const toolRequests = new WeakMap<PluginCommandContext, string>();
+const sharedToolHandoffs = new WeakSet<PluginCommandContext>();
+
+/** Worker relay hint. The native token stays in the host's capability closure. */
+export function isSharedAssistantHandoffContext(context: PluginCommandContext): boolean {
+  return sharedToolHandoffs.has(context);
+}
+
+export interface SharedAssistantRequestBinding {
+  document: RequestDocument;
+  selection: { pageId?: string; pins: PluginWriteScopePages; read?: ReturnType<NonNullable<PluginHostOptions["captureSelection"]>>["read"] };
+  writeScope(): { objectIds: readonly string[]; pins: PluginWriteScopePages };
+  withWrite(run: () => Promise<RequestWriteCommit>): Promise<RequestWriteCommit>;
+  history: RequestHistory;
+  pageSpace?: BoundRequestWrite["pageSpace"];
+  publish: BoundRequestWrite["publish"];
+  check(): void;
+}
 function pageRectangleKey({ pageId, revision, requiredBounds }: { pageId: string; revision: string; requiredBounds: RequestViewport }) {
   const { x, y, width, height } = requiredBounds;
   return JSON.stringify([pageId, revision, x, y, width, height]);
@@ -1240,7 +1257,7 @@ export class PluginHost {
   private readonly buildConnectionPointsPatch?: PluginHostOptions["buildConnectionPointsPatch"];
   private readonly computeProperties?: PluginHostOptions["computeProperties"];
   private readonly toolAndDocumentHandlers = new Map<string, Pick<RegisterPluginOptions,
-    "onAssistantToolCall" | "onToolCall" | "onActiveDocumentChanged">>();
+    "execution" | "onAssistantToolCall" | "onToolCall" | "onActiveDocumentChanged">>();
   private readonly computeIsotopeEnvelope?: PluginHostOptions["computeIsotopeEnvelope"];
   private readonly convertNameToStructure?: PluginHostOptions["convertNameToStructure"];
   private readonly buildStructureFromSmiles?: PluginHostOptions["buildStructureFromSmiles"];
@@ -1430,6 +1447,14 @@ export class PluginHost {
     return Array.from(this.plugins.values(), (plugin) => plugin.manifest);
   }
 
+  listSharedAssistantTools() {
+    return [...this.plugins.values()].flatMap(owner => {
+      const options = this.toolAndDocumentHandlers.get(owner.manifest.id);
+      if (options?.execution !== "worker" || !options.onAssistantToolCall) return [];
+      return readSharedAssistantTools(owner.manifest).map(tool => ({ owner, tool }));
+    });
+  }
+
   getPlugin(pluginId: string): RegisteredPlugin | undefined {
     return this.plugins.get(pluginId);
   }
@@ -1559,6 +1584,46 @@ export class PluginHost {
     }
   }
 
+  /** Trusted dispatch from a session catalog. The registration identity revokes old catalog entries. */
+  async invokeSharedAssistantTool(owner: RegisteredPlugin, call: PluginAssistantToolCall, signal: AbortSignal,
+    binding: SharedAssistantRequestBinding, handoffInvocationId?: string): Promise<PluginAssistantToolResult> {
+    const { id: pluginId, permissions } = owner.manifest;
+    const options = this.toolAndDocumentHandlers.get(pluginId);
+    if (this.plugins.get(pluginId) !== owner || options?.execution !== "worker" ||
+        !readSharedAssistantTools(owner.manifest).some(tool => tool.name === call.name)) {
+      throw new PluginHostError("The shared assistant tool is no longer available.");
+    }
+    const handler = options.onAssistantToolCall;
+    if (!handler) throw new PluginHostError("This plugin registered no assistant tool handler.");
+    signal.throwIfAborted();
+    binding.check();
+    const token = Symbol(call.name);
+    if (PluginAppHandoffPermissions.every(permission => permissions.includes(permission)) && !handoffInvocationId) {
+      throw new PluginHostError("Shared assistant tool app handoff was not armed.");
+    }
+    const assistantHandoff = handoffInvocationId && PluginAppHandoffPermissions.every(permission => permissions.includes(permission))
+      ? { pluginId, invocationId: handoffInvocationId } : undefined;
+    const invocation: ActiveCommandInvocation = {
+      pluginId, commandId: call.name, commandTitle: call.name, documentKey: binding.document.key,
+      tool: true, sharedAssistant: binding, assistantHandoff, writeScope: new Set(),
+      recognized: false, recognizedImages: [], writeStop: new AbortController()
+    };
+    this.#activeCommandInvocations.set(token, invocation);
+    const cancel = () => this.finishCommandInvocation(token);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      const pending = this.captureCommandContext()(pluginId, token);
+      const context = "then" in pending ? await pending : pending;
+      invocation.writeStop.signal.throwIfAborted();
+      binding.check();
+      if (assistantHandoff) sharedToolHandoffs.add(context);
+      return await handler(context, call, invocation.writeStop.signal);
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      this.finishCommandInvocation(token);
+    }
+  }
+
   /** Trusted tool controller binds dispatch to the invocation that opened the request. */
   async invokeRequestTool(pluginId: string, requestId: string, owner: symbol, call: PluginToolCall,
     signal: AbortSignal, readOnly: boolean, execution?: RequestToolExecution) {
@@ -1628,10 +1693,23 @@ export class PluginHost {
     contextInvocation?: ActiveCommandInvocation): RequestDocument | undefined {
     const invocation = token && this.#activeCommandInvocations.get(token);
     if (!invocation || invocation.pluginId !== pluginId) {
-      if (contextInvocation?.requestId) {
+      if (contextInvocation?.requestId || contextInvocation?.sharedAssistant) {
         throw new RequestWriteError("cancelled", "The request invocation ended.");
       }
       return undefined;
+    }
+    const shared = invocation.sharedAssistant;
+    if (shared) {
+      const { document, selection } = shared;
+      return { ...document, read: () => {
+        shared.check();
+        invocation.writeStop.signal.throwIfAborted();
+        const live = document.read();
+        return live && { ...live, selection: {
+          objectIds: [...currentSelectionPages(live, selection.pins).keys()],
+          ...(selection.pageId === undefined ? {} : { pageId: selection.pageId })
+        } };
+      } };
     }
     if (invocation.requestId) return this.ownedRequest(pluginId, token, invocation.requestId).document;
     return undefined;
@@ -1855,7 +1933,8 @@ export class PluginHost {
     const requestTools = supportsPluginRequestTools(plugin.manifest.apiVersion);
     const contextInvocation = invocationToken && this.#activeCommandInvocations.get(invocationToken);
     const boundDocument = () => this.commandRequestDocument(pluginId, invocationToken, contextInvocation || undefined);
-    const requestTool = contextInvocation && contextInvocation.tool && contextInvocation.requestId;
+    const shared = contextInvocation && contextInvocation.sharedAssistant;
+    const requestTool = contextInvocation && contextInvocation.tool && (contextInvocation.requestId || shared);
     const withCapabilitySlot = <T>(run: () => Promise<T>): Promise<T> =>
       requestTool ? this.runRequestToolCapability(pluginId, run) : run();
     const has = (permission: PluginPermission) => this.hasPermission(pluginId, permission) &&
@@ -1896,7 +1975,7 @@ export class PluginHost {
     const assistantCall = <K extends keyof PluginAssistantAPI>(method: K, args: Parameters<PluginAssistantAPI[K]>): ReturnType<PluginAssistantAPI[K]> => {
       for (const permission of AssistantCapabilityPermissions) this.requirePermission(pluginId, permission);
       if (!this.assistant) throw new PluginHostError("This host provides no assistant tools.");
-      if (contextInvocation?.requestId) throw new PluginHostError("A public request invocation cannot control a legacy assistant request.");
+      if (contextInvocation?.requestId || shared) throw new PluginHostError("A bound tool invocation cannot control a legacy assistant request.");
       if (method === "beginRequest" && this.requests.size) {
         const key = this.captureRequestDocument?.()?.key;
         if ([...this.requests.values()].some(state => state.document.key === key)) {
@@ -1924,7 +2003,8 @@ export class PluginHost {
             this.requirePermission(pluginId, "selection.read");
             const binding = boundDocument();
             const pinned = binding?.read();
-            const snapshot = (binding ? pinned && (this.getRequestSelection?.(pinned,
+            const snapshot = (binding ? pinned && ((shared && shared.selection.read?.(pinned,
+              currentSelectionPages(pinned, shared.selection.pins), selectionWarnings)) ?? this.getRequestSelection?.(pinned,
               requestTool ? createRequestSnapshotBudget() : undefined, selectionWarnings) ??
               { objectIds: pinned.selection.objectIds, molecules: [] }) :
               contextInvocation && contextInvocation.selectionAtStart ? await this.readCapturedSelection(contextInvocation, selectionWarnings) :
@@ -2063,12 +2143,14 @@ export class PluginHost {
         }
       : undefined;
     const apps: PluginAppsAPI | undefined = contextInvocation && contextInvocation.pluginId === pluginId &&
-        !contextInvocation.tool && PluginAppHandoffPermissions.every(has)
+        (!contextInvocation.tool || contextInvocation.assistantHandoff) && PluginAppHandoffPermissions.every(has)
       ? {
           chooseApp: request => this.callAppHandoff(pluginId, contextInvocation, "chooseApp", request),
           status: request => this.callAppHandoff(pluginId, contextInvocation, "status", request),
           sendFile: request => this.callAppHandoff(pluginId, contextInvocation, "sendFile", request),
-          runCompanion: request => this.callAppHandoff(pluginId, contextInvocation, "runCompanion", request)
+          runCompanion: ((request: PluginHandoffCompanionBuildRequest) =>
+            this.callAppHandoff(pluginId, contextInvocation, "runCompanion", request)) as PluginAppsAPI["runCompanion"],
+          openCompanionOutput: request => this.callAppHandoff(pluginId, contextInvocation, "openCompanionOutput", request)
         }
       : undefined;
     const analysis: PluginAnalysisAPI | undefined = this.hasPermission(pluginId, "analysis.write")
@@ -2104,7 +2186,7 @@ export class PluginHost {
       const document = binding ? binding.read() : await this.getActiveDocument?.();
       checkInvocation();
       requireActiveDocument();
-      const start = !binding && contextInvocation && contextInvocation.startingSelectionPins;
+      const start = (shared && shared.selection.pins) || (!binding && contextInvocation && contextInvocation.startingSelectionPins);
       const pageId = start && document ? currentSelectionPages(document, start).get(objectId) : undefined;
       if (!document || !(start ? pageId : document.selection.objectIds.includes(objectId))) {
         throw new PluginHostError(`chemistry.${method} requires a selected molecule; "${objectId}" is not selected.`);
@@ -2425,9 +2507,10 @@ export class PluginHost {
     ) : [];
     // Anchor beside the selected objects by page and id: a selected id never resolves to a same-id
     // object on another page (legacy scope is bound to the Send-time selection page).
+    const sharedScope = invocation.sharedAssistant?.writeScope();
     const selection = state ? anchors.map(ref => ({ pageId: ref.pageId, objectId: ref.objectId }))
-      : scopedObjectRefs(document, invocation.writeScope, invocation.writeScopePages);
-    const tableSpec = state ? boundWritePayload(spec) as PluginTableSpec : spec;
+      : scopedObjectRefs(document, sharedScope ? new Set(sharedScope.objectIds) : invocation.writeScope, sharedScope?.pins ?? invocation.writeScopePages);
+    const tableSpec = state || sharedScope ? boundWritePayload(spec) as PluginTableSpec : spec;
     const patch = this.buildTablePatch(tableSpec, document, selection, binding?.viewport?.(), !!binding);
     if (state) {
       const commit = await this.applyBoundPatch(pluginId, invocationToken, patch, undefined, tablePatch => {
@@ -2601,6 +2684,35 @@ export class PluginHost {
     }
   }
 
+  private async applySharedAssistantPatch(invocation: ActiveCommandInvocation, patch: ProposedDocumentPatch): Promise<AppliedPatchReceipt> {
+    const binding = invocation.sharedAssistant!;
+    const signal = invocation.writeStop.signal;
+    const authorize = () => {
+      signal.throwIfAborted();
+      binding.check();
+      for (const permission of PluginRequestCapabilities.documents.applyRequestPatch.permissions) {
+        this.requirePermission(invocation.pluginId, permission);
+      }
+      if (invocation.recognized) throw new RequestWriteError("permission", "Recognized structures must be proposed for review.");
+    };
+    authorize();
+    const proposed = ProposedDocumentPatchSchema.parse(boundWritePayload(patch));
+    if (proposed.recognition !== undefined || isHostHeldRecognitionPatch(proposed.patch)) {
+      throw new RequestWriteError("permission", "Recognized structures must be proposed for review.");
+    }
+    const bounded = PluginRequestPatchSchema.safeParse(proposed.patch);
+    if (!bounded.success) throw new RequestWriteError(requestValidationCode(bounded.error), "Invalid request patch.");
+    const { objectIds, pins } = binding.writeScope();
+    const document = binding.document.read();
+    if (!document) throw new RequestWriteError("stale", "The request document was closed or replaced.");
+    const selection = scopedObjectRefs(document, new Set(objectIds), pins);
+    const commit = await binding.withWrite(() => commitRequestPatch({
+      document: binding.document, history: binding.history, pageSpace: binding.pageSpace,
+      selection, selectionPins: pins, signal, authorize, publish: binding.publish
+    }, { ...proposed, patch: bounded.data }, { useInsertionSource: true }));
+    return { applied: true, objectIds: commit.touched.map(ref => ref.objectId) };
+  }
+
   async applyPatchForPlugin(
     pluginId: string,
     invocationToken: symbol | undefined,
@@ -2620,7 +2732,10 @@ export class PluginHost {
   ): Promise<AppliedPatchReceipt> {
     this.requirePermission(pluginId, "document.write");
     const invocation = invocationToken ? this.#activeCommandInvocations.get(invocationToken) :
-      requestScope ? [...this.#activeCommandInvocations.values()].find(candidate => candidate.pluginId === pluginId && !candidate.requestId) : undefined;
+      requestScope ? [...this.#activeCommandInvocations.values()].find(candidate => candidate.pluginId === pluginId && !candidate.requestId && !candidate.sharedAssistant) : undefined;
+    if (invocation?.sharedAssistant && invocation.pluginId === pluginId && !requestScope && !connectionPointEdit) {
+      return this.applySharedAssistantPatch(invocation, patch);
+    }
     if (invocation?.requestId && !requestScope && !connectionPointEdit) {
       const commit = await this.applyBoundPatch(pluginId, invocationToken, patch);
       return { applied: true, objectIds: commit.touched.map(ref => ref.objectId) };
@@ -3105,8 +3220,8 @@ export class PluginHost {
     pluginId: string,
     invocation: ActiveCommandInvocation,
     method: Method,
-    request: Parameters<PluginAppsAPI[Method]>[0]
-  ): Promise<Awaited<ReturnType<PluginAppsAPI[Method]>>> {
+    request: Parameters<Required<PluginAppsAPI>[Method]>[0]
+  ): Promise<Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>> {
     const result = this.performAppHandoff(pluginId, invocation, method, request);
     if (invocation.menuInvocation) this.observeAppHandoffCall(invocation.menuInvocation, method, request, result);
     return result;
@@ -3116,14 +3231,15 @@ export class PluginHost {
     pluginId: string,
     invocation: ActiveCommandInvocation,
     method: Method,
-    request: Parameters<PluginAppsAPI[Method]>[0]
-  ): Promise<Awaited<ReturnType<PluginAppsAPI[Method]>>> {
+    request: Parameters<Required<PluginAppsAPI>[Method]>[0]
+  ): Promise<Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>> {
     const label = `apps.${method}`;
     const assertActive = () => {
       if (invocation.writeStop.signal.aborted) {
         throw new PluginHostError(`Plugin "${pluginId}" may call ${label} only while its command is executing.`);
       }
       for (const permission of PluginAppHandoffPermissions) this.requirePermission(pluginId, permission);
+      invocation.sharedAssistant?.check();
     };
     assertActive();
     const schema = PluginAppHandoffSchemas[method];
@@ -3136,13 +3252,32 @@ export class PluginHost {
     if (!transport) throw new PluginHostError("App handoff requires the desktop app.");
     const manifest = this.requireRegisteredPlugin(pluginId).manifest;
     if (method === "runCompanion") {
-      const { pipeline, combination, input, retry } = parsed.data as PluginHandoffRunCompanionRequest;
+      const build = parsed.data as PluginHandoffCompanionBuildRequest;
+      const { pipeline, combination, retry, candidates } = build;
       const declared = manifest.companions?.find(row => row.id === pipeline);
-      if (!declared || !Object.hasOwn(declared.combinations, combination)) {
+      if (!declared || (combination === undefined
+        ? Object.keys(declared.combinations).length > 0
+        : !Object.hasOwn(declared.combinations, combination))) {
         throw new PluginHostError("App handoff requires a pipeline and combination declared by the plugin.");
       }
-      if (declared.steps.find(step => step.input)?.input?.extension !== input?.extension) {
-        throw new PluginHostError("App handoff requires the input extension declared by the companion pipeline.");
+      const inputStep = declared.steps.find(step => step.input || step.inputs);
+      const named = inputStep?.inputs ?? [];
+      const parameters = declared.parameters ?? [];
+      for (const candidate of candidates ?? [build]) {
+        if (candidate.input?.extension !== inputStep?.input?.extension) {
+          throw new PluginHostError("App handoff requires the input extension declared by the companion pipeline.");
+        }
+        if (Object.keys(candidate.inputs ?? {}).length !== named.length ||
+            named.some(({ name, extension }) => !Object.hasOwn(candidate.inputs!, name) ||
+              candidate.inputs![name].extension !== extension)) {
+          throw new PluginHostError("App handoff requires exactly the named inputs declared by the companion pipeline.");
+        }
+        // Rust checks pattern matches and input contents against the installed manifest before consent.
+        if (Object.keys(candidate.parameters ?? {}).length !== parameters.length ||
+            parameters.some(({ name, maxLength }) => !Object.hasOwn(candidate.parameters!, name) ||
+              candidate.parameters![name].length > maxLength)) {
+          throw new PluginHostError("App handoff requires exactly the parameters and lengths declared by the companion pipeline.");
+        }
       }
       // API 0.1.29: the retry condition names a step of this pipeline. Native code checks the inputs.
       if (retry && !declared.steps.some(step => step.id === retry.when.step)) {
@@ -3165,15 +3300,16 @@ export class PluginHost {
     }
     // Rust adjudicates concurrent submissions and tracks whether failures occurred before a box
     // or launch. Both contenders must reach it for an in-flight race to cancel without launching.
-    if (!invocation.menuInvocation) throw new PluginHostError("Start app handoff from the plugin's native menu.");
-    const reply = await transport(invocation.menuInvocation, method, parsed.data);
+    const relay = invocation.menuInvocation ?? invocation.assistantHandoff;
+    if (!relay) throw new PluginHostError("Start app handoff from the plugin's native menu.");
+    const reply = await transport(relay, method, parsed.data);
     const result = schema.result.safeParse(reply);
     if (!result.success) throw new PluginHostError(`The desktop returned an invalid ${label} result.`);
     if (writing && "status" in result.data && result.data.status !== "failed") {
       invocation.handoffSpent = true;
     }
     assertActive();
-    return result.data as Awaited<ReturnType<PluginAppsAPI[Method]>>;
+    return result.data as Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>;
   }
 
   private async promptTextForPlugin(
@@ -3530,6 +3666,8 @@ interface ActiveCommandInvocation {
   execution?: RequestToolExecution;
   writeStop: AbortController;
   menuInvocation?: AppHandoffMenuInvocation;
+  assistantHandoff?: AssistantAppHandoffInvocation;
+  sharedAssistant?: SharedAssistantRequestBinding;
   handoffSpent?: boolean;
   tool?: boolean;
   readOnly?: boolean;

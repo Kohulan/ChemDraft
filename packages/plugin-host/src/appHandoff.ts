@@ -20,16 +20,20 @@ export interface PluginAppHandoffProvenanceProvider {
 }
 
 export type PluginAppHandoffMethod = keyof PluginAppsAPI;
-/** Private to the native menu dispatcher and its host-side Worker relay. Never part of the SDK context. */
+/** Native token held by the document host. Never part of the SDK context. */
 export interface AppHandoffMenuInvocation {
   readonly pluginId: string;
   readonly commandId: string;
   readonly nonce: string;
 }
+export interface AssistantAppHandoffInvocation {
+  readonly pluginId: string;
+  readonly invocationId: string;
+}
 export type PluginAppHandoffTransport = (
-  invocation: AppHandoffMenuInvocation,
+  invocation: AppHandoffMenuInvocation | AssistantAppHandoffInvocation,
   method: PluginAppHandoffMethod,
-  request: Parameters<PluginAppsAPI[PluginAppHandoffMethod]>[0]
+  request: Parameters<Required<PluginAppsAPI>[PluginAppHandoffMethod]>[0]
 ) => Promise<unknown>;
 
 /** Return a path-free refusal suitable for the plugin as well as the install manager. */

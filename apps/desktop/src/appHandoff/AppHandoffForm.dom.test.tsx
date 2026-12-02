@@ -6,9 +6,10 @@ import { AppHandoffForm, retryNotice } from "./AppHandoffForm";
 import { AppHandoffDialogSnapshotSchema } from "./dialogTypes";
 import confirm from "./__fixtures__/wire/dialog-confirm.json";
 import confirmRetry from "./__fixtures__/wire/dialog-confirm-retry.json";
+import result from "./__fixtures__/wire/dialog-rebuild.json";
 
 // Rust writes these snapshots (wire_tests.rs); the form must render them as sent.
-const fixtures: Record<string, unknown> = { "dialog-confirm": confirm, "dialog-confirm-retry": confirmRetry };
+const fixtures: Record<string, unknown> = { "dialog-confirm": confirm, "dialog-confirm-retry": confirmRetry, "dialog-rebuild": result };
 const wire = (name: string): unknown => structuredClone(fixtures[name]);
 
 let root: Root;
@@ -25,12 +26,22 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const render = (name: string) => {
-  const snapshot = AppHandoffDialogSnapshotSchema.parse(wire(name));
+const render = (name: string, fields = {}) => {
+  const snapshot = AppHandoffDialogSnapshotSchema.parse({ ...(wire(name) as object), ...fields });
   act(() => root.render(<AppHandoffForm snapshot={snapshot} onReady={() => {}} onAction={() => {}} busy={false}
     platform="macos" />));
   return container.textContent ?? "";
 };
+
+it.each(["dialog-confirm", "dialog-rebuild"])("groups named input compositions in %s", name => {
+  const text = render(name, {
+    namedCompositions: [{ formula: "CX2", atomCount: 3, fileCount: 30 }, { formula: "Zn", atomCount: 1, fileCount: 1 }],
+    topologyFileCount: 1
+  });
+  expect(text).toContain("30 XYZ files: CX2 · 3 atoms each");
+  expect(text).toContain("1 XYZ file: Zn · 1 atom each");
+  expect(text).toContain("1 CGD topology file");
+});
 
 it("states the bounded retry in plain words in the one build confirmation (API 0.1.29)", () => {
   const expected = "This confirmation covers up to 3 builds. If the build step reports “Joint twist left” as a " +

@@ -81,7 +81,7 @@ export function AppHandoffForm({
         <p>{snapshot.appName} · {snapshot.pipeline}</p>
         {snapshot.composition && <p>Input formula {snapshot.composition.formula} · {snapshot.composition.atomCount} {snapshot.composition.atomCount === 1 ? "atom" : "atoms"}</p>}
         {snapshot.retry && <p style={{ overflowWrap: "anywhere" }}>{retryNotice(snapshot.retry)}</p>}
-        <div className="cd-page-size-fields">
+        {Object.keys(snapshot.combinations).length > 0 && <div className="cd-page-size-fields">
           <label htmlFor={combinationId} style={{ minWidth: 0, maxWidth: "100%" }}>
             Build combination
             <select className="native-dialog-panel-select" id={combinationId} autoFocus disabled={busy} value={combination}
@@ -93,7 +93,7 @@ export function AppHandoffForm({
               })}
             </select>
           </label>
-        </div>
+        </div>}
       </> : <>
         <p>{snapshot.appName} completed the {snapshot.combination} build.</p>
         <p>Joint twist left {snapshot.twist?.toFixed(3) ?? "unavailable"}</p>
@@ -102,6 +102,18 @@ export function AppHandoffForm({
             ` · ${name === "topology" ? "net" : name} ${value ?? "removed"}`)
         }</p>
       </>}
+      {snapshot.namedCompositions?.map(({ formula, atomCount, fileCount }) =>
+        <p key={formula + ":" + atomCount} style={{ overflowWrap: "anywhere" }}>
+          {fileCount} XYZ {fileCount === 1 ? "file" : "files"}: {formula} · {atomCount} {atomCount === 1 ? "atom" : "atoms"} each
+        </p>)}
+      {snapshot.topologyFileCount && <p>
+        {snapshot.topologyFileCount} CGD topology {snapshot.topologyFileCount === 1 ? "file" : "files"}
+      </p>}
+      {snapshot.parameters && snapshot.parameters.length > 0 &&
+        <dl style={{ overflowWrap: "anywhere" }}>
+          {snapshot.parameters.map(({ name, label, value }) =>
+            <div key={name}><dt>{label}</dt><dd>{value}</dd></div>)}
+        </dl>}
       {snapshot.warnings && snapshot.warnings.length > 0 && <>
         <p id={warningsId} style={{ overflowWrap: "anywhere" }}>Plugin ({snapshot.pluginName ?? "Unknown"}) warnings</p>
         <ul aria-labelledby={warningsId} tabIndex={0} style={{ overflowWrap: "anywhere" }}>

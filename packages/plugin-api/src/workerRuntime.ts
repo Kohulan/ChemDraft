@@ -16,7 +16,7 @@
  * unit-tests without a real Worker (a linked in-memory endpoint pair stands in).
  */
 
-import { AssistantCapabilityPermissions, type PluginAssistantAPI, type PluginAssistantToolHandler, type PluginAssistantToolCall } from "./index";
+import { AssistantCapabilityPermissions, PluginAppHandoffSchemas, type PluginAppsAPI, type PluginAssistantAPI, type PluginAssistantToolHandler, type PluginAssistantToolCall } from "./index";
 import type {
   PluginAnalysisAPI,
   PluginChemistryAPI,
@@ -35,7 +35,7 @@ import type {
   PluginSelectionAPI,
   PluginStorage
 } from "./index";
-import { boundedHandoffText, PluginAppHandoffPermissions, PluginAppHandoffSchemas, type PluginAppsAPI } from "./appHandoff";
+import { boundedHandoffText, PluginAppHandoffPermissions } from "./appHandoff";
 import {
   bindPluginRequestCapabilities, getPluginRequestCapability, pluginRequestPermissions,
   type PluginActiveDocumentChangedHandler, type PluginToolCallResult, type PluginToolHandler
@@ -216,7 +216,7 @@ export function runPluginWorker(
   };
 
   const buildContext = (commandRequestId: number, isActive: () => boolean, input?: PluginCommandInput, readOnly = false,
-    host?: PluginCommandContext["host"], addConnectionPoints?: true): PluginCommandContext => {
+    host?: PluginCommandContext["host"], addConnectionPoints?: true, handoff = false): PluginCommandContext => {
     const has = (permission: PluginPermission) => permissions.has(permission) &&
       !(readOnly && (permission === "document.write" || permission === "document.proposePatch"));
     const requirePermission = (permission: PluginPermission): void => {
@@ -387,8 +387,8 @@ export function runPluginWorker(
 
     const callApp = async <Method extends CapabilityMethodOf<"apps">>(
       method: Method,
-      request: Parameters<PluginAppsAPI[Method]>[0]
-    ): Promise<Awaited<ReturnType<PluginAppsAPI[Method]>>> => {
+      request: Parameters<Required<PluginAppsAPI>[Method]>[0]
+    ): Promise<Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>> => {
       for (const permission of PluginAppHandoffPermissions) requirePermission(permission);
       if (!isActive()) {
         throw new PluginWorkerCapabilityError({
@@ -417,15 +417,16 @@ export function runPluginWorker(
           code: PluginWorkerErrorCodes.MalformedMessage, message: `Invalid apps.${method} result.`
         });
       }
-      return result.data as Awaited<ReturnType<PluginAppsAPI[Method]>>;
+      return result.data as Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>;
     };
-    const apps: PluginAppsAPI | undefined = PluginAppHandoffPermissions.every(has) &&
-      !toolAborts.has(commandRequestId) && !requestToolAborts.has(commandRequestId)
+    const apps: PluginAppsAPI | undefined = handoff && PluginAppHandoffPermissions.every(has)
       ? {
           chooseApp: request => callApp("chooseApp", request),
           status: request => callApp("status", request),
           sendFile: request => callApp("sendFile", request),
-          runCompanion: request => callApp("runCompanion", request)
+          runCompanion: ((request: Parameters<PluginAppsAPI["runCompanion"]>[0]) =>
+            callApp("runCompanion", request)) as PluginAppsAPI["runCompanion"],
+          openCompanionOutput: request => callApp("openCompanionOutput", request)
         }
       : undefined;
 
@@ -535,7 +536,7 @@ export function runPluginWorker(
       ? { sessionId: message.sessionId, name: message.name, input: message.input }
       : undefined;
     const commandId = message.kind === "invokeCommand" ? message.commandId : message.name;
-    const handoff = !tool && PluginAppHandoffPermissions.every(permission => permissions.has(permission));
+    const handoff = message.kind === "invokeCommand" || message.assistantHandoff === true;
     const controller = new AbortController();
     let active = true;
     if (tool) toolAborts.set(commandRequestId, controller);
@@ -561,7 +562,7 @@ export function runPluginWorker(
     Promise.resolve()
       .then(() => handler(buildContext(commandRequestId, () => active && !controller.signal.aborted,
         message.kind === "invokeCommand" ? message.input : undefined, false, host,
-        message.kind === "invokeCommand" ? message.addConnectionPoints : undefined)))
+        message.kind === "invokeCommand" ? message.addConnectionPoints : undefined, handoff)))
       .then(
         (value) => {
           active = false;
