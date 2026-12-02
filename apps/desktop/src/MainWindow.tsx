@@ -1130,6 +1130,10 @@ import {
   type AgentSnapshot
 } from "./agentBridge";
 import {
+  type ChemDraftAgentArtDebugSnapshot, agentBridgeDocumentPayloadFromHash, agentObjectSummary, resolveAgentPointInDocument,
+  shouldEnableAgentBridge
+} from "./documentWindow/agentBridgeHost";
+import {
   type ArtTransformQaDraft, artStyleQaSceneDocument, artStyleQaStressDocument, artTransformQaSceneDocument,
   artTransformQaSelectionDocument
 } from "./documentWindow/artQaScenes";
@@ -1137,6 +1141,7 @@ import {
   type AtomLabelEditOptions, type AtomLabelEditState, type AtomLabelFinishReason, atomLabelEditKeepsStartingText,
   atomLabelEditWriteStart, atomLabelUndoLabel, documentHasAtomLabelDraft, finishedAtomLabelDraft
 } from "./documentWindow/atomLabelEditSession";
+import { openBrowserUtilityWindow, shouldEnableArtStyleQaLayer, shouldEnableArtTransformQaLayer } from "./documentWindow/browserGates";
 import { DocumentObjectView } from "./documentWindow/canvas/DocumentObjectView";
 import { PageSvgSurface, editorPageSvgSurfaceIncludesObject } from "./documentWindow/canvas/PageSvgSurface";
 import { type Spin3dState, type SpinCarriedMark, SpinOverlay } from "./documentWindow/canvas/Spin3dOverlayView";
@@ -1227,6 +1232,11 @@ import {
 import {
   clientPointFromGesture, findNearestCrossingHit, pagePointFromRenderedPageRect, shouldUseViewportWheelZoom
 } from "./documentWindow/gestures/viewportHelpers";
+import {
+  INTERACTIVE_3D_DRAG_UPDATE_INTERVAL_MS, INTERACTIVE_3D_POST_OPEN_POLL_COUNT, INTERACTIVE_3D_POST_OPEN_POLL_MS,
+  type Interactive3dDragSchedulerState, type Interactive3dWorkspaceState, interactive3dAtomsForMolecule, interactive3dBondsForMolecule,
+  interactive3dEnergyLabel, interactive3dPostOpenPollingComplete, interactive3dPostOpenSessionChanged
+} from "./documentWindow/interactive3dWorkspaceModel";
 import { FileWarningsList } from "./documentWindow/prompts/FileWarningsList";
 import {
   ImportedPageFitPrompt, type ImportedPageFitPromptState, MoleculeStyleOverridePrompt, exportDialogBackdropStyle,
@@ -1356,41 +1366,6 @@ type MoleculeStyleOverridePromptState = {
   objectIds: string[];
 };
 
-type Interactive3dWorkspaceState = {
-  openId: number;
-  objectId: string;
-  source: string;
-  bridgeAvailable: boolean;
-  status: string;
-  session?: Engine3dWorkspaceSessionState;
-  selectedAtomIds: readonly string[];
-  atoms: readonly Interactive3dAtom[];
-  bonds: readonly Interactive3dBond[];
-  energyLabel?: string;
-  dragVisualTarget?: Interactive3dDragVisualTarget;
-};
-
-type Interactive3dDragVisualTarget = {
-  generation: number;
-  atomId: string;
-  target: Engine3DCoordinate;
-};
-
-type Interactive3dDragSchedulerState = {
-  generation: number;
-  openId: number;
-  atomId: string;
-  session: Engine3dWorkspaceSessionState;
-  beginPending: boolean;
-  latestTarget?: Engine3DCoordinate;
-  pendingUpdate: boolean;
-  updateInFlight: boolean;
-  ending: boolean;
-  lastSentAt: number;
-  timer?: number;
-  updatePromise?: Promise<void>;
-};
-
 type SpinOverlayPointer = Pick<PointerEvent<SVGSVGElement>, "pointerId" | "clientX" | "clientY" | "currentTarget">;
 type DeferredSpinGesture = { down: SpinOverlayPointer; tugOpenId?: number; move?: SpinOverlayPointer; up?: SpinOverlayPointer };
 
@@ -1405,56 +1380,6 @@ function spinOverlayPagePoint(event: SpinOverlayPointer, page: { width: number; 
     x: rect.width > 0 ? ((event.clientX - rect.left) / rect.width) * page.width : 0,
     y: rect.height > 0 ? ((event.clientY - rect.top) / rect.height) * page.height : 0
   };
-}
-
-type Interactive3dAtom = {
-  id: string;
-  element: string;
-};
-
-type Interactive3dBond = {
-  fromAtomId: string;
-  toAtomId: string;
-  order: string | number;
-};
-
-function formatInteractive3dEnergy(value: number): string {
-  if (!Number.isFinite(value)) {
-    return "n/a";
-  }
-  return Math.abs(value) >= 10000 ? value.toExponential(3) : value.toFixed(3);
-}
-
-function interactive3dEnergyLabel(session: Engine3dWorkspaceSessionState): string | undefined {
-  const forceField = session.forceField;
-  if (forceField) {
-    const energy = typeof forceField.energy === "number" && Number.isFinite(forceField.energy)
-      ? ` · ${formatInteractive3dEnergy(forceField.energy)} ${forceField.energyUnits ?? "kJ/mol"}`
-      : "";
-    return `${forceField.name} ${forceField.status}${energy}`;
-  }
-  return session.energy !== undefined ? `Energy ${formatInteractive3dEnergy(session.energy)}` : undefined;
-}
-
-function interactive3dPostOpenSessionChanged(
-  previous: Engine3dWorkspaceSessionState,
-  next: Engine3dWorkspaceSessionState
-): boolean {
-  return next.coordinateRevision !== previous.coordinateRevision ||
-    next.lastCoordinateReason !== previous.lastCoordinateReason ||
-    next.energy !== previous.energy ||
-    next.forceField?.status !== previous.forceField?.status ||
-    next.errors.length !== previous.errors.length ||
-    next.warnings.length !== previous.warnings.length ||
-    next.closed !== previous.closed ||
-    next.exited !== previous.exited;
-}
-
-function interactive3dPostOpenPollingComplete(session: Engine3dWorkspaceSessionState): boolean {
-  return session.lastCoordinateReason === "initial-relax" ||
-    session.closed ||
-    session.exited ||
-    session.errors.length > 0;
 }
 
 // Filled only by the existing lazy imports; synchronous spin paths never load an engine.
@@ -1478,9 +1403,6 @@ function spin3dStereoReference(molecule: MoleculeObject, rdkit: RdkitMinimalModu
   return reference;
 }
 
-const INTERACTIVE_3D_DRAG_UPDATE_INTERVAL_MS = 33;
-const INTERACTIVE_3D_POST_OPEN_POLL_COUNT = 8;
-const INTERACTIVE_3D_POST_OPEN_POLL_MS = 90;
 const FREEFORM_BOND_DRAG_THRESHOLD = 6;
 const DOUBLE_BOND_SIDE_DRAG_THRESHOLD = 4;
 const OBJECT_DRAG_THRESHOLD = 4;
@@ -1543,21 +1465,6 @@ const artBooleanOperationByCommandId: Record<string, NativeArtBooleanOperation> 
 };
 
 
-function interactive3dAtomsForMolecule(molecule: MoleculeObject): readonly Interactive3dAtom[] {
-  return molecule.atoms.map((atom) => ({
-    id: atom.id,
-    element: atom.element
-  }));
-}
-
-function interactive3dBondsForMolecule(molecule: MoleculeObject): readonly Interactive3dBond[] {
-  return molecule.bonds.map((bond) => ({
-    fromAtomId: bond.fromAtomId,
-    toAtomId: bond.toAtomId,
-    order: bond.order
-  }));
-}
-
 function createShellCommandMap(commands: readonly CommandSpec[]): ReadonlyMap<string, CommandSpec> {
   const byId = new Map<string, CommandSpec>();
   commands.forEach((command) => {
@@ -1609,21 +1516,6 @@ export function flattenWarningMessages(warnings: readonly FlattenWarning[]): str
 
 /** Persisted per-tool "draw new arrows like this" defaults (documentWorkflow's session registry). */
 const ARROW_STYLE_DEFAULTS_STORAGE_KEY = "chemdraft.arrowStyleDefaults.v1";
-
-interface ChemDraftAgentArtDebugSnapshot {
-  ok: true;
-  object: GraphicObject;
-  editPoints?: NativeGraphicPathEditPoints;
-  projectedEditPoints?: NativeGraphicPathEditPoints;
-  plan: {
-    pathD?: string;
-    frameBounds: ReturnType<typeof planNativeArtVisual>["frameBounds"];
-    markerHandles: ReturnType<typeof planNativeArtVisual>["markerHandles"];
-    projectionTransform?: string;
-    width: number;
-    height: number;
-  };
-}
 
 export interface MainWindowProps {
   initialPaletteMode?: PaletteMode;
@@ -24899,220 +24791,5 @@ function projectedPointsPathD(
 
 function metadataNumberValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function shouldEnableAgentBridge(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-    return params.get("agentBridge") === "1" ||
-      params.get("chemdraftAgentBridge") === "1" ||
-      window.localStorage.getItem("chemdraft.agentBridge") === "enabled";
-  } catch {
-    return false;
-  }
-}
-
-function shouldEnableArtTransformQaLayer(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("artQa") === "0" || params.get("chemdraftArtQa") === "0") {
-      return false;
-    }
-    return params.get("artQa") === "1" ||
-      params.get("chemdraftArtQa") === "1" ||
-      params.get("agentBridge") === "1" ||
-      params.get("chemdraftAgentBridge") === "1" ||
-      window.localStorage.getItem("chemdraft.artTransformQa") === "enabled";
-  } catch {
-    return false;
-  }
-}
-
-function shouldEnableArtStyleQaLayer(): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  try {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("artStyleQa") === "0" || params.get("chemdraftArtStyleQa") === "0") {
-      return false;
-    }
-    return params.get("artStyleQa") === "1" ||
-      params.get("chemdraftArtStyleQa") === "1" ||
-      window.localStorage.getItem("chemdraft.artStyleQa") === "enabled";
-  } catch {
-    return false;
-  }
-}
-
-function openBrowserUtilityWindow(windowKind: string, section = ""): boolean {
-  if (typeof window === "undefined") {
-    return false;
-  }
-
-  const url = new URL(window.location.href);
-  url.searchParams.set("window", windowKind);
-  url.hash = section;
-  const opened = window.open(
-    url.toString(),
-    `chemdraft-${windowKind}`,
-    "popup,width=960,height=720"
-  );
-  return opened !== null;
-}
-
-function agentBridgeDocumentPayloadFromHash(): { contents: string; displayName: string; path?: string } | undefined {
-  if (typeof window === "undefined" || window.location.hash.length <= 1) {
-    return undefined;
-  }
-
-  try {
-    const params = new URLSearchParams(window.location.hash.slice(1));
-    const text = params.get("openDocumentText");
-    if (text) {
-      return {
-        contents: text,
-        displayName: params.get("displayName") ?? "Agent document",
-        path: params.get("path") ?? undefined
-      };
-    }
-
-    const encoded = params.get("openDocumentBase64");
-    if (!encoded) {
-      return undefined;
-    }
-
-    return {
-      contents: window.atob(encoded),
-      displayName: params.get("displayName") ?? "Agent document",
-      path: params.get("path") ?? undefined
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-function agentObjectSummary(object: DocumentObject): AgentSnapshot["objects"][number] {
-  return {
-    id: object.id,
-    type: object.type,
-    x: object.x,
-    y: object.y,
-    width: object.width,
-    height: object.height,
-    atomCount: object.type === "molecule" ? object.atoms.length : undefined,
-    bondCount: object.type === "molecule" ? object.bonds.length : undefined
-  };
-}
-
-function resolveAgentPointInDocument(
-  target: AgentPointTarget,
-  document: ChemDraftDocument,
-  pageRect: Pick<DOMRect, "left" | "top">,
-  scale: number
-): AgentResolvedPoint {
-  if ("page" in target) {
-    return {
-      page: target.page,
-      client: pageToClient(target.page, { pageRect, scale }),
-      target,
-      source: "page"
-    };
-  }
-
-  if ("client" in target) {
-    return {
-      page: clientToPage(target.client, { pageRect, scale }),
-      client: target.client,
-      target,
-      source: "client"
-    };
-  }
-
-  if ("objectId" in target) {
-    const object = findDocumentObject(document, target.objectId);
-    if (!object) {
-      throw new Error(`Agent bridge could not resolve object "${target.objectId}".`);
-    }
-    const pagePoint = agentObjectAnchorPoint(object, target.anchor ?? "center");
-    return {
-      page: pagePoint,
-      client: pageToClient(pagePoint, { pageRect, scale }),
-      target,
-      source: "object"
-    };
-  }
-
-  if ("atom" in target) {
-    const object = findDocumentObject(document, target.atom.objectId);
-    if (object?.type !== "molecule") {
-      throw new Error(`Agent bridge could not resolve molecule "${target.atom.objectId}".`);
-    }
-    const atom = object.atoms.find((candidate) => candidate.id === target.atom.atomId);
-    if (!atom) {
-      throw new Error(`Agent bridge could not resolve atom "${target.atom.atomId}".`);
-    }
-    const pagePoint = { x: atom.x, y: atom.y };
-    return {
-      page: pagePoint,
-      client: pageToClient(pagePoint, { pageRect, scale }),
-      target,
-      source: "atom"
-    };
-  }
-
-  const object = findDocumentObject(document, target.bond.objectId);
-  if (object?.type !== "molecule") {
-    throw new Error(`Agent bridge could not resolve molecule "${target.bond.objectId}".`);
-  }
-  const bond = object.bonds.find((candidate) => candidate.id === target.bond.bondId);
-  if (!bond) {
-    throw new Error(`Agent bridge could not resolve bond "${target.bond.bondId}".`);
-  }
-  const fromAtom = object.atoms.find((candidate) => candidate.id === bond.fromAtomId);
-  const toAtom = object.atoms.find((candidate) => candidate.id === bond.toAtomId);
-  if (!fromAtom || !toAtom) {
-    throw new Error(`Agent bridge could not resolve atoms for bond "${target.bond.bondId}".`);
-  }
-  const pagePoint = target.bond.anchor === "from"
-    ? { x: fromAtom.x, y: fromAtom.y }
-    : target.bond.anchor === "to"
-      ? { x: toAtom.x, y: toAtom.y }
-      : { x: (fromAtom.x + toAtom.x) / 2, y: (fromAtom.y + toAtom.y) / 2 };
-  return {
-    page: pagePoint,
-    client: pageToClient(pagePoint, { pageRect, scale }),
-    target,
-    source: "bond"
-  };
-}
-
-function agentObjectAnchorPoint(object: DocumentObject, anchor: AgentObjectAnchor): AgentPoint {
-  if (anchor === "topLeft") {
-    return { x: object.x, y: object.y };
-  }
-  if (anchor === "topRight") {
-    return { x: object.x + object.width, y: object.y };
-  }
-  if (anchor === "bottomLeft") {
-    return { x: object.x, y: object.y + object.height };
-  }
-  if (anchor === "bottomRight") {
-    return { x: object.x + object.width, y: object.y + object.height };
-  }
-
-  return {
-    x: object.x + object.width / 2,
-    y: object.y + object.height / 2
-  };
 }
 
