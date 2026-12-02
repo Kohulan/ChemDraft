@@ -594,10 +594,34 @@ fn tool_deadlines_preserve_reads_and_allow_bounded_confirmation() {
         )
         .is_err());
     }
-    for names in [vec!["x", "x"], vec!["X"], vec!["x"; 33]] {
+    for names in [vec!["x", "x"], vec!["X"]] {
         let catalog: protocol::SessionCatalog = serde_json::from_value(json!({"legacy":false,
             "tools":names.iter().map(|name| json!({"name":name,"deadline":"readCompute"})).collect::<Vec<_>>()})).unwrap();
         assert!(catalog.validate().is_err());
+    }
+    for size in [48, 49] {
+        let catalog: protocol::SessionCatalog = serde_json::from_value(json!({"legacy":true,
+            "tools":(0..size).map(|i| json!({"name":format!("tool_{i}"),"deadline":"readCompute"})).collect::<Vec<_>>() })).unwrap();
+        assert_eq!(catalog.validate().is_ok(), size == 48);
+    }
+    for (legacy, class, seconds, valid) in [
+        (true, "readCompute", 1, true),
+        (true, "requestWrite", 600, true),
+        (true, "requestWrite", 601, false),
+        (true, "requestWrite", 0, false),
+        (true, "naming", 600, false),
+        (false, "requestWrite", 600, false),
+    ] {
+        let catalog: protocol::SessionCatalog = serde_json::from_value(json!({"legacy":legacy,
+            "tools":[{"name":"shared","deadline":class,"timeoutSeconds":seconds}]}))
+        .unwrap();
+        assert_eq!(catalog.validate().is_ok(), valid);
+        if valid {
+            assert_eq!(
+                catalog.deadline("tools/call", &json!({"name":"shared"})),
+                Some(Duration::from_secs(seconds))
+            );
+        }
     }
 }
 

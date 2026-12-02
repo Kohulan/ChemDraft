@@ -28,7 +28,7 @@ export type SharedAssistantToolContribution = z.infer<typeof SharedAssistantTool
 
 const sharedAssistantTools = z.array(SharedAssistantToolContributionSchema).max(8).optional();
 
-/** Read the declaration even when the caller's manifest type predates API 0.1.30. */
+/** Snapshot the catalog declarations only for plugins that declare the share permission. */
 export function readSharedAssistantTools(manifest: {
   permissions: readonly string[];
   contributes?: unknown;

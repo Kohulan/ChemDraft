@@ -285,7 +285,9 @@ pub(crate) fn app_handoff_assistant_invocation(
             invocation_id,
         } => {
             Platform::current()?;
-            Plugin::read(window.app_handle(), &plugin_id)?;
+            if !Plugin::read(window.app_handle(), &plugin_id)?.shares_assistant_tools() {
+                return Err("Assistant app handoff requires assistant.tools.share.".into());
+            }
             let invocation = state.arms.arm_assistant(
                 &plugin_id,
                 &request_id,
@@ -319,7 +321,7 @@ pub(super) struct AuthorizedCall {
     pub(super) submission: Option<Submission>,
 }
 
-// This is the IPC gate for all four methods, including the non-consuming picker and status calls.
+// This is the IPC gate for all methods, including the non-consuming picker and status calls.
 pub(super) fn authorize_call(
     arms: &arming::State,
     payload: Value,
@@ -364,10 +366,8 @@ pub(crate) async fn app_handoff_call(
         submission,
     } = authorize_call(&state.arms, payload.clone(), Instant::now())?;
     let plugin = Plugin::read(app, &plugin_id)?;
-    if !armed.is_assistant()
-        && (!plugin.owns_menu_command(&armed.command) || !current_command(app, &armed.command))
-    {
-        return Err("The armed app handoff menu command is no longer available.".into());
+    if !invocation_allowed(app, &plugin, &armed.command) {
+        return Err("The armed app handoff invocation is no longer available.".into());
     }
     let context = Context {
         window: &window,
@@ -392,6 +392,14 @@ pub(crate) async fn app_handoff_call(
                 .confirm_and_run(submission.expect("side-effecting request"), request)
                 .await?,
         ),
+    }
+}
+
+fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
+    if arming::is_assistant_command(command) {
+        plugin.shares_assistant_tools()
+    } else {
+        plugin.owns_menu_command(command) && current_command(app, command)
     }
 }
 
@@ -623,9 +631,7 @@ impl Context<'_> {
             |pipeline| plugin.pipeline(&pipeline.id).map(|p| p.digest()),
         )?;
         Ok(!self.app().state::<State>().stopped.load(Ordering::Acquire)
-            && (self.arm.is_assistant()
-                || (current_command(self.app(), self.command)
-                    && plugin.owns_menu_command(self.command)))
+            && invocation_allowed(self.app(), &plugin, self.command)
             && grant.grants(
                 target,
                 pipeline.map(|p| p.id.as_str()),
@@ -1060,9 +1066,7 @@ impl BuildHost for WebviewWindow {
                 let pipeline = plugin
                     .pipeline(&job.build.pipeline)
                     .map_err(|_| refused())?;
-                if (!arming::is_assistant_command(&job.command)
-                    && (!plugin.owns_menu_command(&job.command)
-                        || !current_command(app, &job.command)))
+                if !invocation_allowed(app, &plugin, &job.command)
                     || self.stopped().load(Ordering::Acquire)
                     || !row.grants(
                         &job.target,

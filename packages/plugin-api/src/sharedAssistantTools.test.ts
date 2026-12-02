@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { readSharedAssistantTools, SharedAssistantToolContributionSchema, SharedAssistantToolPermission } from "./sharedAssistantTools";
+import {
+  dangerousPluginPermissions, PluginApiVersion, PluginManifestSchema, readSharedAssistantTools,
+  SharedAssistantToolContributionSchema, SharedAssistantToolPermission
+} from "./index";
 
 const tool = { name: "build_framework", description: "Build a framework.", inputSchema: { type: "object" } };
 
@@ -36,10 +39,15 @@ describe("shared assistant tool declarations", () => {
 
   it("requires the manifest permission and refuses the whole contribution list above eight", () => {
     const assistantTools = Array.from({ length: 8 }, (_, index) => ({ ...tool, name: `tool_${index}` }));
-    const manifest = { permissions: [SharedAssistantToolPermission], contributes: { assistantTools } };
+    const manifest = { id: "org.test.builder", name: "Builder", version: "1", apiVersion: PluginApiVersion,
+      entry: "worker.js", permissions: [SharedAssistantToolPermission], contributes: { assistantTools } };
+    expect(dangerousPluginPermissions).toContain(SharedAssistantToolPermission);
+    expect(PluginManifestSchema.parse(manifest).contributes.assistantTools).toEqual(assistantTools);
+    expect(PluginManifestSchema.safeParse({ ...manifest, permissions: [] }).success).toBe(false);
     expect(readSharedAssistantTools(manifest)).toEqual(assistantTools);
     expect(readSharedAssistantTools({ ...manifest, permissions: [] })).toEqual([]);
     assistantTools.push(tool);
+    expect(PluginManifestSchema.safeParse(manifest).success).toBe(false);
     expect(readSharedAssistantTools(manifest)).toEqual([]);
   });
 });

@@ -71,6 +71,7 @@ import { preparePluginStructureRecognition, type RecognitionStructureValidator }
 import { isTauriHost } from "./pluginStagingFs";
 import { appHandoffRefusal, appHandoffResultStatus, createTauriAppHandoffTransport, type AppHandoffTransportStatus } from "../appHandoff/transport";
 import { nativeAppHandoffConsents, type AppHandoffConsents } from "../appHandoff/consents";
+import { armAssistantToolHandoff, disarmAssistantToolHandoff } from "../appHandoff/assistantInvocation";
 import type { InstalledPluginRecord } from "./installedPluginStore";
 import { ExternalToolsController } from "../externalTools/ExternalToolsController";
 import { TauriExternalToolsEngine, UnsupportedExternalToolsEngine, type ExternalToolsEngine } from "../externalTools/externalToolsEngine";
@@ -389,8 +390,7 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   const assistant = new AssistantToolsController({
     host: (): PluginHost => host,
     engine, calls, createContext,
-    // TODO(mof-demo): Wire appHandoff/assistantInvocation as the native handoff arming implementation.
-    handoffArming: options.assistantHandoffArming,
+    handoffArming: options.assistantHandoffArming ?? (isTauriHost() ? { armAssistantToolHandoff, disarmAssistantToolHandoff } : undefined),
     getActiveTabId: () => options.getActiveDocumentTab?.().id,
     getSelectionIds: () => options.getActiveDocument()?.selection.objectIds ?? [],
     captureSelection: options.captureSelection,

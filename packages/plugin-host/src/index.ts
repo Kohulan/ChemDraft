@@ -1,6 +1,4 @@
 import { sameDocumentValue } from "./documentValue";
-import { readSharedAssistantTools } from "../../plugin-api/src/sharedAssistantTools";
-export { readSharedAssistantTools } from "../../plugin-api/src/sharedAssistantTools";
 // `applyPatch` (and its `ApplyPatchOptions`) are the chem-core RUNTIME the host calls; tsup bundles them
 // into this package's dist so no `@chemdraft/chem-core` dependency ships (ADR-0031). `ChemDraftDocument`,
 // however, is taken from `@chemdraft/plugin-api` so a consumer using both SDK packages sees ONE canonical
@@ -32,14 +30,14 @@ import { Chemistry3dQueue } from "./chemistry3dQueue";
 import { chemistry3dTimeoutMs } from "./chemistry3dDeadline";
 import { chemistry3dResultError } from "./chemistry3dResult";
 import {
-  appHandoffProvenanceError, type AppHandoffMenuInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
+  appHandoffProvenanceError, type AppHandoffMenuInvocation, type AssistantAppHandoffInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
   type PluginAppHandoffTransport
 } from "./appHandoff";
 export type { AppHandoffMenuInvocation, PluginAppHandoffProvenance, PluginAppHandoffProvenanceProvider, PluginAppHandoffTransport } from "./appHandoff";
 export { chemistry3dTimeoutMs, CHEMISTRY3D_STARTUP_TIMEOUT_MS, pauseChemistry3dDeadlineForStartup } from "./chemistry3dDeadline";
 import {
   PluginChemistryPropertiesRequestSchema, PluginChemistryPropertiesResultSchema,
-  PluginAppHandoffPermissions, PluginAppHandoffSchemas, type PluginAppsAPI, type PluginHandoffRunCompanionRequest,
+  PluginAppHandoffPermissions, PluginAppHandoffSchemas, readSharedAssistantTools, type PluginAppsAPI, type PluginHandoffCompanionBuildRequest,
   PluginAddConnectionPointsRequestSchema, PluginHandoffGraphRequestSchema, PluginSuggestConnectionPointsRequestSchema, PluginSuggestConnectionPointsResultSchema,
   type PluginHandoffGraphRequest, type PluginHandoffGraphResult,
   type PluginAddConnectionPointsRequest, type PluginSuggestConnectionPointsRequest, type PluginSuggestConnectionPointsResult,
@@ -1604,7 +1602,7 @@ export class PluginHost {
       throw new PluginHostError("Shared assistant tool app handoff was not armed.");
     }
     const assistantHandoff = handoffInvocationId && PluginAppHandoffPermissions.every(permission => permissions.includes(permission))
-      ? { pluginId, commandId: call.name, nonce: handoffInvocationId } : undefined;
+      ? { pluginId, invocationId: handoffInvocationId } : undefined;
     const invocation: ActiveCommandInvocation = {
       pluginId, commandId: call.name, commandTitle: call.name, documentKey: binding.document.key,
       tool: true, sharedAssistant: binding, assistantHandoff, writeScope: new Set(),
@@ -2150,7 +2148,9 @@ export class PluginHost {
           chooseApp: request => this.callAppHandoff(pluginId, contextInvocation, "chooseApp", request),
           status: request => this.callAppHandoff(pluginId, contextInvocation, "status", request),
           sendFile: request => this.callAppHandoff(pluginId, contextInvocation, "sendFile", request),
-          runCompanion: request => this.callAppHandoff(pluginId, contextInvocation, "runCompanion", request)
+          runCompanion: ((request: PluginHandoffCompanionBuildRequest) =>
+            this.callAppHandoff(pluginId, contextInvocation, "runCompanion", request)) as PluginAppsAPI["runCompanion"],
+          openCompanionOutput: request => this.callAppHandoff(pluginId, contextInvocation, "openCompanionOutput", request)
         }
       : undefined;
     const analysis: PluginAnalysisAPI | undefined = this.hasPermission(pluginId, "analysis.write")
@@ -3220,8 +3220,8 @@ export class PluginHost {
     pluginId: string,
     invocation: ActiveCommandInvocation,
     method: Method,
-    request: Parameters<PluginAppsAPI[Method]>[0]
-  ): Promise<Awaited<ReturnType<PluginAppsAPI[Method]>>> {
+    request: Parameters<Required<PluginAppsAPI>[Method]>[0]
+  ): Promise<Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>> {
     const result = this.performAppHandoff(pluginId, invocation, method, request);
     if (invocation.menuInvocation) this.observeAppHandoffCall(invocation.menuInvocation, method, request, result);
     return result;
@@ -3231,8 +3231,8 @@ export class PluginHost {
     pluginId: string,
     invocation: ActiveCommandInvocation,
     method: Method,
-    request: Parameters<PluginAppsAPI[Method]>[0]
-  ): Promise<Awaited<ReturnType<PluginAppsAPI[Method]>>> {
+    request: Parameters<Required<PluginAppsAPI>[Method]>[0]
+  ): Promise<Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>> {
     const label = `apps.${method}`;
     const assertActive = () => {
       if (invocation.writeStop.signal.aborted) {
@@ -3252,12 +3252,15 @@ export class PluginHost {
     if (!transport) throw new PluginHostError("App handoff requires the desktop app.");
     const manifest = this.requireRegisteredPlugin(pluginId).manifest;
     if (method === "runCompanion") {
-      const { pipeline, combination, input, retry } = parsed.data as PluginHandoffRunCompanionRequest;
+      const { pipeline, combination, input, retry, candidates } = parsed.data as PluginHandoffCompanionBuildRequest;
       const declared = manifest.companions?.find(row => row.id === pipeline);
-      if (!declared || !Object.hasOwn(declared.combinations, combination)) {
+      if (!declared || (combination === undefined
+        ? Object.keys(declared.combinations).length > 0
+        : !Object.hasOwn(declared.combinations, combination))) {
         throw new PluginHostError("App handoff requires a pipeline and combination declared by the plugin.");
       }
-      if (declared.steps.find(step => step.input)?.input?.extension !== input?.extension) {
+      const extension = declared.steps.find(step => step.input)?.input?.extension;
+      if ((candidates ?? [{ input }]).some(candidate => candidate.input?.extension !== extension)) {
         throw new PluginHostError("App handoff requires the input extension declared by the companion pipeline.");
       }
       // API 0.1.29: the retry condition names a step of this pipeline. Native code checks the inputs.
@@ -3290,7 +3293,7 @@ export class PluginHost {
       invocation.handoffSpent = true;
     }
     assertActive();
-    return result.data as Awaited<ReturnType<PluginAppsAPI[Method]>>;
+    return result.data as Awaited<ReturnType<Required<PluginAppsAPI>[Method]>>;
   }
 
   private async promptTextForPlugin(
@@ -3647,7 +3650,7 @@ interface ActiveCommandInvocation {
   execution?: RequestToolExecution;
   writeStop: AbortController;
   menuInvocation?: AppHandoffMenuInvocation;
-  assistantHandoff?: AppHandoffMenuInvocation;
+  assistantHandoff?: AssistantAppHandoffInvocation;
   sharedAssistant?: SharedAssistantRequestBinding;
   handoffSpent?: boolean;
   tool?: boolean;

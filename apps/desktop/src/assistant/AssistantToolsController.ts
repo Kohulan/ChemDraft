@@ -17,7 +17,7 @@ import { assistantDocumentContentUnchanged, getAssistantHistoryPort } from "./hi
 import type { AssistantMcpEngine, McpBridgeRequest, McpBridgeResponse } from "./assistantMcpEngine";
 import { recheckNormalizedAssistantWrite, verifyNormalizedAssistantWrite } from "./normalizedWrite";
 import { loadRdkitWithAppLoader } from "../plugins/rdkitAppLoader";
-import { DesktopToolCalls } from "../plugins/toolSessions/transport";
+import { DesktopToolCalls, NativeToolCatalogLimit } from "../plugins/toolSessions/transport";
 import { compatibilityDeadline, placementDependencies } from "./compatibilityToolCatalog";
 import { normalizeCommittedDocument } from "../documentWorkflow";
 import { assertNormalizedWriteScope, verifyDesktopRequestWrite } from "../plugins/requestWrites/normalizedWrite";
@@ -28,7 +28,6 @@ export const ASSISTANT_DOCUMENT_REPLACED = "Assistant request canceled: the draw
 /** Identity of the document a request started on: `read()` answers nothing once that document is replaced. */
 export interface AssistantDocumentBinding { key: string; read(): ChemDraftDocument | undefined }
 const readComputeSeconds = 120;
-const requestWriteSeconds = 480;
 const assistantToolDeadlineMs = (name: string): number =>
   name === "name_to_structure" || name === "structure_to_name" ? 45_000 : name === "render" ? 60_000 : readComputeSeconds * 1_000;
 type SharedTool = ReturnType<PluginHost["listSharedAssistantTools"]>[number];
@@ -401,7 +400,7 @@ export class AssistantToolsController implements PluginHostAssistant {
           ...[...sharedTools.values()].map(({ tool }) => ({
             name: tool.name,
             deadline: tool.timeoutSeconds && tool.timeoutSeconds > readComputeSeconds ? "requestWrite" as const : "readCompute" as const,
-            ...(tool.timeoutSeconds && tool.timeoutSeconds > requestWriteSeconds ? { timeoutSeconds: tool.timeoutSeconds } : {})
+            ...(tool.timeoutSeconds !== undefined ? { timeoutSeconds: tool.timeoutSeconds } : {})
           }))]
       });
       if (request.ended || !request.context.getDocument()) {
@@ -428,6 +427,10 @@ export class AssistantToolsController implements PluginHostAssistant {
       } else {
         shared.set(name, entry);
       }
+    }
+    for (const name of [...shared.keys()].slice(NativeToolCatalogLimit - reserved.size)) {
+      console.warn(`Shared assistant tool "${name}" was excluded because the MCP catalog is full.`);
+      shared.delete(name);
     }
     return shared;
   }
@@ -576,10 +579,10 @@ export class AssistantToolsController implements PluginHostAssistant {
     let disarming: Promise<void> | undefined;
     const disarm = () => disarming ??= Promise.resolve().then(() => handoff.disarmAssistantToolHandoff({ pluginId, invocationId }));
     const disarmOnAbort = () => { void disarm().catch(() => console.warn(`Shared assistant tool handoff could not be disarmed for "${pluginId}".`)); };
+    signal.addEventListener("abort", disarmOnAbort, { once: true });
     try {
       await handoff.armAssistantToolHandoff({ pluginId, requestId, invocationId });
       check();
-      signal.addEventListener("abort", disarmOnAbort, { once: true });
       return await host.invokeSharedAssistantTool(owner, call, signal, binding, invocationId);
     } finally {
       signal.removeEventListener("abort", disarmOnAbort);

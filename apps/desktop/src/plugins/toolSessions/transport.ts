@@ -1,4 +1,5 @@
 export type ToolDeadlineClass = "readCompute" | "requestWrite" | "render" | "naming";
+export const NativeToolCatalogLimit = 48;
 export interface NativeToolCatalog {
   legacy: boolean;
   tools: { name: string; deadline: ToolDeadlineClass; timeoutSeconds?: number }[];

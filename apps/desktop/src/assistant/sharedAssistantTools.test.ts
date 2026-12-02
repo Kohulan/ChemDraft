@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyPatch, createEmptyDocument, toEngineDocument, type ChemDraftDocument } from "@chemdraft/chem-core";
 import {
-  AssistantCapabilityPermissions, isPluginPermission, parsePluginManifest, runPluginWorker,
-  type PluginAssistantToolHandler, type PluginManifest, type PluginWorkerHandle
+  AssistantCapabilityPermissions, parsePluginManifest, runPluginWorker, SharedAssistantToolPermission,
+  type PluginAssistantToolHandler, type PluginManifest, type PluginPermission, type PluginWorkerHandle,
+  type SharedAssistantToolContribution
 } from "@chemdraft/plugin-api";
 import { PluginHost, type RegisterPluginOptions } from "@chemdraft/plugin-host";
-import { SharedAssistantToolPermission, type SharedAssistantToolContribution } from "../../../../packages/plugin-api/src/sharedAssistantTools";
+import { createTauriAppHandoffTransport } from "../appHandoff/transport";
+import { createPluginRuntime } from "../plugins/createPluginRuntime";
 import { PluginWorkerBridge } from "../plugins/PluginWorkerBridge";
 import { createWorkerRoutedOptions } from "../plugins/registerBundledPlugins";
 import type { NativeToolCatalog } from "../plugins/toolSessions/transport";
@@ -21,7 +23,7 @@ const result = { content: [{ type: "text" as const, text: "Completed" }] };
 const tool = (name: string, timeoutSeconds?: number): SharedAssistantToolContribution =>
   ({ name, description: `Run ${name}.`, inputSchema: { type: "object" }, ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }) });
 
-function setup(handoffArming?: HandoffArming) {
+function setup(handoffArming?: HandoffArming, desktop = false) {
   const fixture = testContext();
   const tabId = fixture.context.tabId;
   const backgroundTab = "other-tab";
@@ -48,17 +50,23 @@ function setup(handoffArming?: HandoffArming) {
     respond: vi.fn(async (_session: string, _id: string, _response: McpBridgeResponse) => {}),
     status: async () => ({ listening: true, sessionCount: listeners.size })
   };
-  const controller = new AssistantToolsController({
+  const provenance = { source: "catalog" as const, repository: "jgassens/ChemDraft-CrystalBuilder-Plugin", checksumVerified: true };
+  const appHandoffProvenance = { forRegistration: () => provenance, forCall: () => provenance };
+  const transport = vi.fn(async (..._args: unknown[]) => ({ status: "sent" }));
+  const runtime = desktop ? createPluginRuntime({
+    getActiveDocument: () => tabs.get(activeTab), getActiveDocumentTab: () => ({ id: activeTab }),
+    getAssistantDocument: port.read, assistantMcpEngine: engine, assistantContext: () => fixture.context,
+    assistantTransactions: () => transactions, appHandoffProvenance
+  }) : undefined;
+  const controller = runtime?.assistant ?? new AssistantToolsController({
     host: (): PluginHost => host, engine, handoffArming, getActiveTabId: () => activeTab,
     getSelectionIds: () => tabs.get(activeTab)!.selection.objectIds,
     readDocument: port.read, runWrite: async apply => apply(),
     transactions: () => transactions, createContext: () => fixture.context
   });
-  const provenance = { source: "catalog" as const, repository: "jgassens/ChemDraft-CrystalBuilder-Plugin", checksumVerified: true };
-  const transport = vi.fn(async (..._args: unknown[]) => ({ status: "sent" }));
-  const host = new PluginHost({
+  const host = runtime?.host ?? new PluginHost({
     assistant: controller, getActiveDocument: () => tabs.get(activeTab),
-    appHandoffTransport: transport, appHandoffProvenance: { forRegistration: () => provenance, forCall: () => provenance }
+    appHandoffTransport: transport, appHandoffProvenance
   });
   host.registerPlugin({ ...requester, version: "1", apiVersion: "^0.1.29", entry: "worker.js",
     permissions: AssistantCapabilityPermissions }, { onAssistantToolCall: async () => result });
@@ -76,7 +84,7 @@ function setup(handoffArming?: HandoffArming) {
     return { requestId, ...await controller.createToolSession(requester, { requestId, extraTools }) };
   };
   const call = (sessionId: string, name: string, input = {}) => bridge(sessionId, "tools/call", { name, arguments: input });
-  return { ...fixture, host, controller, engine, tabs, tabId, backgroundTab, history, bridge, open, call, transport,
+  return { ...fixture, host, runtime, controller, engine, tabs, tabId, backgroundTab, history, bridge, open, call, transport,
     cancel: (sessionId: string, requestId: string) => listeners.get(sessionId)!({ sessionId, requestId, method: "cancel", params: null }),
     activate: (id: string) => { activeTab = id; },
     finish: () => { controller.closeAllForPlugin(requester.id); transactions.dispose(); } };
@@ -85,20 +93,11 @@ function setup(handoffArming?: HandoffArming) {
 function register(
   host: PluginHost, plugin: { id: string; name: string }, assistantTools: SharedAssistantToolContribution[],
   makeOptions: (manifest: PluginManifest) => RegisterPluginOptions,
-  permissions: string[] = [], share = true
+  permissions: PluginPermission[] = []
 ) {
-  const base = { ...plugin, version: "1", apiVersion: "^0.1.29", entry: "worker.js", permissions };
-  const shared = { ...base, permissions: [...permissions, SharedAssistantToolPermission], contributes: { assistantTools } };
-  if (share && isPluginPermission(SharedAssistantToolPermission)) {
-    return host.registerPlugin(shared, makeOptions(parsePluginManifest(shared)));
-  }
-  // Supply the raw contribution through the accessor while this isolated slice awaits the SDK manifest change.
-  const raw = share ? shared : { ...shared, permissions };
-  const attach = (manifest: PluginManifest) => Object.assign(manifest, { permissions: raw.permissions,
-    contributes: { ...manifest.contributes, ...raw.contributes } });
-  const registered = host.registerPlugin(base, makeOptions(attach(parsePluginManifest(base))));
-  attach(registered.manifest);
-  return registered;
+  const manifest = parsePluginManifest({ ...plugin, version: "1", apiVersion: "^0.1.30", entry: "worker.js",
+    permissions: [...permissions, SharedAssistantToolPermission], contributes: { assistantTools } });
+  return host.registerPlugin(manifest, makeOptions(manifest));
 }
 
 function worker(manifest: PluginManifest, handler: PluginAssistantToolHandler) {
@@ -118,7 +117,7 @@ function worker(manifest: PluginManifest, handler: PluginAssistantToolHandler) {
   } });
 }
 
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("shared assistant tools", () => {
   it("lists eligible owners in the session and MCP catalog and refuses every colliding shared name", async () => {
@@ -128,7 +127,9 @@ describe("shared assistant tools", () => {
     try {
       register(s.host, { id: "org.test.first", name: "First" }, ["build_framework", "duplicate", "get_document", "local"].map(name => tool(name)), opts);
       register(s.host, { id: "org.test.second", name: "Second" }, [tool("duplicate")], opts);
-      register(s.host, { id: "org.test.ungranted", name: "Ungranted" }, [tool("ungranted")], opts, [], false);
+      expect(() => s.host.registerPlugin({ id: "org.test.ungranted", name: "Ungranted", version: "1", apiVersion: "^0.1.30",
+        entry: "worker.js", permissions: [], contributes: { assistantTools: [tool("ungranted")] } }, opts()))
+        .toThrow("Shared assistant tools require assistant.tools.share");
       const disabled = register(s.host, { id: "org.test.disabled", name: "Disabled" }, [tool("disabled")], opts);
       s.host.unregisterPlugin(disabled.manifest.id);
       const { sessionId, tools } = await s.open([tool("local")]);
@@ -260,7 +261,7 @@ describe("shared assistant tools", () => {
       const { invocationId } = arming.armAssistantToolHandoff.mock.calls[0]![0];
       expect(arming.armAssistantToolHandoff).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, requestId, invocationId });
       expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledExactlyOnceWith({ pluginId: crystalBuilder.id, invocationId });
-      if (success) expect(s.transport).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, commandId: "build_framework", nonce: invocationId },
+      if (success) expect(s.transport).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, invocationId },
         "sendFile", expect.anything());
     } finally { s.finish(); }
   });
@@ -281,7 +282,7 @@ describe("shared assistant tools", () => {
     } finally { s.finish(); }
   });
 
-  it("disarms when the request ends even while the worker callback remains pending", async () => {
+  it.each(["request end", "MCP cancellation", "owner unload"] as const)("disarms on %s while the worker callback is pending", async reason => {
     const arming = { armAssistantToolHandoff: vi.fn(async () => {}), disarmAssistantToolHandoff: vi.fn(async () => {}) };
     const s = setup(arming);
     let finish!: () => void;
@@ -296,9 +297,96 @@ describe("shared assistant tools", () => {
       const { sessionId, requestId } = await s.open();
       const pending = s.call(sessionId, "build_framework");
       await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
-      await s.controller.endRequest(requester, { requestId });
+      if (reason === "request end") await s.controller.endRequest(requester, { requestId });
+      else if (reason === "MCP cancellation") s.cancel(sessionId, pending.requestId);
+      else s.host.unregisterPlugin(crystalBuilder.id);
       expect(await pending.response()).toMatchObject({ result: { isError: true } });
       expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledOnce();
     } finally { finish?.(); s.finish(); }
+  });
+
+  it("runs the owner's candidates through native confirmation and opens just one output", async () => {
+    const confirm = vi.fn(async () => true);
+    const launchOutput = vi.fn();
+    let live: { pluginId: string; commandId: string; nonce: string } | undefined;
+    let invocationId: string | undefined;
+    let outputAvailable = false;
+    const request = { appId: "app", pipeline: "mofBuild", candidates: ["pcu", "dia"].map(topology => ({
+      parameters: { topology }, inputs: { node: { extension: "xyz" as const, text: "1\nNode\nZn 0 0 0\n" },
+        edge: { extension: "xyz" as const, text: "1\nEdge\nC 0 0 0\n" } }
+    })) };
+    const native = vi.fn(async (command: string, args: Record<string, unknown>) => {
+      if (command === "plugin:app|version") return "1.2.3";
+      if (command === "app_handoff_assistant_invocation") {
+        const action = args.action as Record<string, unknown>;
+        if (action.phase === "arm") {
+          expect(action.pluginId).toBe(crystalBuilder.id);
+          invocationId = action.invocationId as string;
+          live = { pluginId: crystalBuilder.id, commandId: `assistant:${invocationId}`, nonce: "a".repeat(32) };
+          return live;
+        }
+        expect(action).toEqual({ phase: "disarm", invocation: live });
+        live = undefined;
+        return null;
+      }
+      if (command !== "app_handoff_call" || !live) throw "The native handoff invocation ended.";
+      expect(args.invocation).toEqual(live);
+      if (args.method === "runCompanion") {
+        expect(args.request).toEqual(request);
+        const approved = await confirm();
+        if (!approved) return { status: "declined" };
+        outputAvailable = true;
+        return { status: "done", candidates: [{ index: 0, status: "failed", steps: [] }, { index: 1, status: "done", steps: [] }] };
+      }
+      expect(args).toMatchObject({ method: "openCompanionOutput", request: { candidate: 1 } });
+      if (!outputAvailable) throw "There is no confirmed companion output left to open.";
+      outputAvailable = false;
+      launchOutput();
+      return { status: "opened" };
+    });
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: native } });
+    const s = setup(undefined, true);
+    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.30", entry: "worker.js",
+      permissions: [SharedAssistantToolPermission, "apps.handoff", "native.execute"],
+      contributes: { assistantTools: [tool("build_framework", 600)] },
+      companions: [{ id: "mofBuild", tool: { macos: "Contents/MacOS/xtal", windows: "xtal.exe" }, testedVersions: ["1.1.1"],
+        parameters: [{ name: "topology", label: "Topology", pattern: "^[a-z]+$", maxLength: 16 }],
+        steps: [{ id: "preflight", args: ["capabilities", "--json"], timeoutSeconds: 30 },
+          { id: "build", args: ["run", "mof.build", "topology={param.topology}", "node={inputStem.node}", "edge={inputStem.edge}",
+            "bb_dir={inputDir}", "-o", "{outputFile:cif}", "--json"], timeoutSeconds: 120,
+            inputs: [{ name: "node", extension: "xyz" }, { name: "edge", extension: "xyz" }] }] }]
+    });
+    const handler = vi.fn<PluginAssistantToolHandler>(async (context, call) => {
+      expect(context.plugin.id).toBe(crystalBuilder.id);
+      expect(call.name).toBe("build_framework");
+      const apps = context.apps!;
+      const build = await apps.runCompanion(request);
+      expect(build).toMatchObject({ status: "done", candidates: [{ status: "failed" }, { status: "done" }] });
+      expect(await apps.openCompanionOutput!({ candidate: 1 })).toEqual({ status: "opened" });
+      await expect(apps.openCompanionOutput!({ candidate: 1 })).rejects.toThrow("no confirmed companion output left");
+      return result;
+    });
+    const ownerWorker = worker(manifest, handler);
+    try {
+      s.runtime!.registerPlugin(manifest, createWorkerRoutedOptions(manifest, ownerWorker));
+      const { sessionId, requestId, tools } = await s.open();
+      expect(tools).toContain("build_framework");
+      expect(s.engine.open.mock.calls[0]![2].tools).toContainEqual({ name: "build_framework", deadline: "requestWrite", timeoutSeconds: 600 });
+      expect(await s.bridge(sessionId, "tools/list").response()).toMatchObject({ result: { tools: expect.arrayContaining([
+        expect.objectContaining({ name: "build_framework", description: "[Crystal Builder] Run build_framework." })
+      ]) } });
+      expect(await s.call(sessionId, "build_framework").response()).toEqual({ result });
+      expect(handler).toHaveBeenCalledOnce();
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(launchOutput).toHaveBeenCalledOnce();
+      expect(native).toHaveBeenCalledWith("app_handoff_assistant_invocation", { action: {
+        phase: "arm", pluginId: crystalBuilder.id, requestId, invocationId
+      } }, undefined);
+      expect(live).toBeUndefined();
+      const callsAfterDisarm = native.mock.calls.length;
+      await expect(createTauriAppHandoffTransport()({ pluginId: crystalBuilder.id, invocationId: invocationId! },
+        "openCompanionOutput", { candidate: 1 })).rejects.toThrow("no longer armed");
+      expect(native).toHaveBeenCalledTimes(callsAfterDisarm);
+    } finally { ownerWorker.terminate(); s.finish(); }
   });
 });

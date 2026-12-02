@@ -1,6 +1,7 @@
 import { createMassRegistration, massFragmentManifest, massFragmentPluginId } from "@chemdraft/plugin-mass-fragment";
 import {
   PluginApiVersion,
+  readSharedAssistantTools,
   type PluginActiveDocumentChangedHandler,
   type PluginAssistantToolHandler,
   type PluginCommandHandler,
@@ -8,7 +9,7 @@ import {
   type PluginToolHandler,
   type PluginWorkerHandle
 } from "@chemdraft/plugin-api";
-import { readSharedAssistantTools, type RegisterPluginOptions } from "@chemdraft/plugin-host";
+import type { RegisterPluginOptions } from "@chemdraft/plugin-host";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 
 import { detectDesktopShortcutPlatform } from "../keyboardShortcuts";

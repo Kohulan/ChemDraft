@@ -1,17 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   boundedHandoffText, PluginHandoffChooseAppResultSchema, PluginHandoffOpenCompanionOutputResultSchema,
-  PluginHandoffRunCompanionResultSchema, PluginHandoffSendFileResultSchema, PluginHandoffStatusResultSchema,
-  type PluginHandoffOpenCompanionOutputRequest
+  PluginHandoffRunCompanionResultSchema, PluginHandoffSendFileResultSchema, PluginHandoffStatusResultSchema
 } from "@chemdraft/plugin-api";
 import type { PluginAppHandoffTransport } from "@chemdraft/plugin-host";
+import { getAssistantToolHandoffInvocation } from "./assistantInvocation";
 
 const endpointUnavailable = "ChemDraft could not reach the native app handoff endpoint.";
 
 export function createTauriAppHandoffTransport(
   call: typeof invoke<unknown> = invoke
 ): PluginAppHandoffTransport {
-  return async (invocation, method, request) => {
+  return async (relay, method, request) => {
+    const invocation = "invocationId" in relay ? getAssistantToolHandoffInvocation(relay) : relay;
+    if (!invocation) throw new Error("The assistant app handoff invocation is no longer armed.");
     try {
       return await call("app_handoff_call", { invocation, method, request });
     } catch (error) {
@@ -27,8 +29,8 @@ export type AppHandoffTransportStatus =
   | { kind: "refused" | "cancelled"; message: string };
 
 export function appHandoffResultStatus(
-  method: Parameters<PluginAppHandoffTransport>[1] | "openCompanionOutput",
-  request: Parameters<PluginAppHandoffTransport>[2] | PluginHandoffOpenCompanionOutputRequest,
+  method: Parameters<PluginAppHandoffTransport>[1],
+  request: Parameters<PluginAppHandoffTransport>[2],
   reply: unknown
 ): AppHandoffTransportStatus | undefined {
   const problem = (message: string): AppHandoffTransportStatus => ({ kind: "refused", message });

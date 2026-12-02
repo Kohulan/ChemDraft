@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PluginApiVersion, type PluginAppsAPI, type PluginCommandHandler, type PluginCommandInput
 } from "@chemdraft/plugin-api";
-import { PluginHost, type PluginAppHandoffProvenance, type PluginHostOptions } from "./index";
+import { PluginHost, type PluginAppHandoffProvenance, type PluginAppHandoffTransport, type PluginHostOptions } from "./index";
 
 const pluginId = "org.chemdraft.handoff.crystalBuilder";
 const commandId = "plugin.crystalBuilder.buildMof";
@@ -40,7 +40,7 @@ const send = { ...status, fileName: "model", extension: "cif" as const, text: "t
 function setup(options: PluginHostOptions = {}) {
   let installed: PluginAppHandoffProvenance | undefined = official;
   const forCall = vi.fn(() => installed);
-  const transport = vi.fn(async (_invocation: typeof invocation, method: string, _request: unknown): Promise<unknown> => {
+  const transport = vi.fn<PluginAppHandoffTransport>(async (_invocation, method) => {
     if (method === "status") return { available: true };
     if (method === "chooseApp") return { status: "chosen", app: { appId: "opaque", displayName: "Crystal Builder" } };
     if (method === "runCompanion") return { status: "done", steps: [], opened: false };

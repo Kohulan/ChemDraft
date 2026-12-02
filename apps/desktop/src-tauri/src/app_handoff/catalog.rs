@@ -103,6 +103,13 @@ impl Plugin {
                 .any(|menu| menu.command_id == id)
     }
 
+    pub(super) fn shares_assistant_tools(&self) -> bool {
+        self.manifest
+            .permissions
+            .iter()
+            .any(|permission| permission == "assistant.tools.share")
+    }
+
     pub(super) fn pipeline(&self, id: &str) -> Result<Pipeline, String> {
         let mut matches = self
             .manifest

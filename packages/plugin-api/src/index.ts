@@ -6,10 +6,12 @@ import {
   PluginCompanionPipelineSchema as legacyCompanionPipeline,
   PluginCompanionStepSchema as legacyCompanionStep, PluginCompanionRetrySchema,
   PluginHandoffDiagnosticSchema, PluginHandoffRunCompanionResultSchema as legacyCompanionResult,
-  type PluginAppsAPI
+  type PluginAppsAPI as LegacyPluginAppsAPI
 } from "./appHandoff";
+import { SharedAssistantToolContributionSchema, SharedAssistantToolPermission } from "./sharedAssistantTools";
 export { PluginPanelReportLimits, snapshotPanelReport } from "./reportLimits";
 export * from "./appHandoff";
+export * from "./sharedAssistantTools";
 export * from "./chemistry3d";
 export * from "./requestSchemas";
 export * from "./requestCapabilities";
@@ -65,7 +67,8 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  *   confirmation, differing from the first only in atom coordinates and by at most 0.1 Å per atom, tried
  *   only after a completed attempt whose declared report row is a finite number other than the declared
  *   one, with `attempts` and `variant` in the result.
- * 0.1.30 adds declared companion parameters, named XYZ inputs and consented candidate batches.
+ * 0.1.30 adds declared companion parameters, named XYZ inputs and consented candidate batches,
+ *   plus shared assistant tools with the `assistant.tools.share` permission.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -75,7 +78,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * local structure recognition, `^0.1.7` for structure naming, `^0.1.8` for external tools), which this host satisfies and an
  * older one correctly does not.
  */
-export const PluginApiVersion = "0.1.29" as const;
+export const PluginApiVersion = "0.1.30" as const;
 
 // The public manifest extends the original handoff grammar. The native host compiles the
 // declarations and re-checks every request against the installed manifest before showing consent.
@@ -231,12 +234,14 @@ export type PluginHandoffRunCompanionResult = z.infer<typeof PluginHandoffRunCom
 export type PluginHandoffOpenCompanionOutputRequest = z.infer<typeof PluginHandoffOpenCompanionOutputRequestSchema>;
 export type PluginHandoffOpenCompanionOutputResult = z.infer<typeof PluginHandoffOpenCompanionOutputResultSchema>;
 
-export interface PluginCompanionAppsAPI extends Omit<PluginAppsAPI, "runCompanion"> {
+export interface PluginCompanionAppsAPI extends Omit<LegacyPluginAppsAPI, "runCompanion"> {
   runCompanion(request: PluginHandoffCompanionBuildRequest & { candidates?: undefined }):
     Promise<z.infer<typeof legacyCompanionResult>>;
   runCompanion(request: PluginHandoffCompanionBuildRequest): Promise<PluginHandoffRunCompanionResult>;
   openCompanionOutput?(request: PluginHandoffOpenCompanionOutputRequest): Promise<PluginHandoffOpenCompanionOutputResult>;
 }
+
+export type PluginAppsAPI = PluginCompanionAppsAPI;
 
 export const PluginAppHandoffSchemas = {
   ...legacyHandoffSchemas,
@@ -269,6 +274,7 @@ export const pluginPermissions = [
   "network.fetch",
   "native.execute",
   "assistant.run",
+  SharedAssistantToolPermission,
   "apps.handoff",
   "plugin.storage"
 ] as const;
@@ -283,6 +289,7 @@ export const dangerousPluginPermissions = [
   "document.write",
   "image.read",
   "assistant.run",
+  SharedAssistantToolPermission,
   "apps.handoff"
 ] as const satisfies readonly PluginPermission[];
 
@@ -546,7 +553,8 @@ export const PluginContributionsSchema = z
     exporters: z.array(PluginFormatContributionSchema).default([]),
     analyzers: z.array(PluginAnalyzerContributionSchema).default([]),
     transformers: z.array(PluginTransformerContributionSchema).default([]),
-    recognizers: z.array(PluginRecognizerContributionSchema).default([])
+    recognizers: z.array(PluginRecognizerContributionSchema).default([]),
+    assistantTools: z.array(SharedAssistantToolContributionSchema).max(8).optional()
   })
   .strict()
   .default({});
@@ -578,6 +586,13 @@ export const PluginManifestSchema = z
         code: z.ZodIssueCode.custom,
         path: ["permissions"],
         message: `Plugin "${manifest.id}" declares "assistant.run" without "native.execute". External tools spawn processes; declare both permissions.`
+      });
+    }
+    if (manifest.contributes.assistantTools !== undefined && !declaredPermissions.has(SharedAssistantToolPermission)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["permissions"],
+        message: `Shared assistant tools require ${SharedAssistantToolPermission}.`
       });
     }
     if (declaredPermissions.has("apps.handoff") && !declaredPermissions.has("native.execute")) {
@@ -2066,8 +2081,8 @@ export interface PluginCommandContext {
   recognition?: PluginRecognitionAPI;
   /** Present only when the plugin declares both "assistant.run" and "native.execute". */
   tools?: PluginToolsAPI;
-  /** Present only for Worker commands when the plugin declares both "apps.handoff" and "native.execute". */
-  apps?: PluginCompanionAppsAPI;
+  /** Requires "apps.handoff" and "native.execute" and an armed native menu or shared tool invocation. */
+  apps?: PluginAppsAPI;
   assistant?: PluginAssistantAPI;
   /** Request lifecycle and page-space decisions (API 0.1.26). */
   requests?: PluginRequestsAPI;

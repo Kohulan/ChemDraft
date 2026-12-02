@@ -1961,7 +1961,7 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
 
-const CURRENT_BUILD_STAMP = "12.02.20.00-opus";
+const CURRENT_BUILD_STAMP = "12.02.20.01-codex";
 
 /** A connection-point mark's history entry and the native part selections on either side of it. */
 interface ConnectionPointMarkHistory {

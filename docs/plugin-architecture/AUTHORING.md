@@ -141,7 +141,7 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.29`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.30`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -183,6 +183,7 @@ it declares.
 | API version | Additive capability | Permission |
 | --- | --- | --- |
 | 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
+| 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
 | 0.1.28 | App handoff and companion pipelines, warnings and success status; host identity; selection connection points and atom IDs; handoff chemistry graphs, graph input to `embed3d`, and connection point writes | `apps.handoff` and `native.execute` for handoff; `selection.read` and `chemistry.compute` for handoff chemistry; `document.write` for connection point writes |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
 | 0.1.26 | Request lifecycle, pinned document reads and patches, session-local tools, chemistry and depiction, and document-change notifications | Existing permissions, listed below |
@@ -314,7 +315,13 @@ as success.
 
 ### 0.1.30
 
-Declare `apiVersion: "^0.1.30"` and both handoff permissions to use these additions. A pipeline can
+Declare `apiVersion: "^0.1.30"`, `assistant.tools.share`, and `contributes.assistantTools` to make
+up to eight tools available to other plugins' assistant MCP sessions. Register `onAssistantToolCall`
+in your Worker to handle them. The session catalog accommodates up to 48 tools including host and
+session-local tools. Each shared tool can set `timeoutSeconds` between 1 and 600, with a default of
+120. See [Shared assistant tools](shared-assistant-tools.md) for the manifest and handler contract.
+
+Declare `apiVersion: "^0.1.30"` and both handoff permissions to use the companion additions. A pipeline can
 declare up to eight `parameters` alongside `combinations` or by themselves. Each parameter has `name`,
 `label`, `pattern`, and `maxLength`. Use a lowercase ASCII letter followed by at most 31 ASCII letters
 or digits for the name. Labels are plain text
@@ -367,8 +374,8 @@ if (result.status === "done" && "candidates" in result) {
 
 A shared assistant tool can use this capability when ChemDraft routes the call to its owning
 plugin and that plugin declares both handoff permissions. The relay is scoped to the individual
-invocation and ends when the call or its assistant request ends, when the document window closes
-or reloads, or after ten minutes. Stored consent never bypasses the native confirmation for a
+invocation and ends on completion, cancellation, owner unload, request end, document window closure
+or reload, or after ten minutes. Stored consent never bypasses the native confirmation for a
 send or build from a shared assistant tool.
 
 ### Bounded companion retry

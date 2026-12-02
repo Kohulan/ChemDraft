@@ -30,9 +30,10 @@ defaults to 120 seconds. The deadline covers Worker startup, native handoff armi
 handler. Check the handler's abort signal during work and release resources when it aborts.
 
 The session catalog uses the contributed name and prefixes its description with the owner's
-display name in square brackets. Host and session-local names take precedence. All shared tools
-with a colliding name are omitted and ChemDraft logs a warning. Reopen a session to pick up
-new registrations. Disabling, uninstalling, or replacing the owner revokes its existing entries.
+display name in square brackets. Host and session-local tools take precedence for names and
+for the catalog's 48 slots. ChemDraft logs a warning when it omits shared tools due to a name
+collision or lack of space. Reopen a session to pick up new registrations. Disabling, uninstalling,
+or replacing the owner revokes its existing entries and cancels its active calls.
 
 The handler receives `(context, { sessionId, name, input }, signal)` in the owner's Worker. Its
 capabilities use the owner's declared permissions. Document and selection reads follow the
@@ -45,17 +46,3 @@ An owner that declares `apps.handoff` and `native.execute` needs a host-authoriz
 the shared invocation. App handoff provenance checks still apply, and each send or companion run
 requires a native confirmation. Ending the request, cancelling the call or reaching its deadline
 cancels its Worker capabilities and disarms the relay.
-
-### Integration
-
-- Add the contribution schema and share permission to the SDK manifest. For handoff, the
-  `invokeAssistantTool` Worker frame's host-only `assistantHandoff: true` flag enables the `apps`
-  stub for that invocation. Keep ordinary assistant tools and public request tools gated.
-- Wire the native armer into `createPluginRuntime`. The existing handoff transport receives
-  `{ pluginId, commandId: toolName, nonce: invocationId }` from the host's capability closure.
-  Authenticate against the assistant arm for that plugin and invocation ID. The Worker correlates
-  by its existing command request ID, so the native token stays in the host.
-- The native MCP catalog currently accepts up to 32 tools and a deadline class of up to 480
-  seconds. Allow larger shared catalogs within the installed-plugin limits and accept the optional
-  `timeoutSeconds` override on entries that require 481–600 seconds. The desktop controller enforces
-  the declared deadline for every shared invocation.
