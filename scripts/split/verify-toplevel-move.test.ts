@@ -338,6 +338,117 @@ describe("verify-toplevel-move: checks beyond the 34 kinds", () => {
   });
 });
 
+describe("verify-toplevel-move: generator marker and import pruning", () => {
+  const marker = '// Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".';
+  const leafFile = `${SPLIT_DIR}/leaf.ts`;
+  const readerFile = `${SPLIT_DIR}/reader.ts`;
+  const leafImport = 'import { leaf } from "./documentWindow/leaf";';
+  const readerImport = 'import { readLeaf } from "./documentWindow/reader";';
+  const leaf = "export const leaf = 1;";
+  const effect = 'export const leaf = console.log("leaf");';
+  const readLeaf = "export function readLeaf() { return leaf; }";
+  const leafExport = "export { leaf };";
+  const component = "export function MainWindow() { return null; }";
+  const main = (...blocks: string[]): Tree => new Map([[MAIN, join(...blocks, component)]]);
+  const marked = () => withFile(main(leafImport, `${marker}\n${leafExport}`), leafFile, join(leaf));
+
+  it("accepts the exact marker between imports and generated re-exports", () => {
+    expect(verify(main(leaf), marked()).errors).toEqual([]);
+    expect(verify(marked(), marked()).errors).toEqual([]);
+  });
+
+  it.each([
+    ["different text", () => edit(marked(), MAIN, marker, marker.replace("Moved", "Split"))],
+    ["a second marker", () => edit(marked(), MAIN, leafExport, `${leafExport}\n\n${marker}`)],
+    ["a marker after the export list", () => swap(marked(), MAIN, marker, leafExport)]
+  ])("rejects %s", (_, head) => {
+    expect(verify(main(leaf), head()).errors).not.toEqual([]);
+  });
+
+  it("rejects adding the marker before an ordinary export list", () => {
+    const imported = 'import { memo } from "react";';
+    const reexport = "export { memo };";
+    const base = main(imported, reexport);
+    expect(verify(base, edit(base, MAIN, reexport, `${marker}\n${reexport}`)).errors)
+      .toContain(`${MAIN}: comments outside declarations changed`);
+  });
+
+  const mixedImport = 'import { leaf, spare, type LeafOptions } from "./documentWindow/leaf";';
+  const mixed = () => withFile(main(mixedImport, leafExport), leafFile,
+    join(leaf, "export const spare = 2;", "export type LeafOptions = string;", "export const extra = 3;"));
+
+  it("accepts pruning unused bindings from an earlier split import", () => {
+    const base = mixed();
+    expect(verify(base, edit(base, MAIN, mixedImport, leafImport)).errors).toEqual([]);
+  });
+
+  it("rejects pruning a binding still used in MainWindow", () => {
+    const base = edit(mixed(), MAIN, "return null", "return spare");
+    const head = edit(base, MAIN, "leaf, spare, type LeafOptions", "leaf, type LeafOptions");
+    expect(verify(base, head).errors.join("\n")).toContain('binding changed in value:MainWindow: "spare"');
+  });
+
+  it("rejects pruning a binding still used as a type in MainWindow", () => {
+    const base = edit(mixed(), MAIN, leafExport, `${leafExport}\n\ntype Options = LeafOptions;`);
+    expect(verify(base, edit(base, MAIN, ", type LeafOptions", "")).errors.join("\n"))
+      .toContain('binding changed in type:Options: "LeafOptions"');
+  });
+
+  it.each([
+    ["adding a binding", mixedImport.replace("leaf, spare", "leaf, spare, extra")],
+    ["reordering bindings", mixedImport.replace("leaf, spare", "spare, leaf")],
+    ["renaming a binding while pruning", mixedImport.replace("leaf, spare, type LeafOptions", "leaf, spare as unused")],
+    ["changing the specifier while pruning", leafImport.replace("/leaf", "/leaf.js")]
+  ])("rejects %s in an earlier split import", (_, replacement) => {
+    const base = mixed();
+    expect(verify(base, edit(base, MAIN, mixedImport, replacement)).errors)
+      .toContain(`existing split imports of ${MAIN} changed`);
+  });
+
+  it("rejects leaving an empty split import", () => {
+    const base = withFile(main(leafImport), leafFile, join(leaf));
+    const head = edit(base, MAIN, "{ leaf }", "{}");
+    expect(verify(base, head).errors.join("\n")).toContain("empty named import");
+  });
+
+  it("rejects swapping an earlier split import with a pruned one", () => {
+    const base = withFile(edit(mixed(), MAIN, mixedImport, `${mixedImport}\n${readerImport}`),
+      readerFile, join("export function readLeaf() { return 0; }"));
+    const head = swap(edit(base, MAIN, mixedImport, leafImport), MAIN, leafImport, readerImport);
+    expect(verify(base, head).errors).toContain(`existing split imports of ${MAIN} changed`);
+  });
+
+  it("rejects deleting an empty import of an effectful module that is unreachable", () => {
+    const base = withFile(main(leafImport), leafFile, join(effect));
+    const head = withFile(main(), leafFile, join(effect));
+    expect(verify(base, head).errors.join("\n")).toContain("leaves an effectful module unreachable");
+  });
+
+  it("accepts deleting an empty import of a pure module", () => {
+    const base = withFile(main(leafImport), leafFile, join(leaf));
+    const head = withFile(main(), leafFile, join(leaf));
+    expect(verify(base, head).errors).toEqual([]);
+  });
+
+  it("accepts deleting an empty import when a transitive import preserves the module's effects", () => {
+    const base = withFile(main(leafImport, readLeaf), leafFile, join(effect));
+    const head = withFile(withFile(main(readerImport, "export { readLeaf };"), leafFile, join(effect)),
+      readerFile, join(leafImport.replace("./documentWindow/leaf", "./leaf"), readLeaf));
+    expect(verify(base, head).errors).toEqual([]);
+  });
+
+  it("rejects deleting an empty import when the transitive path runs its effects out of order", () => {
+    const otherFile = `${SPLIT_DIR}/other.ts`;
+    const otherImport = 'import { other } from "./documentWindow/other";';
+    const other = 'export const other = console.log("other");';
+    const base = withFile(withFile(main(leafImport, otherImport, readLeaf, "export { other };"),
+      leafFile, join(effect)), otherFile, join(other));
+    const head = withFile(withFile(base, MAIN, join(otherImport, readerImport, "export { other, readLeaf };", component)),
+      readerFile, join(leafImport.replace("./documentWindow/leaf", "./leaf"), readLeaf));
+    expect(verify(base, head).errors).toEqual(["module evaluation order changed: was value:leaf, is value:other"]);
+  });
+});
+
 describe("verify-toplevel-move: round-two and round-three regressions", () => {
   const LEAF = `${SPLIT_DIR}/leaf.ts`;
   const LEAF_IMPORT = 'import { leaf } from "./documentWindow/leaf";';

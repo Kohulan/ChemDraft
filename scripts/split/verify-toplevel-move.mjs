@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Proves that a change only MOVED top-level declarations out of apps/desktop/src/MainWindow.tsx into
 // apps/desktop/src/documentWindow/: declarations and comments are conserved, bindings and module
-// evaluation order stay the same, MainWindow.tsx keeps its imports and export surface, files that
+// evaluation order stay the same, MainWindow.tsx keeps its older imports and export surface, files that
 // already existed are untouched, and nothing in the split folder imports MainWindow.tsx.
 // Needs only node and the repository's `typescript` package. It shares no code with
 // the generator that produces the moves (scripts/split/move-toplevel.mjs): the two meet only in the
@@ -591,7 +591,7 @@ function exportSurface(side, inv, report) {
 // Comments
 
 /** Every comment range of a file that starts before `limit`, in order. */
-function commentsBefore(ts, sf, limit) {
+function commentRangesBefore(ts, sf, limit) {
   const ranges = new Map();
   const add = list => { for (const r of list ?? []) if (r.pos < limit) ranges.set(r.pos, r); };
   const text = sf.text;
@@ -607,13 +607,32 @@ function commentsBefore(ts, sf, limit) {
     for (const child of node.getChildren(sf)) visit(child);
   };
   visit(sf);
-  return [...ranges.values()].sort((a, b) => a.pos - b.pos).map(r => text.slice(r.pos, r.end));
+  return [...ranges.values()].sort((a, b) => a.pos - b.pos);
 }
 
+const commentsBefore = (ts, sf, limit) => commentRangesBefore(ts, sf, limit).map(r => sf.text.slice(r.pos, r.end));
 const lastImportEnd = (ts, sf) => sf.statements.filter(ts.isImportDeclaration).reduce((end, st) => Math.max(end, st.end), -1);
+const REEXPORT_MARKER = '// Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".';
+
+/** The marker is a standalone line between the last import and the first generated re-export. */
+function reexportMarker(ts, sf, inv, fail) {
+  if (!sf.text.includes(REEXPORT_MARKER)) return undefined;
+  const markers = commentRangesBefore(ts, sf, sf.text.length).filter(r => sf.text.slice(r.pos, r.end) === REEXPORT_MARKER);
+  if (!markers.length) return undefined;
+  const end = lastImportEnd(ts, sf);
+  const list = sf.statements.find(st => st.end > end);
+  const splitLocals = new Set(inv.imports.get(MAIN).filter(b => b.statement.request.split).map(b => b.local));
+  if (markers.length === 1 && end >= 0 && list && isNamedExportList(ts, list) && list.exportClause.elements.length &&
+      list.exportClause.elements.every(e => splitLocals.has((e.propertyName ?? e.name).text)) &&
+      sf.text.slice(end, list.getStart(sf)).replace(/\r\n/g, "\n") === `\n\n${REEXPORT_MARKER}\n`) {
+    return markers[0].pos;
+  }
+  fail(`${MAIN}: re-export marker must appear once, directly before the generated re-exports after the imports`);
+  return undefined;
+}
 
 /** Comments outside the text and the attached trivia of the declarations already compared. */
-function otherComments(ts, sf, inv) {
+function otherComments(ts, sf, inv, addedMarker) {
   const covered = new Set();
   const comments = new Map();
   const add = range => comments.set(range.pos, sf.text.slice(range.pos, range.end));
@@ -637,7 +656,57 @@ function otherComments(ts, sf, inv) {
     end = st.end;
   }
   scan(end, sf.text.length);
-  return [...comments].filter(([pos]) => !covered.has(pos)).map(([, text]) => text);
+  return [...comments].filter(([pos]) => pos !== addedMarker && !covered.has(pos)).map(([, text]) => text);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pruning earlier split imports
+
+function keepsSplitImport(ts, was, now) {
+  if (was.request.identity !== now.request.identity) return false;
+  if (was.node.getText() === now.node.getText()) return true;
+  if (!now.bindings.length || now.bindings.length >= was.bindings.length) return false;
+  const envelope = ({ node }) => {
+    const named = node.importClause?.namedBindings;
+    if (!named || !ts.isNamedImports(named) || node.importClause.name) return [];
+    const sf = node.getSourceFile();
+    return [sf.text.slice(node.getStart(sf), named.getStart(sf)), sf.text.slice(named.end, node.end)];
+  };
+  const before = envelope(was), after = envelope(now);
+  if (!before.length || !sameSequence(before, after)) return false;
+  let next = 0;
+  for (const binding of was.bindings) {
+    if (binding.node.getText() === now.bindings[next]?.node.getText()) next++;
+  }
+  return next === now.bindings.length;
+}
+
+function removedSplitImports(ts, base, head, fail) {
+  const splitImports = inv => inv.importStatements.get(MAIN).filter(s => s.request.split);
+  const before = splitImports(base);
+  const byLocal = new Map(before.flatMap((s, i) => s.bindings.map(b => [b.local, i])));
+  const kept = new Set(), addedTargets = new Set();
+  let last = -1;
+  for (const now of splitImports(head)) {
+    const index = now.bindings.map(b => byLocal.get(b.local)).find(i => i !== undefined);
+    if (index === undefined) {
+      addedTargets.add(now.request.identity);
+      continue;
+    }
+    if (index <= last || !keepsSplitImport(ts, before[index], now)) {
+      fail(`existing split imports of ${MAIN} changed`);
+      return [];
+    }
+    kept.add(index);
+    last = index;
+  }
+  // A replacement from the same module cannot count as deleting an entire statement.
+  const removed = before.filter((_, i) => !kept.has(i));
+  if (removed.some(s => !s.bindings.length || addedTargets.has(s.request.identity))) {
+    fail(`existing split imports of ${MAIN} changed`);
+    return [];
+  }
+  return removed;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -783,7 +852,13 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   for (const [file, sf] of head.sources) {
     if (file !== MAIN && base.sources.has(file)) continue;
     const was = base.sources.get(file);
-    if (!sameSequence(was ? otherComments(ts, was, b) : [], otherComments(ts, sf, h))) {
+    let addedMarker;
+    if (file === MAIN) {
+      const before = reexportMarker(ts, was, b, fail);
+      const after = reexportMarker(ts, sf, h, fail);
+      if (before === undefined) addedMarker = after;
+    }
+    if (!sameSequence(was ? otherComments(ts, was, b) : [], otherComments(ts, sf, h, addedMarker))) {
       fail(`${file}: comments outside declarations changed`);
     }
   }
@@ -865,12 +940,8 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
       fail(`older imports of ${MAIN} changed: statement ${at + 1} was ${JSON.stringify(firstLine(was[at] ?? "(none)"))}, is ${JSON.stringify(firstLine(now[at] ?? "(none)"))}`);
     }
   }
-  const splitImports = inv => inv.importStatements.get(MAIN).filter(s => s.request.split)
-    .map(s => JSON.stringify([s.node.getText(), s.request.identity]));
-  const oldSplit = splitImports(b);
-  let next = 0;
-  for (const text of splitImports(h)) if (text === oldSplit[next]) next++;
-  if (next !== oldSplit.length) fail(`existing split imports of ${MAIN} changed`);
+  // The binding and export proofs also cover uses of pruned imports that remain in MainWindow.tsx.
+  const removedImports = removedSplitImports(ts, b, h, fail);
 
   let seenSplit = false;
   for (const statement of h.importStatements.get(MAIN)) {
@@ -944,6 +1015,15 @@ export function verifyCorpora(baseFiles, headFiles, options = {}) {
   const usedBefore = valueImports(base, b), usedAfter = valueImports(head, h);
   const evalBefore = evaluationOrder(base, b, usedBefore);
   const evalAfter = evaluationOrder(head, h, usedAfter);
+  for (const { specifier, request } of removedImports) {
+    const source = head.sources.get(request.resolved);
+    if (!source || request.postfix) {
+      fail(`existing split imports of ${MAIN} changed: "${specifier}" does not name a split source`);
+    } else if (!evalAfter.dependencies.has(request.resolved) &&
+        source.statements.some(st => !ts.isImportDeclaration(st) && hasExecution(ts, st))) {
+      fail(`${MAIN}: removed split import "${specifier}" leaves an effectful module unreachable`);
+    }
+  }
   for (const { key, to } of moved) {
     if (hasExecution(ts, h.decls.get(key).node) && !evalAfter.dependencies.has(to)) {
       fail(`effectful declaration is unreachable from ${MAIN}: ${key} (${to})`);
