@@ -422,6 +422,119 @@ describe("verify-toplevel-move: converting an older named import to a side-effec
   });
 });
 
+describe("verify-toplevel-move: converting an older default import to a side-effect import", () => {
+  const leafFile = `${SPLIT_DIR}/leaf.ts`;
+  const bare = "import './x';";
+  const defaultImport = "import X from './x';";
+  const combined = "import X, { named, type Options } from './x';";
+  const setup = 'import "./setup";';
+  const component = "export function MainWindow() { return leaf; }";
+  const olderImportsChanged = `older imports of ${MAIN} changed`;
+  const trees = (from: string, leaf: string, retained = component): [Tree, Tree] => [
+    new Map([[MAIN, join(`${from}\n${setup}`, leaf, retained)]]),
+    new Map([
+      [MAIN, join(`${bare}\n${setup}\nimport { leaf } from "./documentWindow/leaf";`, retained, "export { leaf };")],
+      [leafFile, join(from.replace("./x", "../x"), leaf)]
+    ])
+  ];
+
+  it.each([
+    [defaultImport, "export function leaf() { return X; }"],
+    [combined, "export function leaf(options: Options) { return X(named, options); }"]
+  ])("accepts %s when all its value uses move", (from, leaf) => {
+    expect(verify(...trees(from, leaf)).errors).toEqual([]);
+  });
+
+  it.each([
+    ["a namespace import", "import * as X from './x';", "return X;"],
+    ["a default with a namespace import", "import X, * as ns from './x';", "return [X, ns];"],
+    ["a type-only default", "import type X from './x';", "return null as X;"],
+    ["a default used only as a type", defaultImport, "return null as X;"],
+    ["a default with an unused named value binding", combined, "return X;"],
+    ["a named binding with an unused default", combined, "return named;"]
+  ])("rejects converting %s", (_, from, body) => {
+    expect(verify(...trees(from, `export function leaf() { ${body} }`)).errors.join("\n"))
+      .toContain(olderImportsChanged);
+  });
+
+  it("rejects converting a combined import when one value binding still has a use", () => {
+    const result = verify(...trees(combined, "export function leaf() { return X(named); }",
+      "export function MainWindow() { return [leaf, named]; }"));
+    expect(result.errors.join("\n")).toContain('binding changed in value:MainWindow: "named"');
+  });
+
+  it("rejects changing the quotes or position of the replacement", () => {
+    const [base, head] = trees(defaultImport, "export function leaf() { return X; }");
+    expect(verify(base, edit(head, MAIN, bare, 'import "./x";')).errors.join("\n")).toContain(olderImportsChanged);
+    expect(verify(base, swap(head, MAIN, bare, setup)).errors.join("\n")).toContain(olderImportsChanged);
+  });
+});
+
+describe("verify-toplevel-move: type-only references do not load imports", () => {
+  const leafFile = `${SPLIT_DIR}/leaf.ts`;
+  const component = "export function MainWindow() { return leaf; }";
+
+  describe.each(['import { X } from "./x";', 'import X from "./x";'])("%s", older => {
+    it.each([
+      "interface R { [X]: string }",
+      "interface R { [X](): string }",
+      "type R = { [X]: string }",
+      "type R = typeof X",
+      "interface R extends X {}",
+      "class R implements X {}",
+      "abstract class R { abstract [X](): string }",
+      "class R { declare [X]: string }",
+      "const r = (null as X) satisfies X;",
+      "const r = Promise.resolve<X>(value);"
+    ])("rejects a bare replacement when the only reference is in %s", typeUse => {
+      const leaf = `export function leaf() { ${typeUse}; }`;
+      const base = new Map([[MAIN, join(older, leaf, component)]]);
+      const head = new Map([
+        [MAIN, join('import "./x";\nimport { leaf } from "./documentWindow/leaf";', component, "export { leaf };")],
+        [leafFile, join(older.replace("./x", "../x"), leaf)]
+      ]);
+      expect(verify(base, head).errors.join("\n")).toContain(`older imports of ${MAIN} changed`);
+    });
+  });
+
+  it.each(["class R extends X {}", "class R { [X]() {} }", "const r = { [X]: 1 };"])(
+    "still counts a runtime computed name or heritage expression in %s", valueUse => {
+      const leaf = `export function leaf() { ${valueUse}; }`;
+      const base = new Map([[MAIN, join('import { X } from "./x";', leaf, component)]]);
+      const head = new Map([
+        [MAIN, join('import "./x";\nimport { leaf } from "./documentWindow/leaf";', component, "export { leaf };")],
+        [leafFile, join('import { X } from "../x";', leaf)]
+      ]);
+      expect(verify(base, head).errors).toEqual([]);
+    }
+  );
+});
+
+describe("verify-toplevel-move: outside import attributes", () => {
+  const leafFile = `${SPLIT_DIR}/leaf.ts`;
+  const leaf = "export function leaf() { return data; }";
+  const component = "export function MainWindow() { return leaf; }";
+  const move = (before: string, after: string) => verify(
+    new Map([[MAIN, join(`import data from "./x.json"${before};`, leaf, component)]]),
+    new Map([
+      [MAIN, join(`import data from "./x.json"${before};\nimport { leaf } from "./documentWindow/leaf";`, component, "export { leaf };")],
+      [leafFile, join(`import data from "../x.json"${after};`, leaf)]
+    ])
+  );
+  const withJson = ' with { type: "json" }';
+  const assertJson = ' assert { type: "json" }';
+
+  it.each([withJson, assertJson])("accepts exactly preserved attributes %s", attributes => {
+    expect(move(attributes, attributes).errors).toEqual([]);
+  });
+
+  it.each([["", withJson], [withJson, ""], [withJson, ' with { type: "css" }'], [assertJson, withJson]])(
+    "rejects changing import attributes from %j to %j", (before, after) => {
+      expect(move(before, after).errors).toContain(`${leafFile}: import attributes changed for data from apps/desktop/src/x.json`);
+    }
+  );
+});
+
 describe("verify-toplevel-move: generator marker and import pruning", () => {
   const marker = '// Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".';
   const leafFile = `${SPLIT_DIR}/leaf.ts`;
@@ -701,7 +814,8 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
     ["a template substitution", "`value: ${1}`"],
     ["a tagged template", "String.raw`value`"],
     ["a nested read inside a type assertion", "([{ value: source }] as const) satisfies object"],
-    ["a computed key", '{ ["value"]: 1 }'],
+    ["a computed key", "{ [fn()]: 1 }"],
+    ["a computed member-read key", "{ [obj.x]: 1 }"],
     ["a getter", "{ get value() { return 1; } }"],
     ["a setter", "{ set value(next: number) {} }"],
     ["a class expression", "class {}"],
@@ -763,6 +877,132 @@ describe("verify-toplevel-move: round-two and round-three regressions", () => {
         `${MAIN}: duplicate import of "leaf" from ${LEAF} (as "leaf2")`
       ]);
     }
+  });
+});
+
+describe("verify-toplevel-move: pinned initializers", () => {
+  const cache = "new WeakMap<MoleculeObject, Spin3dStereoReference>()";
+  const move = (name: string, initializer: string) => {
+    const first = 'const first = console.log("first");';
+    const declaration = `const ${name} = ${initializer};`;
+    const component = `export function MainWindow() { return ${name}; }`;
+    return verify(new Map([[MAIN, join(first, declaration, component)]]), new Map([
+      [MAIN, join(`import { ${name} } from "./documentWindow/leaf";`, first, component)],
+      [`${SPLIT_DIR}/leaf.ts`, join(exported(declaration))]
+    ]));
+  };
+
+  it("permits the pinned name and exact initializer", () => {
+    expect(move("spin3dStereoReferences", cache).errors).toEqual([]);
+  });
+
+  it.each([["spin3dStereoReferences", cache.replace("()", "( )")], ["otherCache", cache]])(
+    "counts %s = %s as an effect", (name, initializer) => {
+      expect(move(name, initializer).errors).toContain(`module evaluation order changed: was value:first, is value:${name}`);
+    }
+  );
+});
+
+describe("verify-toplevel-move: input tripwires", () => {
+  const component = "export function MainWindow() { return null; }";
+  const hint = 'const exportDialogHintStyle = { color: "black" };';
+  const button = 'const exportDialogButtonStyle = { padding: 0 };';
+  const styles = [hint, button, `const styles = { ...exportDialogHintStyle, ...(exportDialogButtonStyle) };`];
+  const memo = [
+    'import { memo, lazy as load } from "react";',
+    "const PageSvgSurface = memo(PageSvgSurfaceContent);",
+    "function PageSvgSurfaceContent() { return null; }",
+    "const DocumentObjectView = memo(DocumentObjectViewContent);",
+    "function DocumentObjectViewContent() { return null; }"
+  ];
+
+  it.each([
+    ["eval", ['function probe() { return [(0, eval)(""), eval?.(""), obj.eval("")]; }']],
+    ["JSX pragma", ['const source = "/* @jsx makeElement */";', 'const code = `// @jsxImportSource source`;',
+      'const text = <span>/* @jsx text */</span>;']],
+    ["collection names", ['function probe() { new Map(); obj.Map = Set; }']],
+    ["spread sources", [...styles, 'function probe(exportDialogHintStyle: object) { return exportDialogHintStyle; }']],
+    ["host element styles", [...styles, "function probe() { return <p style={exportDialogHintStyle}><button style={exportDialogButtonStyle} /></p>; }"]],
+    ["React bindings", [...memo, 'function probe(memo: () => void) { memo = noop; return PageSvgSurfaceContent; }']]
+  ])("accepts allowed syntax around %s", (_, source) => {
+    const tree = new Map([[MAIN, join(...source, component)]]);
+    expect(verify(tree, tree).errors).toEqual([]);
+  });
+
+  it("accepts all three pinned writes in anonymous callbacks within MainWindow", () => {
+    const tree = new Map([[MAIN, join(`export function MainWindow() {
+      useEffect(() => { window.document.title = title; });
+      useEffect(() => { window[AGENT_BRIDGE_GLOBAL_NAME] = installedBridge; });
+      useEffect(() => () => { delete window[AGENT_BRIDGE_GLOBAL_NAME]; });
+      return null;
+    }`)]]);
+    expect(verify(tree, tree).errors).toEqual([]);
+  });
+
+  it.each([
+    ["base", MAIN, [], 'function probe() { (eval)("x"); }', "direct eval call"],
+    ["head", GLYPHS, [], "function probe() { /* @jsx factory */ }", "JSX pragma @jsx"],
+    ["base", MAIN, [], "/** @jsxFrag Fragment */", "JSX pragma @jsxFrag"],
+    ["head", MAIN, [], "// @jsxImportSource other", "JSX pragma @jsxImportSource"],
+    ["head", GLYPHS, [], "function probe() { ({ Map } = other); }", "write to collection name Map"],
+    ["base", MAIN, [], "function probe() { WeakMap++; }", "write to collection name WeakMap"],
+    ["head", MAIN, [], "function probe() { WeakSet ||= other; }", "write to collection name WeakSet"],
+    ["head", MAIN, [], "function probe() { for (Set of collection) {} }", "write to collection name Set"],
+    ["head", MAIN, [], 'function probe() { delete globalThis["value"]; }', "write to a member of globalThis"],
+    ["head", MAIN, [], "function probe() { [window.value] = other; }", "write to a member of window"],
+    ["head", MAIN, [], "function probe() { window.document.title = title; }", "write to a member of window"],
+    ["head", MAIN, [], 'function MainWindow() { window.document.title = "other"; }', "write to a member of window"],
+    ["head", MAIN, [], "function probe() { delete window[AGENT_BRIDGE_GLOBAL_NAME]; }", "write to a member of window"],
+    ["head", MAIN, [], 'function MainWindow() { delete window["other"]; }', "write to a member of window"],
+    ["head", MAIN, [], "function probe() { (++self.value); }", "write to a member of self"],
+    ["head", MAIN, [], "function probe() { global.value ??= other; }", "write to a member of global"],
+    ["head", MAIN, [], 'enum E { "Map" }', "enum member named Map"],
+    ["head", MAIN, [], "namespace N { export const { Set } = values; }", "namespace member named Set"],
+    ["head", MAIN, styles, "function probe() { return { exportDialogHintStyle }; }",
+      "reference to spread source exportDialogHintStyle outside an object spread or host style value"],
+    ["base", MAIN, styles, "function probe() { return [...exportDialogButtonStyle]; }",
+      "reference to spread source exportDialogButtonStyle outside an object spread or host style value"],
+    ...[
+      "<Foo style={exportDialogHintStyle} />",
+      "<a.B style={exportDialogHintStyle} />",
+      "<p className={exportDialogHintStyle} />",
+      "<p style={f(exportDialogHintStyle)} />",
+      "<p style={{ ...exportDialogHintStyle }} />"
+    ].map((jsx): [string, string, string[], string, string] => [
+      "head", MAIN, styles, `function probe() { return ${jsx}; }`,
+      "reference to spread source exportDialogHintStyle outside an object spread or host style value"
+    ]),
+    ["head", MAIN, styles, "function probe() { ({ ...exportDialogHintStyle } = data); }",
+      "write to spread source exportDialogHintStyle"],
+    ...[
+      'exportDialogHintStyle.color = "red"',
+      'Object.defineProperty(exportDialogHintStyle, "color", descriptor)',
+      'Object.assign(exportDialogHintStyle, data)',
+      'Object.setPrototypeOf(exportDialogHintStyle, prototype)'
+    ].map((expression): [string, string, string[], string, string] => [
+      "head", MAIN, styles, `function probe() { ${expression}; }`,
+      "reference to spread source exportDialogHintStyle outside an object spread or host style value"
+    ]),
+    ["head", GLYPHS, memo, "class Probe extends (PageSvgSurfaceContent = other) {}",
+      "write to pinned memo argument binding PageSvgSurfaceContent"],
+    ["head", MAIN, memo, "class Probe { static { ({ DocumentObjectViewContent } = other); } }",
+      "write to pinned memo argument binding DocumentObjectViewContent"],
+    ["head", MAIN, memo, "function probe() { (() => { memo = other; })(); }", "write to React import binding memo"],
+    ["base", MAIN, memo, "function probe() { ({ value: [load = other] } = data); }", "write to React import binding load"]
+  ] satisfies [string, string, string[], string, string][])("refuses %s %s containing %j %s", (side, file, setup, source, reason) => {
+    const roots = { base: allocate(), head: allocate() };
+    const clean = new Map([[MAIN, join(component)]]);
+    const offending = withFile(clean, file, join(...setup, source, ...(file === MAIN ? [component] : [])));
+    writeTree(roots.base, side === "base" ? offending : clean);
+    writeTree(roots.head, side === "head" ? offending : clean);
+    const result = run(["--base-root", roots.base, "--head-root", roots.head]);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    const prefix = `USAGE ${side} ${file}:`;
+    expect(result.stderr.startsWith(prefix)).toBe(true);
+    const positionAndReason = result.stderr.slice(prefix.length);
+    expect(positionAndReason).toMatch(/^\d+:\d+: [^\n]+\n$/);
+    expect(positionAndReason.trimEnd().endsWith(reason)).toBe(true);
   });
 });
 
