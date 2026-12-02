@@ -1137,6 +1137,10 @@ import {
   artTransformQaSelectionDocument
 } from "./documentWindow/artQaScenes";
 import {
+  type AtomLabelEditOptions, type AtomLabelEditState, type AtomLabelFinishReason, atomLabelEditKeepsStartingText,
+  atomLabelEditWriteStart, atomLabelUndoLabel, documentHasAtomLabelDraft, finishedAtomLabelDraft, inlineEditorBlurEndsEdit
+} from "./documentWindow/atomLabelEditSession";
+import {
   GraphicCornerRadiusHandle, GraphicEyedropperTargetOverlay, GraphicLinearGradientHandles, GraphicPathEditHandles,
   GraphicRadialGradientHandles
 } from "./documentWindow/canvas/ArtEditHandles";
@@ -1227,6 +1231,13 @@ import {
 import {
   objectSelectionStatusLabel, selectionStatusLabel, selectionSubtractStatusLabel
 } from "./documentWindow/selection/selectionStatusText";
+import {
+  documentObjectToolbarColor, documentObjectTransformLabel, nativeMoleculeSelectionColor
+} from "./documentWindow/status/objectToolbarLabels";
+import {
+  nativeBondToolStatusLabel, nativePlacementStatusLabel, nativeReactionArrowAriaLabel, nativeReactionArrowStatusLabel,
+  nativeTemplateFallbackReasonText, nativeTemplateStatusForApplication, nativeTemplateStatusLabel
+} from "./documentWindow/status/placementStatusText";
 import type {
   ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
   WebKitGestureEvent
@@ -1257,10 +1268,10 @@ export {
   nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit, nativeDeleteTargetFromSelectionPart,
   nativeMoleculeFragmentSelections, nativeMoleculeObjectAtPoint, nativeMoleculeRingSelectionFromPoint,
   nativeMoleculeRingSelectionFromPointerTarget, nativeMoleculeSelectionDragIntent, nativeMoleculeSelectionHasVisibleTargets,
-  nativeSelectionFromHit, nativeSelectionWithHitToggled, nativeWarningSuppressionScopeForSelection, planBondDepthPatches,
-  pruneNativeMoleculePart, reorderSelectedDocumentObjectWithCrossingDefaults, selectionInSelectionLasso, selectionInSelectionPolygon,
-  selectionInSelectionRect, shouldActivateDocumentObject, shouldDragDocumentObject, shouldOpenMoleculeEditorFromObjectClick,
-  visualSelectionBounds
+  nativeSelectionFromHit, nativeSelectionWithHitToggled, nativeTemplateFallbackReasonText, nativeTemplateStatusForApplication,
+  nativeWarningSuppressionScopeForSelection, planBondDepthPatches, pruneNativeMoleculePart,
+  reorderSelectedDocumentObjectWithCrossingDefaults, selectionInSelectionLasso, selectionInSelectionPolygon, selectionInSelectionRect,
+  shouldActivateDocumentObject, shouldDragDocumentObject, shouldOpenMoleculeEditorFromObjectClick, visualSelectionBounds
 };
 export type {
   BondDepthCommandId, BondDepthContext, EraserMoleculePart, EraserSweep, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart,
@@ -1297,125 +1308,7 @@ type OpenDocumentContentsOptions = {
    */
   onStatus?: (status: string) => void;
 };
-type AtomLabelEditState = AtomLabelDraftState & {
-  beforeAtom: MoleculeAtom;
-  beforeMolecule: MoleculeObject;
-  continuesHotkey: boolean;
-  hotkeyUndoDocument?: ChemDraftDocument;
-  /** Shared between keys so a superseding external label also owns the close selection. */
-  cancellation: { superseded?: boolean };
-  saveRevision: number;
-  /** Render-only attachment target; keyboard ownership remains on atomId. */
-  previewAtomId?: string;
-  objectId: string;
-  atomId: string;
-  initialElement: string;
-  initialLiteral: boolean;
-  /**
-   * The atom's formal charge before the edit. A draft typed with a charge ("Zn2+") sets it; a draft
-   * with none (typed, or with its charge deleted again) puts this one back.
-   */
-  initialFormalCharge: number;
-  /**
-   * The label's recorded bond side before the edit. Each keystroke relabels the atom and so drops
-   * it; cancelling puts it back with the label, so a cancelled edit changes nothing, even on a
-   * molecule turned round since the label was written.
-   */
-  initialLabelBondSide?: MoleculeAtom["labelBondSide"];
-  /**
-   * The document and history position the session began in. Its close writes the label back only
-   * into that same document and history line — never into a file opened since, or the state an
-   * undo or redo landed on.
-   */
-  documentIdentity: number;
-  historyNavigation: number;
-  draft: string;
-  /**
-   * The selection in force before the edit selected the atom. A deliberate hover close restores
-   * it exactly; a blur-ended edit excludes the edited molecule to avoid stray single-key hotkeys.
-   */
-  selectionBefore: {
-    objectIds: readonly string[];
-    nativeParts: readonly NativeMoleculeSelectionPart[];
-  };
-};
-/**
- * How an atom-label edit ended. "commit" is a deliberate Enter or Tab; "blur" is focus leaving the
- * editor, which can happen mid-word (a click elsewhere, another window taking focus).
- */
-type AtomLabelFinishReason = "commit" | "blur";
-type AtomLabelEditOptions = {
-  clearDraft?: boolean;
-  draft?: string;
-  beforeAtom?: MoleculeAtom;
-  beforeMolecule?: MoleculeObject;
-  hotkeyChanged?: boolean;
-  hotkeyUndoDocument?: ChemDraftDocument;
-  saveRevision?: number;
-};
 
-function documentHasAtomLabelDraft(document: ChemDraftDocument, state: AtomLabelEditState): boolean {
-  const object = findDocumentObject(document, state.objectId);
-  const atom = object?.type === "molecule" ? object.atoms.find(a => a.id === state.atomId) : undefined;
-  // An isotope refusal, or a refused charged label (`chargedAtomRelabelRefusal`), keeps the original
-  // atom as the preview while the editor still owns it; its close still reports the refusal.
-  const refusedDraft = atom?.isotope !== undefined ||
-    (atom !== undefined && object?.type === "molecule" && chargedAtomRelabelRefusal(atom, object, state.draft) !== undefined);
-  return (atom?.labelLiteral === true && (!state.draft.trim() || atom.element === normalizeNativeAtomElementLabel(state.draft) ||
-    atom.element === nativeRelabelElementAndCharge(state.draft, state.initialFormalCharge).element)) ||
-    (refusedDraft && documentOwnsAtomLabelDraft(document, state));
-}
-
-/** The session's starting label, without its charge: see `atomLabelEditWriteStart` for the charge. */
-function atomLabelEditStart(state: AtomLabelEditState) {
-  return { element: state.initialElement, literal: state.initialLiteral, labelBondSide: state.initialLabelBondSide };
-}
-
-/**
- * The session's start as a draft write or the close passes it on (`applyNativeAtomLabelDraft`,
- * `finishNativeAtomLabelEdit`): its charge is the one an uncharged draft leaves, which keeps a charge
- * another edit set while the draft was open (`atomLabelDraftWriteCharge`).
- */
-function atomLabelEditWriteStart(current: ChemDraftDocument, state: AtomLabelEditState) {
-  return { ...atomLabelEditStart(state), ...atomLabelDraftWriteCharge(current, state, state.initialFormalCharge) };
-}
-
-function atomLabelEditKeepsStartingText(state: AtomLabelEditState): boolean {
-  return normalizeNativeAtomElementLabel(state.draft) === state.initialElement &&
-    atomLabelEditKeepsStartingLabel(atomLabelEditStart(state));
-}
-
-/** The same close decision for the editor and every flush; never mutates the session. */
-function finishedAtomLabelDraft(current: ChemDraftDocument, state: AtomLabelEditState) {
-  const target = { objectId: state.objectId, kind: "atom" as const, atomId: state.atomId, distanceToPointer: 0 };
-  const baseline = restoreAtomLabelDraft(current, state);
-  // The recorded/side-dependent starting label wins before considering an attachment.
-  if (atomLabelEditKeepsStartingText(state)) {
-    // Its charge is judged against the document the draft last wrote (`current`), not the baseline.
-    return { baseline, document: finishNativeAtomLabelEdit(baseline, target, atomLabelEditWriteStart(current, state)), target };
-  }
-  // Ordinary labels still go through the typed relabel decision (C/N can become literal).
-  const unchanged = !state.draft.trim();
-  // A charged draft ("Zn2+") never writes its charge over one another edit set on the atom since the
-  // draft last wrote it: the close is refused and the atom left as Cancel leaves it, its label as
-  // before the edit and the other edit's charge kept. Uncharged drafts keep that charge anyway
-  // (`atomLabelDraftWriteCharge`), and the typed relabel below keeps the baseline's charge.
-  if (!unchanged && (nativeElementWithChargeLabel(state.draft.trim())?.charge ?? 0) !== 0 &&
-    atomLabelDraftChargeChangedOutside(current, state)) {
-    return {
-      baseline, document: baseline, target,
-      message: atomLabelDraftChargeChangedStatus, refusal: atomLabelDraftChargeChangedStatus
-    };
-  }
-  return { baseline, ...(unchanged ? { document: baseline, target } : commitNativeAtomLabelTarget(baseline, target, state.draft, {
-    literal: true, beforeAtom: state.beforeAtom, beforeMolecule: state.beforeMolecule, replaceElement: true
-  })) };
-}
-
-/** A native palette/popover deactivates the document; that blur does not finish an inline edit. */
-function inlineEditorBlurEndsEdit(editor: HTMLElement): boolean {
-  return editor.ownerDocument.hasFocus();
-}
 type SelectionClipboardSourceAction = "copy" | "cut" | "external";
 
 export interface SelectionClipboardPasteState {
@@ -25663,140 +25556,6 @@ function clampObjectResizeScale(scale: number): number {
   return Number(Math.max(OBJECT_RESIZE_MIN_SCALE, scale).toFixed(4));
 }
 
-function nativeBondToolStatusLabel(bondStyle: NativeBondDisplayStyle | undefined): string {
-  if (bondStyle === "wavy") return "wavy bond";
-  if (bondStyle === "wedge") {
-    return "solid wedge bond";
-  }
-  if (bondStyle === "hashed") {
-    return "hashed wedge bond";
-  }
-  if (bondStyle === "dashed") {
-    return "dashed bond";
-  }
-  if (bondStyle === "bold") {
-    return "bold bond";
-  }
-
-  return "single bond";
-}
-
-function nativePlacementStatusLabel(drag: NativePlacementDragState): string {
-  if (drag.kind === "lone-pair") return "lone pair";
-  if (drag.kind === "bracket") return `${drag.bracketKind} bracket pair`;
-  if (drag.kind === "orbital" && drag.orbitalCommandId) return nativeArtToolForCommand(drag.orbitalCommandId)?.title.toLowerCase() ?? "orbital";
-  if (drag.kind === "arrow" && drag.arrowKind) {
-    return `${nativeReactionArrowStatusLabel(drag.arrowKind)} arrow`;
-  }
-  if (drag.kind === "art-line" && drag.artLineCommandId) {
-    return nativeArtToolForCommand(drag.artLineCommandId)?.title.toLowerCase() ?? "line";
-  }
-  if (drag.kind === "chain") {
-    return drag.chainFlexible ? "flexible carbon chain" : "carbon chain";
-  }
-  return drag.kind === "template" && drag.templateId
-    ? `${nativeTemplateStatusLabel(drag.templateId)} template`
-    : `${drag.bondOrder && drag.bondOrder !== "single" ? `${drag.bondOrder} bond` : nativeBondToolStatusLabel(drag.bondStyle)} molecule`;
-}
-
-function nativeReactionArrowAriaLabel(arrowKind: ArrowObject["arrowKind"]): string {
-  switch (arrowKind) {
-    case "forward":
-      return "Forward reaction arrow";
-    case "resonance":
-      return "Resonance arrow";
-    case "equilibrium":
-      return "Equilibrium arrow";
-    case "retrosynthesis":
-      return "Retrosynthesis arrow";
-    default:
-      return "Reaction arrow";
-  }
-}
-
-function nativeReactionArrowStatusLabel(arrowKind: ArrowObject["arrowKind"]): string {
-  switch (arrowKind) {
-    case "forward":
-      return "reaction";
-    case "resonance":
-      return "resonance";
-    case "equilibrium":
-      return "equilibrium";
-    case "retrosynthesis":
-      return "retrosynthesis";
-    default:
-      return "reaction";
-  }
-}
-
-function nativeTemplateStatusLabel(templateId: NativeMoleculeTemplateId): string {
-  switch (templateId) {
-    case "cyclopropane": return "cyclopropane";
-    case "cyclobutane": return "cyclobutane";
-    case "cycloheptane": return "cycloheptane";
-    case "cyclooctane": return "cyclooctane";
-    case "cyclopentane":
-      return "cyclopentane";
-    case "cyclohexane":
-      return "cyclohexane";
-    case "benzene":
-      return "benzene";
-    case "chairCyclohexaneA":
-      return "chair cyclohexane A";
-    case "chairCyclohexaneB":
-      return "chair cyclohexane B";
-    default:
-      return "structure";
-  }
-}
-
-/** Why a ring or sprout could not change the target molecule, worded for the status line. */
-export function nativeTemplateFallbackReasonText(reason: NativeAtomSproutRefusal): string {
-  switch (reason) {
-    case "atom-no-free-valence":
-      return "that atom has no free valence";
-    case "branched-carbon-full":
-      return "this carbon already uses all four valences; branched alkyl needs one attachment bond";
-    case "sprout-no-free-direction":
-      return "there is no free direction to grow into without overlapping";
-    case "sprout-page-edge":
-      return "the page edge blocks every direction";
-    case "closure-bond-exists":
-      return "those atoms are already connected";
-    case "ring-geometry-unavailable":
-      return "the ring's geometry could not be placed there";
-    case "structure-not-editable":
-      return "that structure cannot be edited";
-    case "bond-cannot-accept":
-      return "that bond cannot accept a ring";
-    case "target-unavailable":
-      return "that target is unavailable";
-  }
-}
-
-export function nativeTemplateStatusForApplication(
-  templateId: NativeMoleculeTemplateId,
-  target: NativeMoleculeDeleteTarget | undefined,
-  changed: boolean,
-  fallbackReason?: NativeTemplateFallbackReason
-): string {
-  if (!target) {
-    return `Inserted ${nativeTemplateStatusLabel(templateId)} template`;
-  }
-
-  if (!changed) {
-    return `${capitalizeLabel(nativeTemplateStatusLabel(templateId))} template not applied`;
-  }
-
-  if (fallbackReason) {
-    return `Placed ${nativeTemplateStatusLabel(templateId)} separately: ${nativeTemplateFallbackReasonText(fallbackReason)}`;
-  }
-
-  return target.kind === "bond"
-    ? `Fused ${nativeTemplateStatusLabel(templateId)} template`
-    : `Made spiro ${nativeTemplateStatusLabel(templateId)} template`;
-}
-
 /** Plain canvas keys wait for a newly opened inline editor to receive focus; command chords route. */
 export function shouldBlockPendingInlineEditorCanvasKey(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey">
@@ -28090,96 +27849,8 @@ function projectedPointsPathD(
   ].filter(Boolean).join(" ");
 }
 
-function documentObjectToolbarColor(object: DocumentObject): string {
-  if (object.type === "graphic") {
-    const fillColor = metadataStringValue(object.style.fillColor);
-    if (fillColor && fillColor.toLowerCase() !== "none") {
-      return metadataColor(fillColor, object.style.strokeColor, object.style.color, "#111111");
-    }
-    return metadataColor(object.style.strokeColor, object.style.color, "#111111");
-  }
-
-  return metadataColor(object.style.color, object.style.strokeColor, object.style.fillColor, "#111111");
-}
-
-function documentObjectTransformLabel(object: DocumentObject | undefined, directElectronMarkEditing = false): string {
-  if (object?.type === "text") {
-    return "text box";
-  }
-  if (object?.type === "molecule") {
-    return "selected molecule";
-  }
-  if (object?.type === "electron-mark") {
-    return "electron mark";
-  }
-  if (object && documentObjectSupportsArtTransform(object, directElectronMarkEditing)) {
-    return "selected art object";
-  }
-  return "selected object";
-}
-
-function metadataColor(...values: unknown[]): string {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim().length > 0 && value.trim().toLowerCase() !== "none") {
-      return value.trim();
-    }
-  }
-  return "#111111";
-}
-
-function metadataStringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 function metadataNumberValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-// BASE colors (the user's chosen per-part color, NO perspective depth tint) — used by
-// the toolbar color reflection. The depth-cued renderer colors live in layout-engine
-// (`nativeMoleculeBondColor` there) and intentionally do NOT share these names.
-function nativeMoleculeBaseBondColor(
-  object: MoleculeObject,
-  bondId: string,
-  drawingStyle: NativeDrawingStyle
-): string {
-  return styleColorMapValue(object.style.bondColors, bondId) ?? drawingStyle.bondColor;
-}
-
-function nativeMoleculeBaseAtomLabelColor(
-  object: MoleculeObject,
-  atomId: string,
-  drawingStyle: NativeDrawingStyle
-): string {
-  return styleColorMapValue(object.style.atomLabelColors, atomId) ?? drawingStyle.atomLabelColor;
-}
-
-function nativeMoleculeSelectionColor(
-  object: MoleculeObject,
-  part: NativeMoleculeSelectionPart,
-  drawingStyle: NativeDrawingStyle
-): string {
-  if (part.kind === "atom") {
-    return nativeMoleculeBaseAtomLabelColor(object, part.atomId, drawingStyle);
-  }
-
-  if (part.kind === "bond") {
-    return nativeMoleculeBaseBondColor(object, part.bondId, drawingStyle);
-  }
-
-  if (part.kind === "ring" || part.kind === "rings") {
-    return drawingStyle.bondColor;
-  }
-
-  const firstBondId = part.bondIds[0];
-  if (firstBondId) {
-    return nativeMoleculeBaseBondColor(object, firstBondId, drawingStyle);
-  }
-
-  const firstAtomId = part.atomIds[0];
-  return firstAtomId
-    ? nativeMoleculeBaseAtomLabelColor(object, firstAtomId, drawingStyle)
-    : drawingStyle.bondColor;
 }
 
 async function resolveOpenResultDocument(result: ReturnType<typeof openNativeDocument>): Promise<ResolvedOpenDocument | undefined> {
@@ -28836,22 +28507,6 @@ export function nativePlaceholderAtomStatus(labels: readonly string[]): string |
     .map((label) => `[*] for "${label}"`)
     .join(", ");
   return `${labels.length} placeholder atom${labels.length === 1 ? "" : "s"} (${placeholderAtoms}); formula and properties kept from the drawing`;
-}
-
-function atomLabelUndoLabel(
-  sourceDocument: ChemDraftDocument,
-  resultTarget: NativeMoleculeDeleteTarget | undefined,
-  label: string,
-  relabelUndoLabel = "Edit Atom Label"
-): string {
-  const sourceObject = resultTarget?.kind === "atom"
-    ? findDocumentObject(sourceDocument, resultTarget.objectId)
-    : undefined;
-  const attachedSubstituent = sourceObject?.type === "molecule" && resultTarget?.kind === "atom" &&
-    !sourceObject.atoms.some((atom) => atom.id === resultTarget.atomId);
-  return attachedSubstituent
-    ? `Add ${normalizeNativeAtomElementLabel(label)} substituent`
-    : relabelUndoLabel;
 }
 
 function nativeTextObjectLabel(document: ChemDraftDocument, objectId: string): string {
