@@ -1133,6 +1133,13 @@ import {
   type AgentSnapshot
 } from "./agentBridge";
 import { ArtTransformDragPreviewProxy } from "./documentWindow/canvas/artTransformDragPreview";
+import {
+  DOCUMENT_OBJECT_LAYER_OFFSET, capitalizeLabel, clamp, clientPointDistance, clientPointIsInsideRect, cssEscapeIdentifier,
+  degreesToRadians, formatSvgNumber, markFrame, pageScaledCssPx, radiansToDegrees
+} from "./documentWindow/canvasPrimitives";
+import {
+  documentObjectCenter, findDocumentObject, graphicObjectIsFreehandPath, isNativeMoleculeGraph
+} from "./documentWindow/documentLookup";
 import type {
   ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
   WebKitGestureEvent
@@ -1485,7 +1492,6 @@ const GRAPHIC_HANDLE_DRAG_THRESHOLD = 1;
 const PEN_CONTROL_DRAG_THRESHOLD_PX = 10;
 const LASSO_POINT_SPACING_PX = 3;
 const OBJECT_RESIZE_MIN_SCALE = 0.12;
-const DOCUMENT_OBJECT_LAYER_OFFSET = 20;
 // The shared decision retains pictures when a table is refused or only holds a figure caption;
 // what is neither a selection nor a table gets the paste inspection with its SVG-as-picture rules.
 function tableClipboardDecisionBeforePicture(payload: ClipboardReadPayload) {
@@ -25401,29 +25407,6 @@ const exportDialogPrimaryButtonStyle: CSSProperties = {
   color: "#ffffff"
 };
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function markFrame<T>(label: string, fn: () => T): T {
-  const perf = typeof performance !== "undefined" ? performance : undefined;
-  const start = perf?.now();
-  try {
-    return fn();
-  } finally {
-    if (start !== undefined) {
-      const elapsed = perf!.now() - start;
-      if (elapsed > 8) {
-        console.warn(`[perf] ${label}: ${elapsed.toFixed(1)}ms`);
-      }
-    }
-  }
-}
-
-function clientPointDistance(left: ClientPoint, right: ClientPoint): number {
-  return Math.hypot(left.x - right.x, left.y - right.y);
-}
-
 function freehandPointFromPointerEvent(point: ClientPoint, event: Pick<ObjectPointerEvent, "pressure">): GraphicFreehandPoint {
   const pressure = typeof event.pressure === "number" && Number.isFinite(event.pressure) && event.pressure > 0
     ? clamp(event.pressure, 0, 1)
@@ -26011,12 +25994,6 @@ function xmlAttributeValue(value: string | number | undefined): string {
     .replace(/>/g, "&gt;");
 }
 
-function cssEscapeIdentifier(value: string): string {
-  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
-    ? CSS.escape(value)
-    : value.replace(/["\\]/g, "\\$&");
-}
-
 function findNearestCrossingHit(
   crossings: readonly ResolvedBondCrossing[],
   point: ClientPoint,
@@ -26029,13 +26006,6 @@ function findNearestCrossingHit(
     }))
     .filter((candidate) => candidate.distance <= hitRadius)
     .sort((left, right) => left.distance - right.distance || left.crossing.key.localeCompare(right.crossing.key))[0]?.crossing;
-}
-
-function documentObjectCenter(object: Pick<DocumentObject, "x" | "y" | "width" | "height">): ClientPoint {
-  return {
-    x: object.x + object.width / 2,
-    y: object.y + object.height / 2
-  };
 }
 
 function nativeMoleculeObjectIdsForGroupProjectedPlaneTilt(
@@ -26108,14 +26078,6 @@ function normalizeRotationInputDegrees(degrees: number): number {
     normalized += 360;
   }
   return Number(normalized.toFixed(3));
-}
-
-function degreesToRadians(degrees: number): number {
-  return degrees * Math.PI / 180;
-}
-
-function radiansToDegrees(radians: number): number {
-  return radians * 180 / Math.PI;
 }
 
 export function nativePlacementRotationDegrees(start: ClientPoint, latest: ClientPoint): number {
@@ -26257,10 +26219,6 @@ export function cumulativeObjectResizeScale(
 
 function clampObjectResizeScale(scale: number): number {
   return Number(Math.max(OBJECT_RESIZE_MIN_SCALE, scale).toFixed(4));
-}
-
-function capitalizeLabel(label: string): string {
-  return label.length > 0 ? `${label[0].toUpperCase()}${label.slice(1)}` : label;
 }
 
 function graphicPathEditStatus(drag: GraphicPathEditDragState, changed: boolean): string {
@@ -26924,13 +26882,6 @@ export function pagePointFromRenderedPageRect(
   // The page-coordinate conversion lives in the camera module (single source of truth);
   // this thin wrapper preserves the existing call sites and test imports.
   return clientToPage(clientPoint, { pageRect: rect, scale });
-}
-
-function clientPointIsInsideRect(
-  point: ClientPoint,
-  rect: Pick<DOMRect, "bottom" | "left" | "right" | "top">
-): boolean {
-  return point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom;
 }
 
 function rulerUnitForDocument(document: ChemDraftDocument | undefined): RulerUnitState {
@@ -32606,10 +32557,6 @@ const GraphicGlyph = memo(function GraphicGlyph({ object, definitionPrefix = "" 
   );
 });
 
-function graphicObjectIsFreehandPath(object: GraphicObject): boolean {
-  return object.graphicKind === "path" && object.data.artPathKind === "freehand";
-}
-
 /** Line-family art graphics (straight/wavy lines, arrows, lines bent into a quadratic curve, and
  *  arrow-family arcs — curved pushing/fishhook arrows carrying a marker) — the objects arrow mode
  *  hover-edits in place. Plain arcs, closed shapes, and node paths are excluded. */
@@ -33423,10 +33370,6 @@ function documentObjectOuterCssTransformOrigin(
   return objectTransformPreviewCssOrigin(object, preview);
 }
 
-function pageScaledCssPx(value: number): string {
-  return `calc(${value}px * var(--page-scale))`;
-}
-
 function objectTransformPreviewCssTransform(
   preview: ObjectTransformPreviewState,
   options: { includeRotation?: boolean } = {}
@@ -34141,10 +34084,6 @@ function metadataStringValue(value: unknown): string | undefined {
 
 function metadataNumberValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function formatSvgNumber(value: number): number {
-  return Number(value.toFixed(3));
 }
 
 function TextObjectContent({ object, noWrap = false }: {
@@ -35533,17 +35472,6 @@ export function nativePlaceholderAtomStatus(labels: readonly string[]): string |
   return `${labels.length} placeholder atom${labels.length === 1 ? "" : "s"} (${placeholderAtoms}); formula and properties kept from the drawing`;
 }
 
-function findDocumentObject(document: ChemDraftDocument, objectId: string): DocumentObject | undefined {
-  for (const page of document.pages) {
-    const object = page.objects.find((candidate) => candidate.id === objectId);
-    if (object) {
-      return object;
-    }
-  }
-
-  return undefined;
-}
-
 function atomLabelUndoLabel(
   sourceDocument: ChemDraftDocument,
   resultTarget: NativeMoleculeDeleteTarget | undefined,
@@ -35784,10 +35712,6 @@ function moleculeAriaLabel(object: MoleculeObject): string {
   }
 
   return `Molecule ${object.structureFormat}`;
-}
-
-function isNativeMoleculeGraph(object: MoleculeObject): boolean {
-  return object.atoms.length > 0;
 }
 
 function formatValidationFailure(analysis: StructureAnalysisResult): string {
