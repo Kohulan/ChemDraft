@@ -214,7 +214,7 @@ import {
   type RulerUnitState,
   type ViewportState
 } from "@chemdraft/viewport-engine";
-import ScenaRuler from "@scena/react-ruler";
+import "@scena/react-ruler";
 import { assertPluginDocumentWriteScope, assertPluginPatchWriteScope, CommandRegistry, finishScopedRepeatUnitCleanup, rebasePluginPatch } from "@chemdraft/plugin-host";
 import { PluginCommandInputSchema, type PluginCommandInput, type PluginPanelReport } from "@chemdraft/plugin-api";
 import { createCoreCommandRegistrar } from "./commands/coreCommandRegistrar";
@@ -1133,11 +1133,20 @@ import {
   type AgentSnapshot
 } from "./agentBridge";
 import { ArtTransformDragPreviewProxy } from "./documentWindow/canvas/artTransformDragPreview";
+import {
+  CrosshairOverlay, MechanismArrowPreviewOverlay, NativeTemplateGhostOverlay, Spin3dGeneratingCue
+} from "./documentWindow/canvas/canvasOverlays";
+import { ObjectLayerContextMenu, PageContextMenu } from "./documentWindow/canvas/contextMenus";
+import { NativeBondGrowthPreview, NativeFreeformBondPreview } from "./documentWindow/canvas/nativeBondPreviews";
 import { PageInteractionPortal, objectHoverOwner } from "./documentWindow/canvas/pageInteraction";
 import {
   objectOverlayFragmentsByObjectId, renderPageSvgFragment, renderStaticPageSvgFragment, reuseUnchangedFragments,
   stripPageSvgFragmentByKey
 } from "./documentWindow/canvas/pageSvgFragments";
+import {
+  DocumentRulers, RULER_THICKNESS, TapeMeasureOverlay, constrainTapeMeasurePoint, formatTapeMeasureDistance, rulerFramesEqual,
+  rulerUnitForDocument, rulerUnitForPageLayout
+} from "./documentWindow/canvas/rulersAndTape";
 import { svgEffectFilterRegionForPlan } from "./documentWindow/canvas/svgEffectRegion";
 import {
   TextObjectContent, textScriptForTextObject, textScriptForTextRange, textStyleForTextRange
@@ -1151,6 +1160,11 @@ import {
   documentObjectCenter, findDocumentObject, graphicObjectIsFreehandPath, isNativeMoleculeGraph
 } from "./documentWindow/documentLookup";
 import { FileWarningsList } from "./documentWindow/prompts/FileWarningsList";
+import {
+  ImportedPageFitPrompt, type ImportedPageFitPromptState, MoleculeStyleOverridePrompt, exportDialogBackdropStyle,
+  exportDialogFooterStyle, exportDialogHintStyle, exportDialogPanelStyle, exportDialogTitleStyle, exportDialogWarningStyle,
+  pageFitPromptLayoutLabel, pageFitRecommendedLabel
+} from "./documentWindow/prompts/inViewportPrompts";
 import type {
   ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
   WebKitGestureEvent
@@ -1173,6 +1187,9 @@ import type {
 } from "./documentWindow/types/selectionTypes";
 
 // Moved to ./documentWindow; re-exported so tests keep importing them from "./MainWindow".
+export {
+  ObjectLayerContextMenu, PageContextMenu, TapeMeasureOverlay
+};
 export type {
   BondDepthCommandId, BondDepthContext, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart, NativeMoleculeSelectionDragIntent,
   NativeMoleculeSelectionPart
@@ -1332,11 +1349,6 @@ function finishedAtomLabelDraft(current: ChemDraftDocument, state: AtomLabelEdit
 function inlineEditorBlurEndsEdit(editor: HTMLElement): boolean {
   return editor.ownerDocument.hasFocus();
 }
-type ImportedPageFitPromptState = ImportedPageFitRecommendation & {
-  displayName: string;
-  /** Identifies this open operation even when consecutive files have the same basename. */
-  requestId: string;
-};
 type SelectionClipboardSourceAction = "copy" | "cut" | "external";
 
 export interface SelectionClipboardPasteState {
@@ -1491,7 +1503,6 @@ function spin3dStereoReference(molecule: MoleculeObject, rdkit: RdkitMinimalModu
   return reference;
 }
 
-const RULER_THICKNESS = 32;
 const INTERACTIVE_3D_DRAG_UPDATE_INTERVAL_MS = 33;
 const INTERACTIVE_3D_POST_OPEN_POLL_COUNT = 8;
 const INTERACTIVE_3D_POST_OPEN_POLL_MS = 90;
@@ -25171,141 +25182,6 @@ function metadataStyleString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-interface MoleculeStyleOverridePromptProps {
-  objectCount: number;
-  onKeep: () => void;
-  onClear: () => void;
-  onCancel: () => void;
-}
-
-function MoleculeStyleOverridePrompt({
-  objectCount,
-  onKeep,
-  onClear,
-  onCancel
-}: MoleculeStyleOverridePromptProps) {
-  const moleculeLabel = objectCount === 1 ? "This molecule has" : "These molecules have";
-  const prompt = useNativePrompt({
-    title: "Per-Ring Attributes",
-    message: `${moleculeLabel} per-ring attributes from the Molecule Inspector. Whole-molecule appearance changes can either keep those ring overrides or clear them for a uniform molecule.\n\nClearing per-ring attributes removes them from the whole selected molecule. Use Undo to restore them.`,
-    kind: "warning",
-    choices: [
-      { id: "keep", label: "Keep Overrides" },
-      { id: "clear", label: "Clear Overrides", destructive: true },
-      { id: "cancel", label: "Cancel", cancel: true }
-    ]
-  }, (choice) => {
-    if (choice === "keep") onKeep();
-    else if (choice === "clear") onClear();
-    else onCancel();
-  }, "ring-overrides");
-  if (!prompt.visible) return null;
-
-  return (
-    <div
-      aria-label="Per-ring appearance attributes"
-      aria-modal="true"
-      role="dialog"
-      style={exportDialogBackdropStyle}
-      onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); prompt.choose("cancel"); } }}
-    >
-      <section style={exportDialogPanelStyle}>
-        <div style={exportDialogHeaderStyle}>
-          <h2 style={exportDialogTitleStyle}>Per-Ring Attributes</h2>
-        </div>
-        <p style={exportDialogHintStyle}>
-          {moleculeLabel} per-ring attributes from the Molecule Inspector. Whole-molecule appearance changes can either keep those ring overrides or clear them for a uniform molecule.
-        </p>
-        <p style={exportDialogWarningStyle}>
-          Clearing per-ring attributes removes them from the whole selected molecule. Use Undo to restore them.
-        </p>
-        <div style={exportDialogFooterStyle}>
-          <button autoFocus type="button" style={exportDialogButtonStyle} onClick={() => prompt.choose("cancel")}>
-            Cancel
-          </button>
-          <button type="button" style={exportDialogButtonStyle} onClick={() => prompt.choose("keep")}>
-            Keep Overrides
-          </button>
-          <button type="button" style={exportDialogPrimaryButtonStyle} onClick={() => prompt.choose("clear")}>
-            Clear Overrides
-          </button>
-        </div>
-      </section>
-    </div>
-  );
-}
-
-interface ImportedPageFitPromptProps {
-  recommendation: ImportedPageFitPromptState;
-  onKeep: () => void;
-  onResize: () => void;
-}
-
-function ImportedPageFitPrompt({ recommendation, onKeep, onResize }: ImportedPageFitPromptProps) {
-  const currentLabel = pageFitPromptLayoutLabel(recommendation.currentPageTitle, recommendation.currentOrientation);
-  const recommendedLabel = pageFitRecommendedLabel(recommendation);
-  const overflow = [
-    recommendation.overflowLeftPx > 0 ? `${Math.ceil(recommendation.overflowLeftPx)} px left of the page` : undefined,
-    recommendation.overflowTopPx > 0 ? `${Math.ceil(recommendation.overflowTopPx)} px above the page` : undefined,
-    recommendation.overflowRightPx > 0 ? `${Math.ceil(recommendation.overflowRightPx)} px wider` : undefined,
-    recommendation.overflowBottomPx > 0 ? `${Math.ceil(recommendation.overflowBottomPx)} px taller` : undefined
-  ].filter(Boolean).join(" and ");
-
-  const prompt = useNativePrompt({
-    title: "Imported Content Exceeds Page",
-    serializationKey: "imported-page-fit",
-    message: `${recommendation.displayName} extends beyond ${currentLabel}${overflow ? ` by about ${overflow}` : ""}.\n\nChange the page to ${recommendedLabel} to fit the imported content?`,
-    kind: "warning",
-    choices: [
-      { id: "resize", label: `Use ${recommendedLabel} Page` },
-      { id: "keep", label: "Cancel", cancel: true }
-    ]
-  }, (choice) => { if (choice === "resize") onResize(); else onKeep(); }, recommendation.requestId);
-  if (!prompt.visible) return null;
-
-  return (
-    <div
-      aria-label="Imported content page size"
-      aria-modal="true"
-      role="dialog"
-      style={exportDialogBackdropStyle}
-      onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); prompt.choose("keep"); } }}
-    >
-      <section style={exportDialogPanelStyle}>
-        <div style={exportDialogHeaderStyle}>
-          <h2 style={exportDialogTitleStyle}>Imported Content Exceeds Page</h2>
-        </div>
-        <p style={exportDialogHintStyle}>
-          {recommendation.displayName} extends beyond {currentLabel}{overflow ? ` by about ${overflow}` : ""}.
-        </p>
-        <p style={exportDialogHintStyle}>
-          Change the page to {recommendedLabel} to fit the imported content?
-        </p>
-        <div style={exportDialogFooterStyle}>
-          <button autoFocus type="button" style={exportDialogButtonStyle} onClick={() => prompt.choose("keep")}>
-            Cancel
-          </button>
-          <button type="button" style={exportDialogPrimaryButtonStyle} onClick={() => prompt.choose("resize")}>
-            Use {recommendedLabel} Page
-          </button>
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function pageFitPromptLayoutLabel(pageTitle: string, orientation: "portrait" | "landscape"): string {
-  return `${pageTitle} ${orientation === "landscape" ? "Landscape" : "Portrait"}`;
-}
-
-/** The recommended-size label: a custom title already carries its dimensions, so the
- *  portrait/landscape suffix (meaningful only for presets) is omitted for it. */
-function pageFitRecommendedLabel(recommendation: ImportedPageFitRecommendation): string {
-  return recommendation.recommendedPresetId === "custom"
-    ? recommendation.recommendedPageTitle
-    : pageFitPromptLayoutLabel(recommendation.recommendedPageTitle, recommendation.recommendedOrientation);
-}
-
 export function createDefaultExportDialogState(
   document: ChemDraftDocument,
   destinationDirectory?: string,
@@ -25340,83 +25216,6 @@ export function createDefaultExportDialogState(
     busy: false
   };
 }
-
-const exportDialogBackdropStyle: CSSProperties = {
-  alignItems: "center",
-  background: "rgba(12, 18, 24, 0.22)",
-  display: "flex",
-  inset: 0,
-  justifyContent: "center",
-  padding: 24,
-  position: "absolute",
-  zIndex: 1200
-};
-
-const exportDialogPanelStyle: CSSProperties = {
-  background: "#f7f9fb",
-  border: "1px solid #b7c1ca",
-  borderRadius: 8,
-  boxShadow: "0 18px 48px rgba(20, 30, 40, 0.22)",
-  color: "#18212a",
-  display: "grid",
-  gap: 8,
-  maxHeight: "calc(100vh - 64px)",
-  maxWidth: "calc(100vw - 48px)",
-  overflow: "auto",
-  padding: 16,
-  width: 480
-};
-
-const exportDialogHeaderStyle: CSSProperties = {
-  alignItems: "center",
-  display: "flex",
-  justifyContent: "space-between",
-  marginBottom: 4
-};
-
-const exportDialogTitleStyle: CSSProperties = {
-  fontSize: 16,
-  fontWeight: 650,
-  lineHeight: 1.2,
-  margin: 0
-};
-
-const exportDialogHintStyle: CSSProperties = {
-  color: "#52606d",
-  fontSize: 12,
-  lineHeight: 1.3,
-  margin: "0 0 2px"
-};
-
-const exportDialogWarningStyle: CSSProperties = {
-  ...exportDialogHintStyle,
-  color: "#875300"
-};
-
-const exportDialogFooterStyle: CSSProperties = {
-  display: "flex",
-  gap: 8,
-  justifyContent: "flex-end",
-  marginTop: 10
-};
-
-const exportDialogButtonStyle: CSSProperties = {
-  background: "#ffffff",
-  border: "1px solid #aeb8c2",
-  borderRadius: 6,
-  color: "#18212a",
-  font: "inherit",
-  fontSize: 13,
-  minHeight: 30,
-  padding: "4px 12px"
-};
-
-const exportDialogPrimaryButtonStyle: CSSProperties = {
-  ...exportDialogButtonStyle,
-  background: "#1967d2",
-  borderColor: "#1967d2",
-  color: "#ffffff"
-};
 
 function freehandPointFromPointerEvent(point: ClientPoint, event: Pick<ObjectPointerEvent, "pressure">): GraphicFreehandPoint {
   const pressure = typeof event.pressure === "number" && Number.isFinite(event.pressure) && event.pressure > 0
@@ -26873,245 +26672,6 @@ export function pagePointFromRenderedPageRect(
   return clientToPage(clientPoint, { pageRect: rect, scale });
 }
 
-function rulerUnitForDocument(document: ChemDraftDocument | undefined): RulerUnitState {
-  return rulerUnitForPageLayout(document?.pages[0]?.layout);
-}
-
-function rulerUnitForPageLayout(layout: ChemDraftDocument["pages"][number]["layout"] | undefined): RulerUnitState {
-  return layout?.sourceUnit === "mm" ? centimeterRulerUnit : inchRulerUnit;
-}
-
-function DocumentRulers({
-  viewport,
-  frame,
-  pageWidth,
-  pageHeight
-}: {
-  viewport: ViewportState;
-  frame: RulerFrame;
-  pageWidth: number;
-  pageHeight: number;
-}) {
-  const horizontalRuler = createRulerRenderState(viewport, pageWidth, frame.horizontalScrollPx);
-  const verticalRuler = createRulerRenderState(viewport, pageHeight, frame.verticalScrollPx);
-
-  return (
-    <div className="document-rulers-overlay" aria-hidden="true">
-      <div className="ruler-corner" aria-hidden="true" />
-      <div className="ruler ruler-top" style={{ width: frame.width, height: RULER_THICKNESS }}>
-        <ScenaRuler
-          type="horizontal"
-          width={frame.width}
-          height={RULER_THICKNESS}
-          scrollPos={horizontalRuler.scrollPos}
-          zoom={horizontalRuler.zoom}
-          unit={horizontalRuler.unit}
-          segment={horizontalRuler.segment}
-          range={horizontalRuler.range}
-          negativeRuler={false}
-          backgroundColor="#f9faf9"
-          lineColor="#8f9aa1"
-          textColor="#2a3035"
-          font="11px system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
-          mainLineSize={22}
-          longLineSize={15}
-          shortLineSize={8}
-          textOffset={[4, -5]}
-          textFormat={(value) => formatRulerText(value)}
-          useResizeObserver={false}
-        />
-      </div>
-      <div className="ruler ruler-left" style={{ width: RULER_THICKNESS, height: frame.height }}>
-        <ScenaRuler
-          type="vertical"
-          width={RULER_THICKNESS}
-          height={frame.height}
-          scrollPos={verticalRuler.scrollPos}
-          zoom={verticalRuler.zoom}
-          unit={verticalRuler.unit}
-          segment={verticalRuler.segment}
-          range={verticalRuler.range}
-          negativeRuler={false}
-          backgroundColor="#f9faf9"
-          lineColor="#8f9aa1"
-          textColor="#2a3035"
-          font="11px system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
-          mainLineSize={22}
-          longLineSize={15}
-          shortLineSize={8}
-          textOffset={[4, -5]}
-          textFormat={(value) => formatRulerText(value)}
-          useResizeObserver={false}
-        />
-      </div>
-      <span className="ruler-unit-label" aria-hidden="true">
-        {viewport.rulerUnit.label}
-      </span>
-    </div>
-  );
-}
-
-function rulerFramesEqual(left: RulerFrame, right: RulerFrame): boolean {
-  return (
-    Math.abs(left.horizontalScrollPx - right.horizontalScrollPx) < 0.5 &&
-    Math.abs(left.verticalScrollPx - right.verticalScrollPx) < 0.5 &&
-    left.width === right.width &&
-    left.height === right.height
-  );
-}
-
-function formatRulerText(value: number): string {
-  return Number.isInteger(value) ? String(value) : value.toFixed(1);
-}
-
-function constrainTapeMeasurePoint(startPoint: ClientPoint, point: ClientPoint, constrained: boolean): ClientPoint {
-  if (!constrained) {
-    return point;
-  }
-
-  const dx = point.x - startPoint.x;
-  const dy = point.y - startPoint.y;
-  const length = Math.hypot(dx, dy);
-  if (length < 0.001) {
-    return point;
-  }
-
-  const snappedAngle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
-  return {
-    x: startPoint.x + Math.cos(snappedAngle) * length,
-    y: startPoint.y + Math.sin(snappedAngle) * length
-  };
-}
-
-function formatTapeMeasureDistance(
-  startPoint: ClientPoint,
-  latestPoint: ClientPoint,
-  rulerUnit: RulerUnitState
-): string {
-  const distancePx = Math.hypot(latestPoint.x - startPoint.x, latestPoint.y - startPoint.y);
-  if (rulerUnit.kind === "pixel") {
-    return `${Math.round(distancePx)} px`;
-  }
-
-  const value = distancePx / rulerUnit.pixelsPerUnit;
-  const formatted = value >= 10 ? value.toFixed(1) : value.toFixed(2);
-  return `${formatted} ${rulerUnit.label}`;
-}
-
-export function TapeMeasureOverlay({
-  measurement,
-  pageWidth,
-  pageHeight,
-  rulerUnit
-}: {
-  measurement: TapeMeasureOverlayState;
-  pageWidth: number;
-  pageHeight: number;
-  rulerUnit: RulerUnitState;
-}) {
-  const label = formatTapeMeasureDistance(measurement.startPoint, measurement.latestPoint, rulerUnit);
-  const midpoint = {
-    x: (measurement.startPoint.x + measurement.latestPoint.x) / 2,
-    y: (measurement.startPoint.y + measurement.latestPoint.y) / 2
-  };
-
-  return (
-    <div
-      className="tape-measure-overlay"
-      aria-hidden="true"
-      data-tape-measure-dragging={measurement.dragging ? "true" : undefined}
-      data-tape-measure-constrained={measurement.constrained ? "true" : undefined}
-    >
-      <svg
-        className="tape-measure-line-layer"
-        viewBox={`0 0 ${pageWidth} ${pageHeight}`}
-        style={{
-          width: `calc(${pageWidth}px * var(--page-scale))`,
-          height: `calc(${pageHeight}px * var(--page-scale))`
-        }}
-      >
-        <line
-          className="tape-measure-line"
-          x1={measurement.startPoint.x}
-          y1={measurement.startPoint.y}
-          x2={measurement.latestPoint.x}
-          y2={measurement.latestPoint.y}
-        />
-        <circle className="tape-measure-endpoint" cx={measurement.startPoint.x} cy={measurement.startPoint.y} r={3.5} />
-        <circle className="tape-measure-endpoint" cx={measurement.latestPoint.x} cy={measurement.latestPoint.y} r={3.5} />
-      </svg>
-      <div
-        className="tape-measure-label"
-        style={{
-          left: `calc(${midpoint.x}px * var(--page-scale))`,
-          top: `calc(${midpoint.y}px * var(--page-scale))`
-        }}
-      >
-        {label}
-      </div>
-    </div>
-  );
-}
-
-function MechanismArrowPreviewOverlay({
-  preview,
-  pageWidth,
-  pageHeight
-}: {
-  preview: { arrowKind: "full-headed" | "half-headed"; sourcePoint: ClientPoint; latestPoint: ClientPoint };
-  pageWidth: number;
-  pageHeight: number;
-}) {
-  const controls = defaultMechanismArrowControls(preview.sourcePoint, preview.latestPoint);
-  const pathD = controls.length === 1
-    ? `M ${preview.sourcePoint.x} ${preview.sourcePoint.y} Q ${controls[0].x} ${controls[0].y} ${preview.latestPoint.x} ${preview.latestPoint.y}`
-    : `M ${preview.sourcePoint.x} ${preview.sourcePoint.y} C ${controls[0].x} ${controls[0].y} ${controls[1].x} ${controls[1].y} ${preview.latestPoint.x} ${preview.latestPoint.y}`;
-
-  return (
-    <div className="mechanism-arrow-preview-overlay" aria-hidden="true">
-      <svg
-        className="mechanism-arrow-preview-layer"
-        viewBox={`0 0 ${pageWidth} ${pageHeight}`}
-        style={{
-          width: `calc(${pageWidth}px * var(--page-scale))`,
-          height: `calc(${pageHeight}px * var(--page-scale))`
-        }}
-      >
-        <path className="mechanism-arrow-preview-path" d={pathD} data-arrow-kind={preview.arrowKind} />
-      </svg>
-    </div>
-  );
-}
-
-function CrosshairOverlay({
-  horizontalTicks,
-  verticalTicks
-}: {
-  horizontalTicks: ReturnType<typeof buildCrosshairTicks>;
-  verticalTicks: ReturnType<typeof buildCrosshairTicks>;
-}) {
-  return (
-    <div className="crosshair-overlay" aria-hidden="true">
-      <div className="crosshair-axis crosshair-axis-vertical" />
-      <div className="crosshair-axis crosshair-axis-horizontal" />
-      {verticalTicks.map((tick) => (
-        <span
-          className={["crosshair-tick", "crosshair-tick-on-vertical", `crosshair-tick-${tick.kind}`].join(" ")}
-          key={`vertical-${tick.index}`}
-          style={{ top: `calc(${tick.position}px * var(--page-scale))` }}
-        />
-      ))}
-      {horizontalTicks.map((tick) => (
-        <span
-          className={["crosshair-tick", "crosshair-tick-on-horizontal", `crosshair-tick-${tick.kind}`].join(" ")}
-          key={`horizontal-${tick.index}`}
-          style={{ left: `calc(${tick.position}px * var(--page-scale))` }}
-        />
-      ))}
-    </div>
-  );
-}
-
 // A non-interactive ghost of the ring a template click will place, drawn from the SAME plan the
 // click commits (so what you see is exactly what lands). Only the parts NEW to this placement are
 // drawn — a full hexagon for a standalone insert, the open arc that shares the targeted edge for a
@@ -27144,37 +26704,6 @@ interface Spin3dState {
   lastClient?: { x: number; y: number };
   /** Engine provenance recorded into the persisted 3D model on flatten (best-effort). */
   engine?: Spin3dEngineProvenance;
-}
-
-/**
- * On-canvas "Generating 3D…" cue shown over a molecule while its FIRST conformer embed
- * runs (the one-time ~1–2s cost a prefetch cache-hit otherwise hides). Positioned in the
- * same page-coordinate frame the SpinOverlay uses (a % of the positioned canvas area), so
- * it lands on the molecule at any zoom. Purely additive chrome — never touches the document
- * or the conformer geometry. Its CSS fade-in is delayed so a fast cache-hit (~90ms, which
- * unmounts this almost immediately) never flashes it.
- */
-function Spin3dGeneratingCue({ box, atomCount, pageWidth, pageHeight }: {
-  box: { x: number; y: number; width: number; height: number };
-  atomCount: number;
-  pageWidth: number;
-  pageHeight: number;
-}) {
-  const centerX = box.x + box.width / 2;
-  const centerY = box.y + box.height / 2;
-  const leftPct = pageWidth > 0 ? (centerX / pageWidth) * 100 : 50;
-  const topPct = pageHeight > 0 ? (centerY / pageHeight) * 100 : 50;
-  return (
-    <div
-      aria-hidden="true"
-      data-spin3d-generating="true"
-      className="spin3d-generating-cue"
-      style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-    >
-      <span className="spin3d-generating-cue__spinner" />
-      <span>Generating 3D… ({atomCount} atoms)</span>
-    </div>
-  );
 }
 
 /**
@@ -27386,56 +26915,6 @@ function SpinOverlay({
       >
         Drag the molecule to rotate · click outside to flatten · Esc to cancel
       </text>
-    </svg>
-  );
-}
-
-function NativeTemplateGhostOverlay({
-  plan,
-  pageWidth,
-  pageHeight
-}: {
-  plan: NativeTemplatePlacementPlan;
-  pageWidth: number;
-  pageHeight: number;
-}) {
-  const atomById = new Map(plan.molecule.atoms.map((atom) => [atom.id, atom] as const));
-  const addedBondIds = new Set(plan.addedBondIds);
-  const ghostBonds = plan.molecule.bonds.filter((bond) => addedBondIds.has(bond.id));
-  const invalidAtomIds = new Set(nativeMoleculeInvalidAtomStates(plan.molecule).map((state) => state.atomId));
-  const touchedAtomIds = new Set<string>(plan.addedAtomIds);
-  ghostBonds.forEach((bond) => {
-    touchedAtomIds.add(bond.fromAtomId);
-    touchedAtomIds.add(bond.toAtomId);
-  });
-  const producesInvalidAtom = [...touchedAtomIds].some((atomId) => invalidAtomIds.has(atomId));
-  return (
-    <svg
-      className="native-template-ghost-surface"
-      data-ghost-invalid={producesInvalidAtom ? "true" : undefined}
-      aria-hidden="true"
-      viewBox={`0 0 ${pageWidth} ${pageHeight}`}
-    >
-      {ghostBonds.map((bond) => {
-        const from = atomById.get(bond.fromAtomId);
-        const to = atomById.get(bond.toAtomId);
-        return from && to ? (
-          <line
-            key={bond.id}
-            className="native-template-ghost-bond"
-            x1={from.x}
-            y1={from.y}
-            x2={to.x}
-            y2={to.y}
-          />
-        ) : null;
-      })}
-      {plan.addedAtomIds.map((atomId) => {
-        const atom = atomById.get(atomId);
-        return atom ? (
-          <circle key={atomId} className="native-template-ghost-atom" cx={atom.x} cy={atom.y} r={2.5} />
-        ) : null;
-      })}
     </svg>
   );
 }
@@ -27840,44 +27319,6 @@ function ArtStyleQaLayer({
       </output>
     </section>
   );
-}
-
-export function ObjectLayerContextMenu(props: {
-  rotateMoleculeAction?: CommandSpec;
-  arrowActions?: readonly CommandSpec[];
-  layoutActions?: readonly CommandSpec[];
-  tableActions?: readonly CommandSpec[];
-  bracketActions?: readonly CommandSpec[];
-  bondStereoActions?: readonly CommandSpec[];
-  objectId: string;
-  objectIndex: number;
-  objectCount: number;
-  targetKind: ObjectContextMenuState["targetKind"];
-  bondDepthContext?: ObjectContextMenuState["bondDepthContext"];
-  atomWarning?: ObjectContextMenuState["atomWarning"];
-  arrowStyleSource?: { title: string };
-  /** Read-only R/S or E/Z row for the right-clicked atom or bond (see `stereoReadoutRequest`). */
-  loadStereoReadout?: () => Promise<string | undefined>;
-  position: ClientPoint;
-  onInvoke(commandId: string): void;
-  onFocusReturn?(): void;
-  onDismiss?(): void;
-}) {
-  return <CanvasContextMenu key={`${props.objectId}:${props.position.x}:${props.position.y}`}
-    {...props} items={buildObjectCanvasMenu(props)} label="Object layer options"
-    onDismiss={props.onDismiss ?? (() => {})} />;
-}
-
-/** Right-click menu for bare page: what you can still do when nothing is under the pointer. */
-export function PageContextMenu(props: {
-  position: ClientPoint;
-  onInvoke(commandId: string): void;
-  onFocusReturn?(): void;
-  onDismiss?(): void;
-}) {
-  return <CanvasContextMenu key={`${props.position.x}:${props.position.y}`}
-    {...props} items={pageCanvasMenu} label="Page options" targetKind="page"
-    onDismiss={props.onDismiss ?? (() => {})} />;
 }
 
 function normalizedRect(startPoint: ClientPoint, latestPoint: ClientPoint): {
@@ -34259,142 +33700,6 @@ function ProjectedPlaneTiltReadout({ label, limited }: { label: string; limited:
     >
       {label}
     </span>
-  );
-}
-
-function NativeBondGrowthPreview({
-  atom,
-  candidateDirections,
-  direction,
-  object
-}: {
-  atom: MoleculeObject["atoms"][number];
-  candidateDirections: ClientPoint[];
-  direction: ClientPoint;
-  object: MoleculeObject;
-}) {
-  const start = {
-    x: atom.x - object.x,
-    y: atom.y - object.y
-  };
-  const previewLength = 30;
-  const headLength = 7;
-  const headWidth = 4.5;
-  const arrows = candidateDirections.length > 0 ? candidateDirections : [direction];
-
-  return (
-    <g className="native-bond-growth-preview" data-preview-atom-id={atom.id}>
-      {arrows.map((candidateDirection, index) => {
-        const selected = directionsNearlyEqual(candidateDirection, direction);
-        const end = {
-          x: start.x + candidateDirection.x * previewLength,
-          y: start.y + candidateDirection.y * previewLength
-        };
-        const headBase = {
-          x: end.x - candidateDirection.x * headLength,
-          y: end.y - candidateDirection.y * headLength
-        };
-        const normal = {
-          x: -candidateDirection.y,
-          y: candidateDirection.x
-        };
-        const headPoints = [
-          end,
-          {
-            x: headBase.x + normal.x * headWidth,
-            y: headBase.y + normal.y * headWidth
-          },
-          {
-            x: headBase.x - normal.x * headWidth,
-            y: headBase.y - normal.y * headWidth
-          }
-        ].map((point) => `${point.x},${point.y}`).join(" ");
-        const suffix = selected ? "selected" : "alternate";
-
-        return (
-          <g
-            className={`native-bond-preview-option native-bond-preview-option-${suffix}`}
-            data-preview-option={suffix}
-            key={`${candidateDirection.x.toFixed(3)}-${candidateDirection.y.toFixed(3)}-${index}`}
-          >
-            <line
-              className={`native-bond-preview-arrow native-bond-preview-arrow-${suffix}`}
-              x1={start.x}
-              y1={start.y}
-              x2={end.x}
-              y2={end.y}
-            />
-            <polygon
-              className={`native-bond-preview-arrow-head native-bond-preview-arrow-head-${suffix}`}
-              points={headPoints}
-            />
-          </g>
-        );
-      })}
-      <circle
-        className="native-atom-hover"
-        cx={start.x}
-        cy={start.y}
-        r="8"
-      />
-    </g>
-  );
-}
-
-function directionsNearlyEqual(left: ClientPoint, right: ClientPoint): boolean {
-  return Math.hypot(left.x - right.x, left.y - right.y) < 0.01;
-}
-
-function NativeFreeformBondPreview({
-  atom,
-  newAtomPoint,
-  object,
-  targetAtom
-}: {
-  atom: MoleculeObject["atoms"][number];
-  newAtomPoint: ClientPoint;
-  object: MoleculeObject;
-  targetAtom?: MoleculeObject["atoms"][number];
-}) {
-  const start = {
-    x: atom.x - object.x,
-    y: atom.y - object.y
-  };
-  const end = {
-    x: newAtomPoint.x - object.x,
-    y: newAtomPoint.y - object.y
-  };
-
-  return (
-    <g className="native-freeform-bond-preview" data-freeform-preview-atom-id={atom.id}>
-      <line
-        className="native-bond-freeform-line"
-        x1={start.x}
-        y1={start.y}
-        x2={end.x}
-        y2={end.y}
-      />
-      <circle
-        className="native-atom-hover"
-        cx={start.x}
-        cy={start.y}
-        r="8"
-      />
-      <circle
-        className="native-freeform-endpoint"
-        cx={end.x}
-        cy={end.y}
-        r="3.5"
-      />
-      {targetAtom ? (
-        <circle
-          className="native-freeform-target-atom"
-          cx={targetAtom.x - object.x}
-          cy={targetAtom.y - object.y}
-          r="9.5"
-        />
-      ) : null}
-    </g>
   );
 }
 
