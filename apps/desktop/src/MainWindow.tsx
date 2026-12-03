@@ -113,7 +113,7 @@ import {
 } from "./openWarnings";
 import { modifierHint, type HeldModifiers, type ModifierHintContext, type ModifierHintInteraction } from "./modifierHints";
 import { DocumentTabList, type DocumentTabListHandle } from "./DocumentTabList";
-import { modifierLabels } from "./modifierLabels";
+import "./modifierLabels";
 import {
   Fragment,
   createElement,
@@ -1169,17 +1169,54 @@ import {
 import { useStableCallbacks } from "./documentWindow/canvas/useStableCallbacks";
 import {
   capitalizeLabel, clamp, clientPointDistance, clientPointIsInsideRect, cssEscapeIdentifier, degreesToRadians, formatSvgNumber,
-  markFrame, pageScaledCssPx, radiansToDegrees
+  markFrame, radiansToDegrees
 } from "./documentWindow/canvasPrimitives";
+import { guardedClipboardPasteDecision } from "./documentWindow/clipboard/clipboardPasteDecision";
+import {
+  type SelectionClipboardPasteState, initialSelectionClipboardPasteState, nextSelectionClipboardPastePlacement,
+  selectionClipboardPastePoint, selectionClipboardPayloadKey, selectionClipboardTextItems, shouldLetSystemClipboardHandleCommand
+} from "./documentWindow/clipboard/selectionClipboardPlacement";
+import { alignModeForCommandId, distributeAxisForCommandId, isLayerCommandId } from "./documentWindow/commands/layoutCommandIds";
+import {
+  type ObjectStyleCommandApplyResult, type ObjectStyleRingOverrideMode, applyObjectStyleCommandToMoleculeRings,
+  objectStyleResultWithRingOverrideChoice
+} from "./documentWindow/commands/moleculeRingStyleCommands";
+import {
+  atomHasImplicitHydrogen, chargeMarkEndpointAtPoint, chargeValueForToolCommand, mechanismArrowKindForToolCommand
+} from "./documentWindow/commands/toolCommandSpecs";
 import {
   documentObjectCenter, findDocumentObject, graphicObjectIsFreehandPath, isNativeMoleculeGraph
 } from "./documentWindow/documentLookup";
+import {
+  type RetainedObjectMoveTarget, graphicObjectIdsForCssDragPreview, mechanismArrowIdsForMovePreview, objectIdsForRetainedMovePreview,
+  restoreRetainedObjectMoveTargets, retainedObjectMoveTargets, translateRetainedObjectMoveTargets
+} from "./documentWindow/gestures/objectMovePreview";
+import {
+  appendFreehandDragPoint, freehandArtPreviewPathD, freehandPointFromPointerEvent, pathArtPreviewControlPlans, pathArtPreviewPathD,
+  pathCloseTolerance, penControlDragThreshold, resetFreehandArtPreviewPath
+} from "./documentWindow/gestures/pathArtPreview";
+import {
+  nativeDoubleBondSidePreviewFromHit, nativeTemplatePreviewKey, nativeTemplatePreviewTargetKey, shouldBlockPendingInlineEditorCanvasKey,
+  shouldReplanNativeTemplatePreview
+} from "./documentWindow/gestures/templatePreview";
+import {
+  SPIN_AXIS_Z, cumulativeObjectResizeScale, cumulativeRotationReadoutDegrees, documentObjectProjectedPlaneTiltVectorFromDrag,
+  manualRotationDeltaDegrees, nativeMoleculeObjectIdsForGroupProjectedPlaneTilt, nativePlacementRotationDegrees,
+  objectResizeInputDraftPercent, objectResizeReadoutPercent, objectResizeScaleFromDrag, objectResizeStretches,
+  parseObjectResizeInputPercent, parseRotationInputDegrees, projectedPlaneTiltCommitHistory, projectedPlaneTiltRadiansFromDrag,
+  projectedPlaneTiltReadoutDegrees, projectedPlaneTiltReadoutLabel, projectedPlaneTiltVectorFromDrag, rotateSpin3dXY,
+  rotationInputDraftDegrees, rotationInputHomeDraftDegrees, rotationReadoutDegrees
+} from "./documentWindow/gestures/transformInputMath";
+import {
+  clientPointFromGesture, findNearestCrossingHit, pagePointFromRenderedPageRect, shouldUseViewportWheelZoom
+} from "./documentWindow/gestures/viewportHelpers";
 import { FileWarningsList } from "./documentWindow/prompts/FileWarningsList";
 import {
   ImportedPageFitPrompt, type ImportedPageFitPromptState, MoleculeStyleOverridePrompt, exportDialogBackdropStyle,
   exportDialogFooterStyle, exportDialogHintStyle, exportDialogPanelStyle, exportDialogTitleStyle, exportDialogWarningStyle,
   pageFitPromptLayoutLabel, pageFitRecommendedLabel
 } from "./documentWindow/prompts/inViewportPrompts";
+import { proposalReviewAfterOpen, proposalWindowLifecycle, settleAnalysisWindowOpen } from "./documentWindow/proposalWindowLifecycle";
 import {
   DOUBLE_PRESS_SCREEN_PX, type SelectionPressSample, type TransformHandlePressKind, type TransformHandlePressSample,
   isSelectionDoublePress, isTransformHandleDoublePress
@@ -1219,6 +1256,15 @@ import {
   nativeBondToolStatusLabel, nativePlacementStatusLabel, nativeReactionArrowStatusLabel, nativeTemplateFallbackReasonText,
   nativeTemplateStatusForApplication, nativeTemplateStatusLabel
 } from "./documentWindow/status/placementStatusText";
+import {
+  electronMarkSpecStatusNoun, eyedropperChooseTargetStatusLabel, eyedropperSameTargetStatusLabel, eyedropperStatusLabel,
+  formatAnalysisRunStatus, formatAnalysisStatus, formatValidationFailure, freehandArtStatusLabel, nativePlaceholderAtomStatus,
+  nativeTextObjectLabel, objectStyleResultStatus, pathArtDrawStatusLabel, scissorsStatusLabel, selectToolStatusLabel,
+  selectedNativeTextObjectLabel, validationResultReport
+} from "./documentWindow/status/statusText";
+import {
+  TOOLSET_STAGGER_STEP_PX, createDefaultToolsetPositions, defaultToolsetPosition, toolsetStaggerIndex, updateVisibleToolsets
+} from "./documentWindow/toolsetPositions";
 import type {
   ClientPoint, NativeTextEditorChange, ObjectMouseEvent, ObjectPointerEvent, PaletteDragState, PalettePosition, RulerFrame,
   WebKitGestureEvent
@@ -1229,7 +1275,7 @@ import type {
   HoveredNativeAtom, NativeBondDragState, NativeBondEditDragState, NativeDoubleBondSidePreview, NativePartDragState,
   NativePlacementDragState, ObjectDragState, ObjectResizeCorner, ObjectResizeDragState, ObjectResizeInputState,
   ObjectResizeReadoutState, ObjectResizeScale, ObjectRotateDragState, ObjectRotateReadoutState, ObjectTransformPreviewState,
-  PathArtDrawKind, PathArtDrawNode, PathArtDrawState, PathArtPreviewState, ProjectedPlaneTiltDragState, ProjectedPlaneTiltReadoutState,
+  PathArtDrawKind, PathArtDrawState, PathArtPreviewState, ProjectedPlaneTiltDragState, ProjectedPlaneTiltReadoutState,
   RotationInputDraftDocumentResult, RotationInputState, SelectedGraphicPathNodeState, Spin3dRotateSnapshot, TapeMeasureDragState,
   TapeMeasureOverlayState, TextResizeEdge, TextResizeState
 } from "./documentWindow/types/gestureStateTypes";
@@ -1244,19 +1290,29 @@ export {
   EraserSweepPreviewOverlay, ObjectLayerContextMenu, PageContextMenu, SelectionLassoOverlay, SelectionMarqueeOverlay,
   TapeMeasureOverlay, activeNativeTargetShortcutCommand, applyEraserSweep, applyLayerCommandToDocumentSelection,
   bondDepthCommandIdForObjectLayerCommand, bondDepthContextFromNativeSelection, bondDepthRefsFromNativeSelection,
-  crossingClearPatchesForObjectLayerPlacement, editorPageSvgSurfaceIncludesObject, eraserSweepInSelectionRect, eraserSweepMoleculePart,
-  eraserSweepStatus, graphicArtTransformPreviewSvgDataUrl, groupedDragObjectIdsForPointer, hoveredNativeTargetShortcutCommand,
-  isSelectionDoublePress, nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit,
+  crossingClearPatchesForObjectLayerPlacement, cumulativeObjectResizeScale, cumulativeRotationReadoutDegrees,
+  documentObjectProjectedPlaneTiltVectorFromDrag, editorPageSvgSurfaceIncludesObject, electronMarkSpecStatusNoun,
+  eraserSweepInSelectionRect, eraserSweepMoleculePart, eraserSweepStatus, graphicArtTransformPreviewSvgDataUrl,
+  groupedDragObjectIdsForPointer, hoveredNativeTargetShortcutCommand, initialSelectionClipboardPasteState, isSelectionDoublePress,
+  manualRotationDeltaDegrees, nativeContextMenuSelectionFromHit, nativeContextMenuSelectionResolutionFromHit,
   nativeDeleteTargetFromSelectionPart, nativeMoleculeFragmentSelections, nativeMoleculeObjectAtPoint,
   nativeMoleculeRingSelectionFromPoint, nativeMoleculeRingSelectionFromPointerTarget, nativeMoleculeSelectionDragIntent,
-  nativeMoleculeSelectionHasVisibleTargets, nativeSelectionFromHit, nativeSelectionWithHitToggled, nativeTemplateFallbackReasonText,
-  nativeTemplateStatusForApplication, nativeWarningSuppressionScopeForSelection, planBondDepthPatches, pruneNativeMoleculePart,
-  reorderSelectedDocumentObjectWithCrossingDefaults, selectionInSelectionLasso, selectionInSelectionPolygon, selectionInSelectionRect,
-  shouldActivateDocumentObject, shouldDragDocumentObject, shouldOpenMoleculeEditorFromObjectClick, visualSelectionBounds
+  nativeMoleculeSelectionHasVisibleTargets, nativePlaceholderAtomStatus, nativePlacementRotationDegrees, nativeSelectionFromHit,
+  nativeSelectionWithHitToggled, nativeTemplateFallbackReasonText, nativeTemplatePreviewKey, nativeTemplatePreviewTargetKey,
+  nativeTemplateStatusForApplication, nativeWarningSuppressionScopeForSelection, nextSelectionClipboardPastePlacement,
+  objectResizeInputDraftPercent, objectResizeReadoutPercent, objectResizeScaleFromDrag, objectResizeStretches,
+  pagePointFromRenderedPageRect, parseObjectResizeInputPercent, parseRotationInputDegrees, planBondDepthPatches,
+  projectedPlaneTiltCommitHistory, projectedPlaneTiltRadiansFromDrag, projectedPlaneTiltReadoutDegrees, projectedPlaneTiltReadoutLabel,
+  projectedPlaneTiltVectorFromDrag, proposalReviewAfterOpen, proposalWindowLifecycle, pruneNativeMoleculePart,
+  reorderSelectedDocumentObjectWithCrossingDefaults, rotationInputDraftDegrees, rotationInputHomeDraftDegrees, rotationReadoutDegrees,
+  selectionClipboardPastePoint, selectionClipboardPayloadKey, selectionClipboardTextItems, selectionInSelectionLasso,
+  selectionInSelectionPolygon, selectionInSelectionRect, settleAnalysisWindowOpen, shouldActivateDocumentObject,
+  shouldBlockPendingInlineEditorCanvasKey, shouldDragDocumentObject, shouldLetSystemClipboardHandleCommand,
+  shouldOpenMoleculeEditorFromObjectClick, shouldReplanNativeTemplatePreview, shouldUseViewportWheelZoom, visualSelectionBounds
 };
 export type {
   BondDepthCommandId, BondDepthContext, EraserMoleculePart, EraserSweep, LayerCommandSelectionResult, NativeMoleculeRingSelectionPart,
-  NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, SelectionPressSample
+  NativeMoleculeSelectionDragIntent, NativeMoleculeSelectionPart, SelectionClipboardPasteState, SelectionPressSample
 };
 
 // Re-exported so existing tests can keep importing it from "./MainWindow" while the
@@ -1290,31 +1346,9 @@ type OpenDocumentContentsOptions = {
   onStatus?: (status: string) => void;
 };
 
-type SelectionClipboardSourceAction = "copy" | "cut" | "external";
-
-export interface SelectionClipboardPasteState {
-  key: string;
-  pasteCount: number;
-  sourceAction: SelectionClipboardSourceAction;
-  /** Page point the last paste was aimed at, when it was aimed at the pointer. */
-  anchor?: ClientPoint;
-  /** First clamped centre in this run, shared by native and imported clipboard content. */
-  origin?: ClientPoint;
-  /** Any intervening document edit, selection change or history navigation ends the run. */
-  document?: ChemDraftDocument;
-}
 // Width/height are kept as strings so the inputs stay editable (mid-typing "1." etc.);
 // they are parsed + validated on Apply.
 type CustomPageSizeDialogState = PageSizeDraft;
-type ObjectStyleRingOverrideMode = "prompt" | "keep" | "clear";
-type ObjectStyleCommandApplyResult = {
-  document: ChemDraftDocument;
-  handled: boolean;
-  targeted: boolean;
-  message: string;
-  needsRingOverrideChoice?: boolean;
-  ringOverrideObjectIds?: string[];
-};
 type MoleculeStyleOverridePromptState = {
   commandId: string;
   target: GraphicStylePaintTarget;
@@ -1449,34 +1483,9 @@ const INTERACTIVE_3D_POST_OPEN_POLL_COUNT = 8;
 const INTERACTIVE_3D_POST_OPEN_POLL_MS = 90;
 const FREEFORM_BOND_DRAG_THRESHOLD = 6;
 const DOUBLE_BOND_SIDE_DRAG_THRESHOLD = 4;
-const PROJECTED_PLANE_TILT_DRAG_PX = 360;
 const OBJECT_DRAG_THRESHOLD = 4;
 const GRAPHIC_HANDLE_DRAG_THRESHOLD = 1;
-const PEN_CONTROL_DRAG_THRESHOLD_PX = 10;
 const LASSO_POINT_SPACING_PX = 3;
-const OBJECT_RESIZE_MIN_SCALE = 0.12;
-// The shared decision retains pictures when a table is refused or only holds a figure caption;
-// what is neither a selection nor a table gets the paste inspection with its SVG-as-picture rules.
-function tableClipboardDecisionBeforePicture(payload: ClipboardReadPayload) {
-  return tableClipboardPasteDecision(payload, html => new DOMParser().parseFromString(html, "text/html"), inspectPastePayload);
-}
-
-type GuardedClipboardPaste =
-  | { kind: "refused"; message: string }
-  | { kind: "decided"; payload: ClipboardReadPayload; decision: TableClipboardPasteDecision };
-
-/**
- * One order for every paste entry point: the size guard on the raw read first (an oversized
- * chemistry flavor refuses with its own message and never falls back), then the private selection
- * and tables, read only from admitted flavors, then the inspection for everything else.
- */
-function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipboardPaste {
-  // The private selection parser also copies text; admit flavors before trying it.
-  const payload = guardClipboardPayload(read);
-  const refusal = clipboardChemistrySizeRefusal(payload);
-  if (refusal) return { kind: "refused", message: refusal };
-  return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
-}
 
 
 const NUMERIC_ENTRY_DURING_DRAG_STATUS = "Finish the current drag, then enter a value";
@@ -1526,7 +1535,6 @@ export function startMainWindowPerfProbe(): void {
 }
 /** Whether this page load already asked the native side for a crash note from the last run. */
 let pendingCrashNoteChecked = false;
-const SELECTION_CLIPBOARD_PASTE_OFFSET_PX = 24;
 const artBooleanOperationByCommandId: Record<string, NativeArtBooleanOperation> = {
   [artBooleanOperationCommandIds.union]: "union",
   [artBooleanOperationCommandIds.subtract]: "subtract",
@@ -1592,51 +1600,11 @@ export function spin3dHydrogenWarnings(molecule: MoleculeObject): string[] {
 // fine for small structures, catastrophic for a 60-atom branched chain.
 const SPIN_IN_PAGE_MAX_ATOMS = 30;
 
-// Unit axes (math frame: x right, y up, z toward viewer) for composing the per-drag
-// rotation quaternion that 3D-backed X/Y/Z rotation feeds into flattenSpunMolecule.
-const SPIN_AXIS_X: Vec3 = [1, 0, 0];
-const SPIN_AXIS_Y: Vec3 = [0, 1, 0];
-const SPIN_AXIS_Z: Vec3 = [0, 0, 1];
-
 // A committed flatten always emits "perspective-cleanup" (see packages/chem-core/src/perspective.ts) —
 // expected on every reprojection, not a caveat — so every status built from FlattenSpunOutcome.warnings
 // drops it the same way commitSpinFlatten's own `meaningful` filter does.
 export function flattenWarningMessages(warnings: readonly FlattenWarning[]): string[] {
   return warnings.filter((warning) => warning.code !== "perspective-cleanup").map((warning) => warning.message);
-}
-
-function selectToolStatusLabel(): string {
-  return drawingToolStatusLabel("tool.select", "Selection Tool");
-}
-
-function pathArtDrawStatusLabel(pathKind: PathArtDrawKind, nodeCount?: number): string {
-  const countLabel = nodeCount === undefined ? "" : ` (${nodeCount})`;
-  return pathKind === "bezier"
-    ? `Pen: click points${countLabel}; drag handles; Enter ends, Esc cancels`
-    : `Polyline: click points${countLabel}; Backspace removes point; Enter/double-click ends, Esc cancels`;
-}
-
-function freehandArtStatusLabel(commandId: string): string {
-  return drawingToolStatusLabel(commandId, commandId === "tool.art.brush" ? "Brush" : "Pencil");
-}
-
-function scissorsStatusLabel(action = "click path to split"): string {
-  return `Scissors: ${action}; click path for more; Esc exits`;
-}
-
-function eyedropperStatusLabel(target: GraphicStylePaintTarget): string {
-  const targetLabel = target === "fill" ? "Fill" : "Stroke";
-  return `Eyedropper: ${targetLabel} target selected; click source art; switch Fill/Stroke, ${modifierLabels().optionGlyph} click copies all; Esc exits`;
-}
-
-function eyedropperChooseTargetStatusLabel(target: GraphicStylePaintTarget): string {
-  const targetLabel = target === "fill" ? "Fill" : "Stroke";
-  return `Eyedropper: click ${targetLabel.toLowerCase()} target art; then click source; Esc exits`;
-}
-
-function eyedropperSameTargetStatusLabel(target: GraphicStylePaintTarget): string {
-  const targetLabel = target === "fill" ? "Fill" : "Stroke";
-  return `Eyedropper: ${targetLabel} target selected; click different source art; switch Fill/Stroke, ${modifierLabels().optionGlyph} click copies all; Esc exits`;
 }
 
 /** Persisted per-tool "draw new arrows like this" defaults (documentWorkflow's session registry). */
@@ -1729,13 +1697,6 @@ function isCanvasDrawingPress(canvas: HTMLElement, event: { target: EventTarget 
   // Rulers are pointer-transparent, so their occupied strips also need a point check.
   const inset = canvas.classList.contains("rulers-visible") ? RULER_THICKNESS : 0;
   return x >= inset && y >= inset && x < canvas.clientWidth && y < canvas.clientHeight;
-}
-
-function inspectPastePayload(payload: ClipboardReadPayload): ClipboardDetectedPayload {
-  return inspectClipboardPayload({
-    ...payload,
-    types: payload.types.map((type) => type.trim().toLowerCase() === "public.svg-image" ? "public.svg" : type)
-  });
 }
 
 function molecularInspectorSubject(molecule: MoleculeObject, document: ChemDraftDocument): string {
@@ -24802,252 +24763,6 @@ export function MainWindow({
   );
 }
 
-function applyObjectStyleCommandToMoleculeRings(
-  currentDocument: ChemDraftDocument,
-  commandId: string,
-  target: GraphicStylePaintTarget,
-  ringTargets: readonly NativeMoleculeRingTarget[]
-): ObjectStyleCommandApplyResult {
-  const unsupportedRingResult = (message: string): ObjectStyleCommandApplyResult => ({
-    document: currentDocument,
-    handled: true,
-    targeted: false,
-    message
-  });
-
-  const applyToRings = (
-    update: (document: ChemDraftDocument, target: NativeMoleculeRingTarget) => ChemDraftDocument,
-    singularMessage: string,
-    pluralMessage: string
-  ): ObjectStyleCommandApplyResult => ({
-    document: ringTargets.reduce(update, currentDocument),
-    handled: true,
-    targeted: ringTargets.length > 0,
-    message: ringTargets.length === 1 ? singularMessage : pluralMessage
-  });
-
-  const noneCommand = objectStyleNoneCommands.find((command) => command.id === commandId);
-  if (noneCommand) {
-    return noneCommand.target === "fill"
-      ? applyToRings(
-          (nextDocument, ringTarget) => applyMoleculeRingFillNone(nextDocument, ringTarget),
-          "Removed selected ring fill",
-          `Removed ${ringTargets.length} selected ring fills`
-        )
-      : unsupportedRingResult("Selected rings do not have an Art stroke");
-  }
-
-  const paintType = objectPaintTypeForCommand(commandId);
-  if (paintType) {
-    if (target !== "fill") {
-      return unsupportedRingResult("Selected rings do not have an Art stroke");
-    }
-    if (paintType === "none") {
-      return applyToRings(
-        (nextDocument, ringTarget) => applyMoleculeRingFillNone(nextDocument, ringTarget),
-        "Removed selected ring fill",
-        `Removed ${ringTargets.length} selected ring fills`
-      );
-    }
-    if (paintType === "solid") {
-      return applyToRings(
-        (nextDocument, ringTarget) => applyMoleculeRingFillColor(
-          nextDocument,
-          ringTarget,
-          moleculeRingSolidFallbackColor(currentDocument, ringTarget)
-        ),
-        "Updated selected ring fill paint",
-        `Updated ${ringTargets.length} selected ring fill paints`
-      );
-    }
-    return unsupportedRingResult("Selected rings support solid fill only");
-  }
-
-  const opacity = objectOpacityForCommand(commandId);
-  if (opacity) {
-    return opacity.key === "fillOpacity"
-      ? applyToRings(
-          (nextDocument, ringTarget) => applyMoleculeRingFillOpacity(nextDocument, ringTarget, opacity.value),
-          "Updated selected ring fill opacity",
-          `Updated ${ringTargets.length} selected ring fill opacities`
-        )
-      : unsupportedRingResult("Selected rings do not have object opacity");
-  }
-
-  const disabledEffectKind = objectEffectDisableForCommand(commandId);
-  if (disabledEffectKind) {
-    return applyToRings(
-      (nextDocument, ringTarget) => deactivateMoleculeRingEffect(nextDocument, ringTarget, disabledEffectKind),
-      `Disabled selected ring ${disabledEffectKind} effect`,
-      `Disabled ${ringTargets.length} selected ring ${disabledEffectKind} effects`
-    );
-  }
-
-  const effectKind = objectEffectForCommand(commandId);
-  if (effectKind) {
-    return applyToRings(
-      (nextDocument, ringTarget) => applyMoleculeRingEffect(nextDocument, ringTarget, effectKind),
-      effectKind === "none" ? "Cleared selected ring effects" : `Applied selected ring ${effectKind} effect`,
-      effectKind === "none"
-        ? `Cleared ${ringTargets.length} selected ring effects`
-        : `Applied ${ringTargets.length} selected ring ${effectKind} effects`
-    );
-  }
-
-  const effectColor = objectEffectColorForCommand(commandId);
-  if (effectColor) {
-    return applyToRings(
-      (nextDocument, ringTarget) =>
-        applyMoleculeRingEffectColor(nextDocument, ringTarget, effectColor.effectKind, effectColor.color),
-      `Updated selected ring ${effectColor.effectKind} color`,
-      `Updated ${ringTargets.length} selected ring ${effectColor.effectKind} colors`
-    );
-  }
-
-  const effectOpacity = objectEffectOpacityForCommand(commandId);
-  if (effectOpacity) {
-    return applyToRings(
-      (nextDocument, ringTarget) =>
-        applyMoleculeRingEffectOpacity(nextDocument, ringTarget, effectOpacity.effectKind, effectOpacity.opacity),
-      `Updated selected ring ${effectOpacity.effectKind} opacity`,
-      `Updated ${ringTargets.length} selected ring ${effectOpacity.effectKind} opacities`
-    );
-  }
-
-  const effectSize = objectEffectSizeForCommand(commandId);
-  if (effectSize) {
-    return applyToRings(
-      (nextDocument, ringTarget) =>
-        applyMoleculeRingEffectSize(nextDocument, ringTarget, effectSize.effectKind, effectSize.size),
-      `Updated selected ring ${effectSize.effectKind} size`,
-      `Updated ${ringTargets.length} selected ring ${effectSize.effectKind} sizes`
-    );
-  }
-
-  const selectedColor = objectColorForCommand(commandId);
-  if (selectedColor) {
-    return target === "fill"
-      ? applyToRings(
-          (nextDocument, ringTarget) => applyMoleculeRingFillColor(nextDocument, ringTarget, selectedColor),
-          "Updated selected ring fill",
-          `Updated ${ringTargets.length} selected ring fills`
-        )
-      : unsupportedRingResult("Selected rings do not have an Art stroke");
-  }
-
-  return { document: currentDocument, handled: false, targeted: false, message: "" };
-}
-
-function objectStyleResultWithRingOverrideChoice(
-  currentDocument: ChemDraftDocument,
-  result: ObjectStyleCommandApplyResult,
-  moleculeObjectIds: readonly string[],
-  mode: ObjectStyleRingOverrideMode
-): ObjectStyleCommandApplyResult {
-  if (!result.handled || !result.targeted) {
-    return result;
-  }
-
-  const objectIdsWithRingOverrides = moleculeObjectIdsWithRingOverrides(currentDocument, moleculeObjectIds);
-  if (objectIdsWithRingOverrides.length === 0) {
-    return result;
-  }
-
-  if (mode === "clear") {
-    return {
-      ...result,
-      document: clearMoleculeRingStyles(result.document, objectIdsWithRingOverrides),
-      message: `${result.message}; cleared ring overrides`
-    };
-  }
-
-  if (mode === "keep") {
-    return result;
-  }
-
-  return {
-    ...result,
-    document: currentDocument,
-    needsRingOverrideChoice: true,
-    ringOverrideObjectIds: objectIdsWithRingOverrides
-  };
-}
-
-function moleculeObjectIdsWithRingOverrides(
-  document: ChemDraftDocument,
-  objectIds: readonly string[]
-): string[] {
-  return objectIds.filter((objectId) => {
-    const object = findDocumentObject(document, objectId);
-    if (object?.type !== "molecule") {
-      return false;
-    }
-
-    const ringStyles = object.style.ringStyles;
-    return Boolean(
-      ringStyles &&
-      typeof ringStyles === "object" &&
-      !Array.isArray(ringStyles) &&
-      Object.keys(ringStyles).length > 0
-    );
-  });
-}
-
-function moleculeRingSolidFallbackColor(
-  document: ChemDraftDocument,
-  target: NativeMoleculeRingTarget
-): string {
-  const object = findDocumentObject(document, target.objectId);
-  if (object?.type !== "molecule") {
-    return "#111111";
-  }
-
-  const ringStyle = moleculeRingStyleRecord(object.style.ringStyles, target.ringKey);
-  const ringPaint = graphicPaintRecordColor(ringStyle.fillPaint);
-  if (ringPaint) {
-    return ringPaint;
-  }
-
-  const ringFillColor = metadataStyleString(ringStyle.fillColor);
-  if (ringFillColor && ringFillColor.toLowerCase() !== "none") {
-    return ringFillColor;
-  }
-
-  const objectPaint = graphicPaintRecordColor(object.style.fillPaint);
-  if (objectPaint) {
-    return objectPaint;
-  }
-
-  const objectFillColor = metadataStyleString(object.style.fillColor);
-  return objectFillColor && objectFillColor.toLowerCase() !== "none"
-    ? objectFillColor
-    : "#111111";
-}
-
-function moleculeRingStyleRecord(value: unknown, ringKey: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-
-  const style = (value as Record<string, unknown>)[ringKey];
-  return style && typeof style === "object" && !Array.isArray(style)
-    ? style as Record<string, unknown>
-    : {};
-}
-
-function graphicPaintRecordColor(value: unknown): string | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-
-  const paint = value as Record<string, unknown>;
-  return paint.kind === "solid" ? metadataStyleString(paint.color) : undefined;
-}
-
-function metadataStyleString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
 export function createDefaultExportDialogState(
   document: ChemDraftDocument,
   destinationDirectory?: string,
@@ -25083,803 +24798,8 @@ export function createDefaultExportDialogState(
   };
 }
 
-function freehandPointFromPointerEvent(point: ClientPoint, event: Pick<ObjectPointerEvent, "pressure">): GraphicFreehandPoint {
-  const pressure = typeof event.pressure === "number" && Number.isFinite(event.pressure) && event.pressure > 0
-    ? clamp(event.pressure, 0, 1)
-    : 0.5;
-  return {
-    x: point.x,
-    y: point.y,
-    pressure
-  };
-}
-
-function appendFreehandDragPoint(drag: FreehandArtDragState, point: GraphicFreehandPoint): void {
-  const previous = drag.points[drag.points.length - 1];
-  if (
-    previous &&
-    Math.hypot(previous.x - point.x, previous.y - point.y) < 0.75 &&
-    Math.abs((previous.pressure ?? 0.5) - (point.pressure ?? 0.5)) < 0.01
-  ) {
-    return;
-  }
-  drag.points.push(point);
-}
-
-function resetFreehandArtPreviewPath(path: SVGPathElement | null): void {
-  if (!path) {
-    return;
-  }
-
-  path.removeAttribute("d");
-  path.removeAttribute("stroke");
-  path.removeAttribute("stroke-width");
-  path.removeAttribute("data-active");
-}
-
-function freehandArtPreviewPathD(points: readonly GraphicFreehandPoint[]): string {
-  const [first, ...rest] = points;
-  if (!first) {
-    return "";
-  }
-
-  if (rest.length === 0) {
-    return `M ${formatSvgNumber(first.x)} ${formatSvgNumber(first.y)} L ${formatSvgNumber(first.x + 0.01)} ${formatSvgNumber(first.y)}`;
-  }
-
-  return [
-    `M ${formatSvgNumber(first.x)} ${formatSvgNumber(first.y)}`,
-    ...rest.map((point) => `L ${formatSvgNumber(point.x)} ${formatSvgNumber(point.y)}`)
-  ].join(" ");
-}
-
-function pathArtPreviewPathD(preview: PathArtPreviewState): string {
-  const nodes = preview.nodes.map((node) => ({ ...node }));
-  const lastNode = nodes[nodes.length - 1];
-  if (
-    preview.latestPoint &&
-    (!lastNode || clientPointDistance(lastNode.point, preview.latestPoint) >= 0.75)
-  ) {
-    nodes.push({ point: preview.latestPoint });
-  }
-
-  const [first, ...rest] = nodes;
-  if (!first) {
-    return "";
-  }
-
-  if (rest.length === 0) {
-    return `M ${formatSvgNumber(first.point.x)} ${formatSvgNumber(first.point.y)} L ${formatSvgNumber(first.point.x + 0.01)} ${formatSvgNumber(first.point.y)}`;
-  }
-
-  const commands = [`M ${formatSvgPreviewPoint(first.point)}`];
-  for (let index = 1; index < nodes.length; index += 1) {
-    commands.push(pathArtPreviewSegmentCommand(preview.pathKind, nodes[index - 1]!, nodes[index]!));
-  }
-  if (preview.closed) {
-    const last = nodes[nodes.length - 1]!;
-    if (preview.pathKind === "bezier" && (last.outControl || first.inControl)) {
-      commands.push(pathArtPreviewSegmentCommand(preview.pathKind, last, first));
-    }
-    commands.push("Z");
-  }
-  return commands.join(" ");
-}
-
-function pathArtPreviewControlPlans(preview: PathArtPreviewState): Array<{
-  anchor: ClientPoint;
-  index: number;
-  kind: "in" | "out";
-  point: ClientPoint;
-}> {
-  if (preview.pathKind !== "bezier") {
-    return [];
-  }
-
-  return preview.nodes.flatMap((node, index) => [
-    node.inControl ? {
-      anchor: node.point,
-      index,
-      kind: "in" as const,
-      point: node.inControl
-    } : undefined,
-    node.outControl ? {
-      anchor: node.point,
-      index,
-      kind: "out" as const,
-      point: node.outControl
-    } : undefined
-  ].filter((control): control is {
-    anchor: ClientPoint;
-    index: number;
-    kind: "in" | "out";
-    point: ClientPoint;
-  } => control !== undefined));
-}
-
-function pathArtPreviewSegmentCommand(
-  pathKind: PathArtDrawKind,
-  startNode: PathArtDrawNode,
-  endNode: PathArtDrawNode
-): string {
-  if (pathKind === "bezier" && (startNode.outControl || endNode.inControl)) {
-    return [
-      "C",
-      formatSvgPreviewPoint(startNode.outControl ?? startNode.point),
-      formatSvgPreviewPoint(endNode.inControl ?? endNode.point),
-      formatSvgPreviewPoint(endNode.point)
-    ].join(" ");
-  }
-
-  return `L ${formatSvgPreviewPoint(endNode.point)}`;
-}
-
-function formatSvgPreviewPoint(point: ClientPoint): string {
-  return `${formatSvgNumber(point.x)} ${formatSvgNumber(point.y)}`;
-}
-
-function pathCloseTolerance(scale: number): number {
-  return Math.max(6, 10 / Math.max(scale, 0.1));
-}
-
-function penControlDragThreshold(scale: number): number {
-  return Math.max(4, PEN_CONTROL_DRAG_THRESHOLD_PX / Math.max(scale, 0.1));
-}
-
-function graphicObjectIdsForCssDragPreview(drag: ObjectDragState): string[] | undefined {
-  const objectIds = drag.groupObjectIds && drag.groupObjectIds.length > 1
-    ? [...drag.groupObjectIds]
-    : [drag.objectId];
-  return objectIds.every((objectId) => findDocumentObject(drag.startDocument, objectId)?.type === "graphic")
-    ? objectIds
-    : undefined;
-}
-
-/** Include group descendants and the atom-anchored marks carried by the move commit. */
-function objectIdsForRetainedMovePreview(drag: ObjectDragState): string[] {
-  const objects = drag.startDocument.pages[0].objects;
-  const ids = new Set(resolveGroupedDocumentObjectIds(objects, drag.groupObjectIds ?? [drag.objectId]));
-  const atomsByMolecule = new Map(objects.flatMap(object => object.type === "molecule" && ids.has(object.id)
-    ? [[object.id, new Set(object.atoms.map(atom => atom.id))] as const] : []));
-  for (const object of objects) {
-    if (object.type === "electron-mark" && object.anchor.kind === "atom" &&
-      object.anchor.objectId && object.anchor.atomId &&
-      atomsByMolecule.get(object.anchor.objectId)?.has(object.anchor.atomId)) ids.add(object.id);
-  }
-  return [...ids];
-}
-
-function mechanismArrowIdsForMovePreview(page: DocumentPage, movedObjectIds: readonly string[]): string[] {
-  const moved = new Set(movedObjectIds);
-  return page.objects.flatMap(object => object.type === "mechanism-arrow" &&
-    (moved.has(object.id) || [object.source, object.target].some(anchor =>
-      anchor.kind !== "point" && anchor.objectId !== undefined && moved.has(anchor.objectId))) ? [object.id] : []);
-}
-
-type RetainedObjectMoveTarget = {
-  element: HTMLElement | SVGElement;
-  svg: boolean;
-  transform: string | null;
-  translate: string;
-};
-
-function retainedObjectMoveTargets(
-  page: HTMLElement | null,
-  objectIds: readonly string[],
-  arrowFragments?: ReadonlyMap<string, readonly PageSvgElementFragment[]>
-): RetainedObjectMoveTarget[] {
-  if (!page) return [];
-  const ids = new Set(objectIds);
-  // Collect once per gesture, scoped to this page. Descendant bond/atom catchers ride
-  // with their paint wrapper; translating them individually would apply the delta twice.
-  // An object's chrome (in the page) and its handle copy (beside it) both ride along.
-  const owner = (element: Element) => element.getAttribute("data-object-controls") ?? element.getAttribute("data-object-chrome");
-  return [...page.querySelectorAll<HTMLElement | SVGElement>(
-    ".document-object[data-object-id], [data-object-controls], [data-object-chrome], [data-page-svg-object-visual], [data-group-selection]"
-  )].filter(element => !arrowFragments?.has(element.getAttribute("data-page-svg-object-visual") ??
-    owner(element) ?? element.getAttribute("data-object-id") ?? "") &&
-    (ids.has(element.getAttribute("data-object-id") ??
-    owner(element) ?? element.getAttribute("data-page-svg-object-visual") ?? "") ||
-    (objectIds.length > 1 && element.hasAttribute("data-group-selection"))))
-    .map(element => ({ element, svg: element.hasAttribute("data-page-svg-object-visual"),
-      transform: element.getAttribute("transform"), translate: element.style.translate }));
-}
-
-function translateRetainedObjectMoveTargets(targets: readonly RetainedObjectMoveTarget[], dx: number, dy: number): void {
-  for (const { element, svg, transform } of targets) {
-    element.setAttribute("data-object-move-preview", "true");
-    if (svg) {
-      element.setAttribute("transform", `translate(${formatSvgNumber(dx)} ${formatSvgNumber(dy)})${transform ? ` ${transform}` : ""}`);
-    } else {
-      // The individual translate property precedes the committed rotation/projection.
-      // It moves both paint and hit targets in page space, even for a tilted molecule.
-      element.style.translate = `${pageScaledCssPx(dx)} ${pageScaledCssPx(dy)}`;
-    }
-  }
-}
-
-function restoreRetainedObjectMoveTargets(targets: readonly RetainedObjectMoveTarget[]): void {
-  for (const { element, svg, transform, translate } of targets) {
-    element.removeAttribute("data-object-move-preview");
-    if (svg) {
-      if (transform === null) element.removeAttribute("transform");
-      else element.setAttribute("transform", transform);
-    } else {
-      element.style.translate = translate;
-    }
-  }
-}
-
-function findNearestCrossingHit(
-  crossings: readonly ResolvedBondCrossing[],
-  point: ClientPoint,
-  hitRadius = 10
-): ResolvedBondCrossing | undefined {
-  return crossings
-    .map((crossing) => ({
-      crossing,
-      distance: clientPointDistance(point, crossing.point)
-    }))
-    .filter((candidate) => candidate.distance <= hitRadius)
-    .sort((left, right) => left.distance - right.distance || left.crossing.key.localeCompare(right.crossing.key))[0]?.crossing;
-}
-
-function nativeMoleculeObjectIdsForGroupProjectedPlaneTilt(
-  objects: readonly DocumentObject[],
-  objectIds: readonly string[]
-): string[] {
-  if (objectIds.length <= 1) {
-    return [];
-  }
-  const selected = new Set(objectIds);
-  const molecules = objects.filter((object): object is MoleculeObject => selected.has(object.id) && object.type === "molecule");
-  if (molecules.length !== objectIds.length) {
-    return [];
-  }
-  return molecules.every((object) => isNativeMoleculeGraph(object) && object.atoms.length > 0)
-    ? molecules.map((object) => object.id)
-    : [];
-}
-
-export function parseRotationInputDegrees(value: string): number | undefined {
-  const trimmed = value.trim();
-  // A trailing decimal point ("1.") is still being typed; it must not preview or be kept.
-  if (trimmed.length === 0 || trimmed.endsWith(".")) {
-    return undefined;
-  }
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-export function rotationInputDraftDegrees(degrees: number): string {
-  return `${Number(degrees.toFixed(3))}`;
-}
-
-export function rotationInputHomeDraftDegrees(kind: "z"): { draftZDegrees: string };
-export function rotationInputHomeDraftDegrees(kind: "xy"): { draftXDegrees: string; draftYDegrees: string };
-export function rotationInputHomeDraftDegrees(kind: "z" | "xy") {
-  return kind === "z"
-    ? { draftZDegrees: "0" }
-    : { draftXDegrees: "0", draftYDegrees: "0" };
-}
-
-export function parseObjectResizeInputPercent(value: string): number | undefined {
-  const trimmed = value.trim();
-  // A trailing decimal point ("1.") is still being typed; it must not preview or be kept.
-  if (trimmed.length === 0 || trimmed.endsWith(".")) {
-    return undefined;
-  }
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-export function objectResizeInputDraftPercent(scale: number): string {
-  return `${objectResizeReadoutPercent(scale)}`;
-}
-
-export function manualRotationDeltaDegrees(fromDegrees: number, toDegrees: number): number {
-  let delta = normalizeRotationInputDegrees(toDegrees) - normalizeRotationInputDegrees(fromDegrees);
-  if (delta > 180) {
-    delta -= 360;
-  }
-  if (delta < -180) {
-    delta += 360;
-  }
-  return Number(delta.toFixed(3));
-}
-
-function normalizeRotationInputDegrees(degrees: number): number {
-  let normalized = degrees % 360;
-  if (normalized < 0) {
-    normalized += 360;
-  }
-  return Number(normalized.toFixed(3));
-}
-
-export function nativePlacementRotationDegrees(start: ClientPoint, latest: ClientPoint): number {
-  const dx = latest.x - start.x;
-  const dy = latest.y - start.y;
-  if (Math.hypot(dx, dy) <= 0.001) {
-    return 0;
-  }
-
-  return placementAimDegrees(start, latest);
-}
-
-export function projectedPlaneTiltRadiansFromDrag(start: ClientPoint, latest: ClientPoint): number {
-  const rawTilt = (start.y - latest.y) / PROJECTED_PLANE_TILT_DRAG_PX * projectedPlaneTiltMaxRadians;
-  return Number(wrapProjectedPlaneTiltVectorRadians(rawTilt, 0).tiltXRad.toFixed(6));
-}
-
-export function projectedPlaneTiltVectorFromDrag(start: ClientPoint, latest: ClientPoint): { xRad: number; yRad: number } {
-  const rawXTilt = (start.y - latest.y) / PROJECTED_PLANE_TILT_DRAG_PX * projectedPlaneTiltMaxRadians;
-  const rawYTilt = (latest.x - start.x) / PROJECTED_PLANE_TILT_DRAG_PX * projectedPlaneTiltMaxRadians;
-  const wrapped = wrapProjectedPlaneTiltVectorRadians(rawXTilt, rawYTilt);
-  return {
-    xRad: Number(wrapped.tiltXRad.toFixed(6)),
-    yRad: Number(wrapped.tiltYRad.toFixed(6))
-  };
-}
-
-function rotateSpin3dXY(startOrientation: Quaternion, xRad: number, yRad: number): Quaternion {
-  const delta = quatMultiply(quatFromAxisAngle(SPIN_AXIS_Y, yRad), quatFromAxisAngle(SPIN_AXIS_X, xRad));
-  return quatNormalize(quatMultiply(delta, startOrientation));
-}
-
-export function documentObjectProjectedPlaneTiltVectorFromDrag(
-  start: ClientPoint,
-  latest: ClientPoint
-): { xRad: number; yRad: number } {
-  return projectedPlaneTiltVectorFromDrag(start, latest);
-}
-
-export function projectedPlaneTiltReadoutDegrees(tiltRad: number): number {
-  return Math.round(Math.abs(tiltRad) * 180 / Math.PI);
-}
-
-function projectedPlaneTiltSignedReadoutDegrees(tiltRad: number): number {
-  const degrees = Math.round(tiltRad * 180 / Math.PI);
-  return Object.is(degrees, -0) ? 0 : degrees;
-}
-
-export function projectedPlaneTiltReadoutLabel(tiltXRad: number, tiltYRad = 0): string {
-  const xDegrees = projectedPlaneTiltSignedReadoutDegrees(tiltXRad);
-  const yDegrees = projectedPlaneTiltSignedReadoutDegrees(tiltYRad);
-  if (yDegrees === 0) {
-    return `${Math.abs(xDegrees)}°`;
-  }
-  if (xDegrees === 0) {
-    return `Y ${yDegrees}°`;
-  }
-  // Both axes are non-zero here (the single-axis cases returned above).
-  return `X ${xDegrees}° / Y ${yDegrees}°`;
-}
-
-export function projectedPlaneTiltCommitHistory(
-  currentHistory: DocumentHistory,
-  startDocument: ChemDraftDocument,
-  nextDocument: ChemDraftDocument
-): DocumentHistory {
-  return {
-    past: boundedHistoryPast([...currentHistory.past, startDocument], nextDocument),
-    present: nextDocument,
-    future: []
-  };
-}
-
-export function rotationReadoutDegrees(angleDegrees: number): number {
-  const normalized = ((angleDegrees % 360) + 360) % 360;
-  const rounded = Math.round(normalized);
-  if (rounded === 0 && Math.abs(angleDegrees) >= 0.5) {
-    return 360;
-  }
-  return rounded === 360 ? 360 : rounded;
-}
-
-export function cumulativeRotationReadoutDegrees(startDegrees: number, deltaDegrees: number): number {
-  return rotationReadoutDegrees(startDegrees + deltaDegrees);
-}
-
-/** Pictures keep their aspect ratio: Shift (stretch) resizes a picture uniformly, from any corner. */
-export function objectResizeStretches(drag: Pick<ObjectResizeDragState, "startDocument" | "objectId" | "target">, stretching: boolean): boolean {
-  if (!stretching || drag.target) return stretching;
-  const object = findDocumentObject(drag.startDocument, drag.objectId);
-  return !(object?.type === "graphic" && object.graphicKind === "image");
-}
-
-export function objectResizeScaleFromDrag(
-  center: ClientPoint,
-  start: ClientPoint,
-  latest: ClientPoint,
-  stretch: boolean
-): ObjectResizeScale {
-  const startVector = {
-    x: start.x - center.x,
-    y: start.y - center.y
-  };
-  const latestVector = {
-    x: latest.x - center.x,
-    y: latest.y - center.y
-  };
-  const startLengthSquared = startVector.x * startVector.x + startVector.y * startVector.y;
-  if (startLengthSquared <= 0.001) {
-    return { x: 1, y: 1 };
-  }
-
-  if (!stretch) {
-    const projectedScale =
-      (latestVector.x * startVector.x + latestVector.y * startVector.y) / startLengthSquared;
-    const uniformScale = clampObjectResizeScale(projectedScale);
-    return { x: uniformScale, y: uniformScale };
-  }
-
-  return {
-    x: clampObjectResizeScale(Math.abs(startVector.x) <= 0.001 ? 1 : latestVector.x / startVector.x),
-    y: clampObjectResizeScale(Math.abs(startVector.y) <= 0.001 ? 1 : latestVector.y / startVector.y)
-  };
-}
-
-export function objectResizeReadoutPercent(scale: number): number {
-  return Math.round(scale * 100);
-}
-
-export function cumulativeObjectResizeScale(
-  startScale: ObjectResizeScale,
-  deltaScale: ObjectResizeScale
-): ObjectResizeScale {
-  return {
-    x: Number((startScale.x * deltaScale.x).toFixed(4)),
-    y: Number((startScale.y * deltaScale.y).toFixed(4))
-  };
-}
-
-function clampObjectResizeScale(scale: number): number {
-  return Number(Math.max(OBJECT_RESIZE_MIN_SCALE, scale).toFixed(4));
-}
-
-/** Plain canvas keys wait for a newly opened inline editor to receive focus; command chords route. */
-export function shouldBlockPendingInlineEditorCanvasKey(
-  event: Pick<KeyboardEvent, "metaKey" | "ctrlKey">
-): boolean {
-  return !event.metaKey && !event.ctrlKey;
-}
-
-/** The stable portion of a template-hover cache key, known before the placement is planned. */
-export function nativeTemplatePreviewTargetKey(
-  templateId: NativeMoleculeTemplateId,
-  target: NativeMoleculeDeleteTarget | undefined,
-  point: ClientPoint
-): string {
-  if (!target) {
-    return ["standalone", templateId, Math.round(point.x / 4), Math.round(point.y / 4)].join("|");
-  }
-  return [templateId, target.objectId, target.kind, target.kind === "bond" ? target.bondId : target.atomId].join("|");
-}
-
-/** Rejected attachment plans follow the pointer; successful fuse/spiro plans stay target-stable. */
-export function shouldReplanNativeTemplatePreview(
-  cachedTargetKey: string | undefined,
-  targetKey: string,
-  cachedPlan: NativeTemplatePlacementPlan | undefined
-): boolean {
-  return cachedTargetKey !== targetKey || Boolean(cachedPlan?.fallbackReason);
-}
-
-/**
- * A fallback ring's clear placement is selected from the pointer position, unlike a fuse/spiro
- * plan. Keep that point in its cache key so the ring painted at the last hover is the ring clicked.
- */
-export function nativeTemplatePreviewKey(
-  templateId: NativeMoleculeTemplateId,
-  target: NativeMoleculeDeleteTarget | undefined,
-  point: ClientPoint,
-  plan: NativeTemplatePlacementPlan | undefined
-): string {
-  const targetKey = nativeTemplatePreviewTargetKey(templateId, target, point);
-  if (!target) return targetKey;
-  return plan?.fallbackReason
-    ? [targetKey, point.x, point.y].join("|")
-    : targetKey;
-}
-
 function nativeAtomBondCount(molecule: MoleculeObject, atomId: string): number {
   return molecule.bonds.filter((bond) => bond.fromAtomId === atomId || bond.toAtomId === atomId).length;
-}
-
-function nativeDoubleBondSidePreviewFromHit(
-  objectId: string,
-  molecule: MoleculeObject,
-  hit: NativeMoleculeDeleteHit,
-  point: ClientPoint,
-  hitTolerance: NativeMoleculeHitTolerance
-): NativeDoubleBondSidePreview | undefined {
-  if (hit.kind !== "bond") {
-    return undefined;
-  }
-
-  const bond = molecule.bonds.find((candidate) => candidate.id === hit.bondId);
-  if (!bond || bond.order !== "double") {
-    return undefined;
-  }
-
-  const side = doubleBondSideForPoint(molecule, bond, point, hitTolerance);
-  return side ? { objectId, bondId: bond.id, side } : undefined;
-}
-
-function updateVisibleToolsets(current: ReadonlySet<string>, toolsetId: string, visible: boolean): Set<string> {
-  const next = new Set(current);
-  if (visible) {
-    next.add(toolsetId);
-  } else {
-    next.delete(toolsetId);
-  }
-
-  return next;
-}
-
-export function shouldLetSystemClipboardHandleCommand(commandId: string): boolean {
-  return (
-    commandId === "clipboard.copy" ||
-    commandId === "clipboard.cut" ||
-    commandId === "clipboard.paste"
-  );
-}
-
-export function selectionClipboardTextItems(
-  payload: ChemDraftSelectionClipboardPayload
-): ClipboardWriteTextItem[] {
-  const text = serializeSelectionClipboardPayload(payload);
-  const items: ClipboardWriteTextItem[] = [
-    { type: CHEMDRAFT_SELECTION_CLIPBOARD_TYPE, text }
-  ];
-  // Publish a human-readable public flavor only when the selection has real text; never leak the
-  // selection JSON as text/plain to external apps.
-  const plainText = selectionClipboardPlainText(payload);
-  if (plainText.length > 0) {
-    items.push({ type: "text/plain", text: plainText });
-  }
-  return items;
-}
-
-export function selectionClipboardPayloadKey(payload: ChemDraftSelectionClipboardPayload): string {
-  return serializeSelectionClipboardPayload(payload);
-}
-
-export function initialSelectionClipboardPasteState(
-  payload: ChemDraftSelectionClipboardPayload,
-  sourceAction: SelectionClipboardSourceAction
-): SelectionClipboardPasteState {
-  return {
-    key: selectionClipboardPayloadKey(payload),
-    pasteCount: 0,
-    sourceAction
-  };
-}
-
-/**
- * One placement sequence for every clipboard format, independent of clipboard identity.
- * The first native copy retains its source-position offset; imports start at their prepared
- * viewport position. Subsequent pastes step from the first clamped centre until placement resets.
- * Keep that origin fixed so a run at a page edge does not bounce between two positions.
- */
-export function nextSelectionClipboardPastePlacement(
-  payload: ChemDraftSelectionClipboardPayload,
-  previousState: SelectionClipboardPasteState | undefined,
-  page: DocumentPage,
-  anchor?: ClientPoint,
-  initialOffset = 1
-): { point: ClientPoint; state: SelectionClipboardPasteState } {
-  const key = selectionClipboardPayloadKey(payload);
-  const sourceAction = previousState?.key === key ? previousState.sourceAction : "external";
-  const previousAnchor = previousState?.anchor;
-  const pointerStayedPut = anchor && previousAnchor
-    ? Math.abs(previousAnchor.x - anchor.x) < 1 && Math.abs(previousAnchor.y - anchor.y) < 1
-    : anchor === undefined && previousAnchor === undefined;
-  const continues = previousState?.origin !== undefined && previousState.pasteCount > 0 && pointerStayedPut;
-  const centre = continues ? previousState.origin! : anchor ?? {
-    x: payload.bounds.centerX, y: payload.bounds.centerY
-  };
-  const bounds: SelectionBounds = {
-    ...payload.bounds,
-    x: centre.x - payload.bounds.width / 2,
-    y: centre.y - payload.bounds.height / 2,
-    centerX: centre.x,
-    centerY: centre.y
-  };
-  // A pointer at the copied selection's centre must not hide its first duplicate.
-  // Match both IDs and snapshots: a cut, moved source or external import keeps its
-  // invocation-point placement. A pointer elsewhere is also an explicit new placement.
-  const copiesInPlace = initialOffset > 0 && payload.objects.length > 0 &&
-    Math.abs(centre.x - payload.bounds.centerX) < 1 && Math.abs(centre.y - payload.bounds.centerY) < 1 &&
-    payload.objects.every(object => {
-      const source = page.objects.find(candidate => candidate.id === object.id);
-      return source !== undefined && JSON.stringify(source) === JSON.stringify(object);
-    });
-  const offsetIndex = continues ? previousState.pasteCount
-    : sourceAction === "cut" ? 0 : copiesInPlace ? initialOffset : anchor ? 0 : initialOffset;
-  const point = clampSelectionClipboardPastePoint(selectionClipboardPastePoint(bounds, page, offsetIndex), bounds, page);
-  return {
-    point,
-    state: { key, sourceAction, pasteCount: continues ? previousState.pasteCount + 1 : 1, anchor,
-      origin: continues ? previousState.origin : point }
-  };
-}
-
-export function selectionClipboardPastePoint(
-  bounds: SelectionBounds,
-  page: DocumentPage,
-  offsetIndex: number
-): ClientPoint {
-  if (offsetIndex <= 0) {
-    return { x: bounds.centerX, y: bounds.centerY };
-  }
-
-  const offset = SELECTION_CLIPBOARD_PASTE_OFFSET_PX * offsetIndex;
-  const candidates: ClientPoint[] = [
-    { x: bounds.centerX + offset, y: bounds.centerY + offset },
-    { x: bounds.centerX - offset, y: bounds.centerY - offset },
-    { x: bounds.centerX + offset, y: bounds.centerY - offset },
-    { x: bounds.centerX - offset, y: bounds.centerY + offset }
-  ];
-  const fittingCandidate = candidates.find((point) =>
-    selectionClipboardPasteBoundsFitPage(bounds, point, page)
-  );
-  if (fittingCandidate) {
-    return fittingCandidate;
-  }
-
-  return clampSelectionClipboardPastePoint(candidates[0], bounds, page);
-}
-
-function selectionClipboardPasteBoundsFitPage(
-  bounds: SelectionBounds,
-  point: ClientPoint,
-  page: DocumentPage
-): boolean {
-  const halfWidth = bounds.width / 2;
-  const halfHeight = bounds.height / 2;
-  return (
-    point.x - halfWidth >= 0 &&
-    point.y - halfHeight >= 0 &&
-    point.x + halfWidth <= page.width &&
-    point.y + halfHeight <= page.height
-  );
-}
-
-function clampSelectionClipboardPastePoint(
-  point: ClientPoint,
-  bounds: SelectionBounds,
-  page: DocumentPage
-): ClientPoint {
-  const halfWidth = bounds.width / 2;
-  const halfHeight = bounds.height / 2;
-  const minX = Math.min(halfWidth, page.width / 2);
-  const maxX = Math.max(page.width - halfWidth, page.width / 2);
-  const minY = Math.min(halfHeight, page.height / 2);
-  const maxY = Math.max(page.height - halfHeight, page.height / 2);
-
-  return {
-    x: clamp(point.x, minX, maxX),
-    y: clamp(point.y, minY, maxY)
-  };
-}
-
-function isLayerCommandId(commandId: string): boolean {
-  if (isCompoundLayoutCommand(commandId)) return true;
-  return (
-    commandId === "layout.bringToFront" ||
-    commandId === "layout.bringForward" ||
-    commandId === "layout.sendBackward" ||
-    commandId === "layout.sendToBack" ||
-    commandId === "layout.alignLeft" ||
-    commandId === "layout.alignCenter" ||
-    commandId === "layout.alignRight" ||
-    commandId === "layout.alignTop" ||
-    commandId === "layout.alignMiddle" ||
-    commandId === "layout.alignBottom" ||
-    commandId === "layout.distributeHorizontal" ||
-    commandId === "layout.distributeVertical" ||
-    commandId === distributeModeCommandIds.centers ||
-    commandId === distributeModeCommandIds.spacing ||
-    commandId === "layout.flipHorizontal" ||
-    commandId === "layout.flipVertical" ||
-    commandId === "layout.rotateMolecule" ||
-    commandId === "layout.rotate90" ||
-    commandId === "layout.duplicate" ||
-    commandId === "layout.group" ||
-    commandId === "layout.ungroup" ||
-    commandId === artBooleanOperationCommandIds.union ||
-    commandId === artBooleanOperationCommandIds.subtract ||
-    commandId === artBooleanOperationCommandIds.intersect ||
-    commandId === artBooleanOperationCommandIds.split
-  );
-}
-
-function alignModeForCommandId(commandId: string): DocumentAlignMode | undefined {
-  switch (commandId) {
-    case "layout.alignLeft":
-      return "left";
-    case "layout.alignCenter":
-      return "center";
-    case "layout.alignRight":
-      return "right";
-    case "layout.alignTop":
-      return "top";
-    case "layout.alignMiddle":
-      return "middle";
-    case "layout.alignBottom":
-      return "bottom";
-    default:
-      return undefined;
-  }
-}
-
-function distributeAxisForCommandId(commandId: string): DocumentDistributeAxis | undefined {
-  switch (commandId) {
-    case "layout.distributeHorizontal":
-      return "horizontal";
-    case "layout.distributeVertical":
-      return "vertical";
-    default:
-      return undefined;
-  }
-}
-
-const TOOLSET_STAGGER_STEP_PX = 18;
-
-// Registry-order index used to stagger a palette's first-ever placement. Shared by the native window
-// geometry (toolsetWindowGeometry) and the in-window web-palette default so the two can't silently
-// diverge on how they stagger (only their base anchor differs).
-function toolsetStaggerIndex(toolsetId: string, registry: DesktopToolsetRegistry): number {
-  return Math.max(0, registry.listToolsets().findIndex((toolset) => toolset.id === toolsetId));
-}
-
-function createDefaultToolsetPositions(registry: DesktopToolsetRegistry): Record<string, PalettePosition> {
-  return Object.fromEntries(
-    registry.listToolsets().map((toolset, index) => [
-      toolset.id,
-      { x: 34 + index * TOOLSET_STAGGER_STEP_PX, y: 116 + index * TOOLSET_STAGGER_STEP_PX }
-    ])
-  );
-}
-
-function defaultToolsetPosition(toolsetId: string, registry: DesktopToolsetRegistry): PalettePosition {
-  const offset = toolsetStaggerIndex(toolsetId, registry) * TOOLSET_STAGGER_STEP_PX;
-  return { x: 34 + offset, y: 116 + offset };
-}
-
-function clientPointFromElementCenter(element: HTMLElement): ClientPoint {
-  const rect = element.getBoundingClientRect();
-  return {
-    x: rect.left + rect.width / 2,
-    y: rect.top + rect.height / 2
-  };
-}
-
-function clientPointFromGesture(
-  event: WebKitGestureEvent,
-  element: HTMLElement,
-  fallback?: ClientPoint
-): ClientPoint {
-  if (typeof event.clientX === "number" && typeof event.clientY === "number") {
-    return { x: event.clientX, y: event.clientY };
-  }
-
-  return fallback ?? clientPointFromElementCenter(element);
-}
-
-export function shouldUseViewportWheelZoom(event: Pick<globalThis.WheelEvent, "ctrlKey" | "deltaY" | "metaKey">): boolean {
-  return Number.isFinite(event.deltaY) && event.deltaY !== 0 && (event.ctrlKey || event.metaKey);
-}
-
-export function pagePointFromRenderedPageRect(
-  rect: Pick<DOMRect, "left" | "top">,
-  scale: number,
-  clientPoint: ClientPoint
-): ClientPoint {
-  // The page-coordinate conversion lives in the camera module (single source of truth);
-  // this thin wrapper preserves the existing call sites and test imports.
-  return clientToPage(clientPoint, { pageRect: rect, scale });
 }
 
 function ArtShapePrimitive({
@@ -26656,56 +25576,6 @@ function arrayBufferFromBytes(bytes: Uint8Array): ArrayBuffer {
   return buffer;
 }
 
-/**
- * The status line for a completed run.
- *
- * Counts what declined rather than only what succeeded: "46 properties" beside a silent decline reads
- * as a complete answer, which is the impression docs/plans/PLANS.md §10 spends a paragraph warning against.
- */
-function formatAnalysisRunStatus(run: AnalysisRun): string {
-  const computed = run.results.filter((result) => result.status === "ok").length;
-  // Two different words for two different things: "declined" is a capability gap (Crippen has no
-  // sodium parameters), "not applicable" is a method whose claim does not fit this structure (a
-  // molecule with no nitrogen cannot lose ammonia). Collapsing them makes an ordinary analysis read
-  // as though something went wrong.
-  const declined = run.results.filter((result) => result.status === "unsupported").length;
-  const inapplicable = run.results.filter((result) => result.status === "not-applicable").length;
-  if (computed === 0) {
-    return run.warnings[0]?.message ?? "Analysis produced no results";
-  }
-  const parts = [`${computed} propert${computed === 1 ? "y" : "ies"}`];
-  if (declined > 0) parts.push(`${declined} declined`);
-  if (inapplicable > 0) parts.push(`${inapplicable} not applicable`);
-  return `Analyzed: ${parts.join(", ")}`;
-}
-
-function formatAnalysisStatus(analysis: StructureAnalysisResult): string {
-  const formula = analysis.properties.formula ?? "formula unavailable";
-  const mass = analysis.properties.averageMass ? `, avg mass ${analysis.properties.averageMass.toFixed(3)}` : "";
-  const warningText = analysis.validation.warnings.length > 0 ? ` with ${analysis.validation.warnings.length} warning(s)` : "";
-  return `Validated ${formula}${mass}${warningText}`;
-}
-
-export function nativePlaceholderAtomStatus(labels: readonly string[]): string | undefined {
-  if (labels.length === 0) {
-    return undefined;
-  }
-  const placeholderAtoms = labels
-    .map((label) => `[*] for "${label}"`)
-    .join(", ");
-  return `${labels.length} placeholder atom${labels.length === 1 ? "" : "s"} (${placeholderAtoms}); formula and properties kept from the drawing`;
-}
-
-function nativeTextObjectLabel(document: ChemDraftDocument, objectId: string): string {
-  const object = findDocumentObject(document, objectId);
-  return object?.type === "text" ? object.text : "";
-}
-
-function selectedNativeTextObjectLabel(document: ChemDraftDocument): string {
-  const objectId = document.selection.objectIds[0];
-  return objectId ? nativeTextObjectLabel(document, objectId) : "";
-}
-
 function agentObjectSummary(object: DocumentObject): AgentSnapshot["objects"][number] {
   return {
     id: object.id,
@@ -26821,169 +25691,3 @@ function agentObjectAnchorPoint(object: DocumentObject, anchor: AgentObjectAncho
   };
 }
 
-function mechanismArrowKindForToolCommand(commandId: string): "full-headed" | "half-headed" | undefined {
-  if (commandId === "tool.mechanismArrow") {
-    return "full-headed";
-  }
-  if (commandId === "tool.mechanismFishhook") {
-    return "half-headed";
-  }
-  return undefined;
-}
-
-/** The charge/electron mark under the pointer, as an electron-push endpoint. */
-function chargeMarkEndpointAtPoint(
-  document: ChemDraftDocument,
-  point: ClientPoint
-): MechanismArrowEndpoint | undefined {
-  const hitPaddingPx = 4;
-  const mark = document.pages[0]?.objects.find((object) =>
-    object.type === "electron-mark" &&
-    point.x >= object.x - hitPaddingPx && point.x <= object.x + object.width + hitPaddingPx &&
-    point.y >= object.y - hitPaddingPx && point.y <= object.y + object.height + hitPaddingPx
-  );
-  return mark ? { kind: "object", objectId: mark.id } : undefined;
-}
-
-function chargeValueForToolCommand(commandId: string): NativeElectronMarkSpec | undefined {
-  switch (commandId) {
-    // The group button acts as its most-used member: the circled anion.
-    case "tool.charge":
-      return { kind: "charge", charge: -1 };
-    case "tool.plus":
-      return { kind: "charge", charge: 1 };
-    case "tool.minus":
-      return { kind: "charge", charge: -1 };
-    case "tool.plusPlain":
-      return { kind: "charge", charge: 1, chargeStyle: "plain" };
-    case "tool.minusPlain":
-      return { kind: "charge", charge: -1, chargeStyle: "plain" };
-    case "tool.radicalCation":
-      return { kind: "charge", charge: 1, radical: true };
-    case "tool.radicalAnion":
-      return { kind: "charge", charge: -1, radical: true };
-    case "tool.radical":
-      return { kind: "radical-dot" };
-    case "tool.lonePair":
-      return { kind: "lone-pair" };
-    default:
-      return undefined;
-  }
-}
-
-function objectStyleResultStatus(commandId: string, fallback: string): string {
-  const wave = objectWaveForCommand(commandId);
-  if (wave) return `Wave ${wave.setting} set to ${wave.value}${wave.setting === "smoothness" ? "%" : " px"}`;
-  const electron = electronMarkStyleCommands.find(command => command.id === commandId);
-  if (electron) return `Electron mark ${electron.property} set to ${electron.property === "size" ? electron.value : electron.value.toFixed(2)} px`;
-  return fallback;
-}
-
-export function electronMarkSpecStatusNoun(spec: NativeElectronMarkSpec, placedCharge?: number): string {
-  if (spec.kind === "radical-dot") {
-    return "radical electron";
-  }
-  if (spec.kind === "lone-pair") {
-    return "lone pair";
-  }
-  // The spec carries only the ±1 increment; `placedCharge` is the stacked total on the mark after
-  // the commit. A multi-magnitude mark is named with its numeral ("positive charge 2+"), matching
-  // what the layout-engine charge fragment draws.
-  const charge = placedCharge ?? spec.charge;
-  const magnitude = Math.abs(charge);
-  const suffix = magnitude > 1 ? ` ${magnitude}${charge > 0 ? "+" : "-"}` : "";
-  if (spec.radical) {
-    return `${charge > 0 ? "radical cation" : "radical anion"}${suffix}`;
-  }
-  return `${charge > 0 ? "positive charge" : "negative charge"}${suffix}`;
-}
-
-function atomHasImplicitHydrogen(molecule: MoleculeObject, atom: MoleculeAtom): boolean {
-  const element = nativeElementFromAtomLabel(atom.element);
-  if (!element || element === "H" || atom.labelLiteral === true) return false;
-  // The hydrogens the drawn label shows (layout-engine, AGENTS.md §9): a stated count where the atom
-  // has one; else none for a carbon bonded only datively.
-  return (atomDrawnHydrogenCount(atom, molecule.bonds, molecule.atoms) ?? 0) > 0;
-}
-
-function formatValidationFailure(analysis: StructureAnalysisResult): string {
-  const firstError = analysis.validation.errors[0] ?? analysis.validation.warnings[0];
-  return firstError ? `Validation unavailable: ${firstError.message}` : "Validation unavailable";
-}
-
-/** Host-owned presentation of the adapter result; no chemistry is derived at this UI boundary. */
-function validationResultReport(analysis: StructureAnalysisResult): PluginPanelReport {
-  const rows = [
-    { label: "Status", value: analysis.validation.valid ? "Valid" : "Invalid" },
-    { label: "Formula", value: analysis.properties.formula ?? "Unavailable" },
-    {
-      label: "Average mass",
-      value: analysis.properties.averageMass === undefined ? "Unavailable" : analysis.properties.averageMass.toFixed(3)
-    },
-    {
-      label: "Exact mass",
-      value: analysis.properties.exactMass === undefined ? "Unavailable" : analysis.properties.exactMass.toFixed(5)
-    },
-    {
-      label: "Total charge",
-      value: analysis.properties.totalCharge === undefined ? "Unavailable" : String(analysis.properties.totalCharge)
-    },
-    { label: "Atoms", value: analysis.properties.atomCount === undefined ? "Unavailable" : String(analysis.properties.atomCount) },
-    { label: "Bonds", value: analysis.properties.bondCount === undefined ? "Unavailable" : String(analysis.properties.bondCount) }
-  ];
-  const notices = [
-    ...analysis.validation.errors,
-    ...analysis.validation.warnings,
-    ...analysis.warnings
-  ].filter(
-    (notice, index, all) =>
-      all.findIndex((candidate) => candidate.code === notice.code && candidate.message === notice.message) === index
-  );
-
-  return {
-    title: "Validation Result",
-    sections: [
-      { kind: "keyValue", title: "Selected structure", rows },
-      ...(notices.length > 0
-        ? [
-            {
-              kind: "table" as const,
-              title: "Warnings and errors",
-              columns: ["Severity", "Code", "Message"],
-              rows: notices.map((notice) => [notice.severity, notice.code, notice.message])
-            }
-          ]
-        : [{ kind: "text" as const, body: "No validation warnings or errors were reported." }])
-    ]
-  };
-}
-
-/** Proposal-window state once a native open settles: open only if it succeeded and work remains. */
-export function proposalReviewAfterOpen(
-  current: { pending: number; windowOpen: boolean },
-  opened: boolean
-): { pending: number; windowOpen: boolean } {
-  return { ...current, windowOpen: opened && current.pending > 0 };
-}
-
-/** Run a native window open; resolve whether it succeeded, reporting a failure through `onError`. */
-export async function settleAnalysisWindowOpen(
-  open: () => Promise<void>,
-  onError: (message: string) => void
-): Promise<boolean> {
-  try {
-    await open();
-    return true;
-  } catch (error) {
-    onError(error instanceof Error ? error.message : String(error));
-    return false;
-  }
-}
-
-export function proposalWindowLifecycle(
-  previousCount: number,
-  currentCount: number
-): "idle" | "open" | "update" | "close" {
-  if (currentCount <= 0) return previousCount > 0 ? "close" : "idle";
-  return previousCount <= 0 || currentCount > previousCount ? "open" : "update";
-}
