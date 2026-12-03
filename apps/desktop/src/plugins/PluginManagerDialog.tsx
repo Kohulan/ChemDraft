@@ -34,6 +34,7 @@ import { installedPluginCatalogKey, type TimedPluginUpdateCheckResult } from "./
 import { installSpaceStatement } from "../dialogs/engineInstallText";
 import { RecognitionInstallProgress } from "./RecognitionInstallProgress";
 import { applyEnabledPlugins, type BundledPluginDescriptor } from "./registerBundledPlugins";
+import { pluginSetupCommandId } from "./pluginSetup";
 import type { StructureRecognitionInstallRun } from "./StructureRecognitionController";
 import { formatDiskBytes, recognitionInstallErrorMessage } from "./StructureRecognitionInstallDialog";
 import type { StructureRecognitionEngineStatus } from "./structureRecognitionEngine";
@@ -104,6 +105,7 @@ export interface PluginManagerDialogProps {
 type PluginManagerBusyOperation =
   | { kind: "pickPackage" }
   | { kind: "installPackage" }
+  | { kind: "setupPlugin"; pluginName: string }
   | { kind: "prepareOfficialInstall"; pluginId: string; pluginName: string }
   | { kind: "uninstallPlugin"; pluginId: string; pluginName: string }
   | { kind: "removeRecognitionEngine" }
@@ -686,6 +688,19 @@ export function PluginManagerDialog({
                       />
                       <span>{unavailable ? "Unavailable" : enabled ? "Enabled" : "Disabled"}</span>
                     </label>
+                    {enabled && runtime.host.commands.get(pluginSetupCommandId(manifest.id)) ? (
+                      <button
+                        className="plugin-manager-button"
+                        disabled={busy}
+                        onClick={() => void run({ kind: "setupPlugin", pluginName: manifest.name }, async () => {
+                          const result = await runtime.invokeCommand(pluginSetupCommandId(manifest.id));
+                          if (result === "cancelled") setNoticeState({ text: "Plugin setup was cancelled." });
+                        })}
+                        type="button"
+                      >
+                        Set Up {manifest.name}…
+                      </button>
+                    ) : null}
                     {installed && updateResult?.status === "available" ? (
                       <button
                         className="plugin-manager-button"
@@ -1329,6 +1344,8 @@ function pluginManagerProgressMessage(
       return "Waiting for plugin package selection…";
     case "installPackage":
       return "Installing and verifying the plugin package…";
+    case "setupPlugin":
+      return `Setting up ${operation.pluginName}…`;
     case "prepareOfficialInstall":
       return `Downloading and verifying ${operation.pluginName}…`;
     case "uninstallPlugin":

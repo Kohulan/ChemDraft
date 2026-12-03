@@ -84,6 +84,7 @@ import {
 import { chemistry3dReplyLogRequestedFromWindow } from "../chemistry3d/client";
 import { handoffGraphForPlugin, suggestConnectionPointsForPlugin } from "./handoffGraph";
 import { configureChemistry3dReplyLogger } from "./PluginWorkerBridge";
+import { createPluginSetupStore, pluginSetupCommandId } from "./pluginSetup";
 
 /** Serves an isotope envelope to a plugin holding `chemistry.compute`. */
 export type DesktopIsotopeEnvelopeProvider = (
@@ -124,6 +125,8 @@ function freezeOverlayContent(sections: CanvasOverlayContentSection[]): readonly
 }
 
 export interface DesktopPluginRuntimeOptions {
+  chooseSetupApp?: PluginHostOptions["chooseSetupApp"];
+  setupStore?: PluginHostOptions["setupStore"];
   appHandoffProvenance?: PluginHostOptions["appHandoffProvenance"];
   appHandoffTransport?: PluginHostOptions["appHandoffTransport"];
   assistantHandoffArming?: AssistantToolsControllerOptions["handoffArming"];
@@ -607,6 +610,8 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
     handoffGraph: handoffGraphForPlugin,
     suggestConnectionPoints: suggestConnectionPointsForPlugin,
     commandRegistry: options.commandRegistry,
+    setupStore: options.setupStore ?? createPluginSetupStore(),
+    chooseSetupApp: options.chooseSetupApp,
     appHandoffAllowSideload: isTauriHost() &&
       (window as Window & { readonly __CHEMDRAFT_HANDOFF_SIDELOAD_ALLOWED__?: boolean })
         .__CHEMDRAFT_HANDOFF_SIDELOAD_ALLOWED__ === true,
@@ -825,10 +830,17 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
           toolsetsByPluginId.set(manifest.id, mapped);
           mapped.forEach((toolset) => pluginIdByToolsetId.set(toolset.id, manifest.id));
         }
+        if (record && manifest.setup && registerOptions.onSetup) {
+          host.commands.register({
+            id: pluginSetupCommandId(manifest.id), title: `Set Up ${manifest.name}…`, category: "Plugins"
+          }, () => host.runPluginSetup(manifest, registerOptions, { force: true }));
+        }
       } catch (error) {
         // A bad toolset contribution rolls the WHOLE plugin back (commands included), so the
         // catalog can never observe a plugin that half-registered.
         host.unregisterPlugin(manifest.id);
+        (toolsetsByPluginId.get(manifest.id) ?? []).forEach(toolset => pluginIdByToolsetId.delete(toolset.id));
+        toolsetsByPluginId.delete(manifest.id);
         throw error;
       }
       const registration: Registration = { manifest, options: registerOptions, record, queued: [] };
@@ -862,6 +874,10 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       host.unregisterPlugin(pluginId);
       (toolsetsByPluginId.get(pluginId) ?? []).forEach((toolset) => pluginIdByToolsetId.delete(toolset.id));
       toolsetsByPluginId.delete(pluginId);
+      const registration = registrations.get(pluginId);
+      if (registration?.record && registration.manifest.setup && registration.options.onSetup) {
+        host.commands.unregister(pluginSetupCommandId(pluginId));
+      }
       clearTimeout(registrations.get(pluginId)?.retry);
       registrations.get(pluginId)?.unsubscribeDocumentReady?.();
       registrations.delete(pluginId);

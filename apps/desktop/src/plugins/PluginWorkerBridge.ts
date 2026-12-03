@@ -45,6 +45,7 @@ import {
   type HostToWorkerMessage,
   type PluginActiveDocumentChanged,
   type PluginCommandContext,
+  type PluginSetupContext,
   type PluginAssistantToolCall,
   type PluginAssistantToolResult,
   type PluginRequestResult,
@@ -110,14 +111,16 @@ export function configureChemistry3dReplyLogger(logger: PluginChemistry3dReplyLo
   defaultChemistry3dReplyLogger = logger;
 }
 
-interface PendingInvocation {
-  context: PluginCommandContext;
+type PendingInvocation = (
+  | { kind: "setup"; context: PluginSetupContext }
+  | { kind: "command"; context: PluginCommandContext }
+) & {
   boundRequest?: string;
   tool: "external" | "request" | undefined;
   aborted: boolean;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
-}
+};
 
 type ToolInvocation = { kind: "invokeAssistantTool"; call: PluginAssistantToolCall } |
   { kind: "invokeTool"; call: PluginToolCall };
@@ -151,6 +154,7 @@ export class PluginWorkerBridge {
   private startupTimer: ReturnType<typeof setTimeout> | undefined;
   private terminated = false;
   private assistantToolHandler = false;
+  private setupHandler = false;
   private features: Record<keyof PluginWorkerFeatures, boolean> | undefined;
 
   private nextCommandRequestId = 1;
@@ -197,6 +201,22 @@ export class PluginWorkerBridge {
    */
   async invokeCommand(commandId: string, context: PluginCommandContext): Promise<unknown> {
     return this.invokeCommandCancellable(commandId, context).promise;
+  }
+
+  async invokeSetup(context: PluginSetupContext): Promise<void> {
+    await this.ensureStarted();
+    if (this.terminated) throw this.terminatedError();
+    if (!this.setupHandler) throw new Error("This plugin worker registered no setup hook.");
+    const commandRequestId = this.nextCommandRequestId++;
+    await new Promise<unknown>((resolve, reject) => {
+      this.pending.set(commandRequestId, { kind: "setup", context, resolve, reject, tool: undefined, aborted: false });
+      try {
+        this.postToWorker({ kind: "invokeSetup", commandRequestId });
+      } catch (error) {
+        this.pending.delete(commandRequestId);
+        reject(this.wrapCrash(error));
+      }
+    });
   }
 
   async invokeAssistantTool(context: PluginCommandContext, call: PluginAssistantToolCall, signal: AbortSignal): Promise<PluginAssistantToolResult> {
@@ -290,7 +310,7 @@ export class PluginWorkerBridge {
     state.commandRequestId = commandRequestId;
     return new Promise<unknown>((resolve, reject) => {
       const toolType = tool?.kind === "invokeTool" ? "request" : tool ? "external" : undefined;
-      this.pending.set(commandRequestId, { context, resolve, reject, tool: toolType,
+      this.pending.set(commandRequestId, { kind: "command", context, resolve, reject, tool: toolType,
         boundRequest: tool?.kind === "invokeTool" ? tool.call.requestId : undefined, aborted: false });
       try {
         const host = context.host ? { host: context.host } : {};
@@ -425,6 +445,7 @@ export class PluginWorkerBridge {
       this.clearStartupTimer();
       this.rejectStartup = undefined;
       this.assistantToolHandler = message.hasAssistantToolHandler === true;
+      this.setupHandler = message.hasSetupHandler === true;
       if (supportsPluginRequestTools(message.apiVersion) &&
           (this.hostApiVersion === undefined || supportsPluginRequestTools(this.hostApiVersion))) {
         const features = message.features;
@@ -503,6 +524,7 @@ export class PluginWorkerBridge {
 
   private clearRequestTransport(): void {
     this.features = undefined;
+    this.setupHandler = false;
     this.pendingRequestCapabilities.clear();
     for (const settle of this.documentChanges.values()) settle(pluginRequestFailure("cancelled", "The worker stopped."));
     this.documentChanges.clear();
@@ -585,21 +607,31 @@ export class PluginWorkerBridge {
       });
       return;
     }
-    const requestCapability = getPluginRequestCapability(message.namespace, message.method);
+    const { context, kind } = invocation;
+    const isSetup = kind === "setup";
+    if (isSetup && message.namespace !== "storage" && !(message.namespace === "apps" && message.method === "chooseApp")) {
+      this.sendCapabilityError(message.requestId, {
+        code: PluginWorkerErrorCodes.CapabilityNotGranted, message: "This capability is unavailable during plugin setup."
+      });
+      return;
+    }
+    const requestCapability = !isSetup && getPluginRequestCapability(message.namespace, message.method);
     if (requestCapability) {
-      void this.serviceRequestCapability(message, invocation, requestCapability);
+      void this.serviceRequestCapability(message, invocation, context, requestCapability);
       return;
     }
     const requestTool = invocation.tool === "request";
     if (requestTool && (!isPinnedRequestToolCapability(message.namespace, message.method) || !invocation.boundRequest ||
-        !isRequestToolContext(invocation.context, invocation.boundRequest))) {
+        isSetup || !isRequestToolContext(context, invocation.boundRequest))) {
       this.sendCapabilityError(message.requestId, {
         code: PluginWorkerErrorCodes.CapabilityNotGranted, message: "This invocation only supports request capabilities."
       });
       return;
     }
 
-    const capability = this.resolveCapability(invocation.context, message.namespace);
+    const capability = isSetup
+      ? (message.namespace === "storage" ? context.storage : context.apps)
+      : this.resolveCapability(context, message.namespace);
     if (!capability) {
       // The plugin's manifest does not grant this capability, so the host never built it onto the
       // context. Refuse the request at the bridge (ADR-0029: only declared capabilities are provided).
@@ -718,6 +750,7 @@ export class PluginWorkerBridge {
   private async serviceRequestCapability(
     message: Extract<WorkerToHostMessage, { kind: "capabilityRequest" }>,
     invocation: PendingInvocation,
+    context: PluginCommandContext,
     capability: NonNullable<ReturnType<typeof getPluginRequestCapability>>
   ): Promise<void> {
     const { namespace, method, requestId, commandRequestId, args } = message;
@@ -736,10 +769,10 @@ export class PluginWorkerBridge {
         send(pluginRequestFailure(requestValidationCode(parsed.error), `Invalid ${label} arguments.`));
         return;
       }
-      const target = this.resolveCapability(invocation.context, namespace) as CapabilityMethods | undefined;
+      const target = this.resolveCapability(context, namespace) as CapabilityMethods | undefined;
       const handler = target?.[method];
       if (typeof handler !== "function" || !pluginRequestPermissions(namespace, method, parsed.data).every(
-        permission => invocation.context.hasPermission(permission)
+        permission => context.hasPermission(permission)
       )) {
         send(pluginRequestFailure("permission", `Permission denied for ${label}.`));
         return;

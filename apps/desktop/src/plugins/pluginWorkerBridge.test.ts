@@ -168,6 +168,68 @@ function startWorkerRoutedPlugin(registration: PluginWorkerRegistration): Plugin
 
 const handoffCommand = "plugin.crystalBuilder.buildMof";
 
+it("routes an installed setup hook through the worker bridge with only chooser and storage", async () => {
+  const manifest = parsePluginManifest({
+    id: "org.chemdraft.handoff.crystalBuilder", name: "Setup Fixture", version: "1.0.0",
+    apiVersion: "^0.1.31", entry: "entry.js", setup: true,
+    permissions: ["apps.handoff", "native.execute", "plugin.storage", "document.read"]
+  });
+  const onSetup: PluginWorkerRegistration["onSetup"] = async ({ apps, storage, ...other }) => {
+    expect(other).toEqual({});
+    const reply = await apps!.chooseApp({ purpose: "Choose companion" });
+    if (reply.status === "chosen") await storage!.set("app", reply.app.appId);
+  };
+  const bridge = startWorkerRoutedPlugin({ manifest, commandHandlers: {}, onSetup });
+  const options = createWorkerRoutedOptions(manifest, bridge);
+  const record = { source: "catalog", repository: "jgassens/ChemDraft-CrystalBuilder-Plugin", checksumVerified: true } as const;
+  const chooseSetupApp = vi.fn(async () => ({ status: "chosen", app: { appId: "app-id", displayName: "App" } }));
+  const host = new PluginHost({
+    chooseSetupApp,
+    appHandoffProvenance: { forRegistration: () => record, forCall: () => record }
+  });
+  host.registerPlugin(manifest, options);
+  await expect(host.runPluginSetup(manifest, options)).resolves.toBe("complete");
+  expect(chooseSetupApp).toHaveBeenCalledWith({ id: manifest.id, version: manifest.version },
+    { purpose: "Choose companion" }, expect.any(AbortSignal));
+  await expect(host.createCommandContext(manifest.id).storage!.get("app")).resolves.toBe("app-id");
+  bridge.terminate();
+});
+
+it("refuses forged setup calls to the undeclared chooser and declared document capabilities", async () => {
+  const manifest = parsePluginManifest({
+    id: "org.test.setup", name: "Setup Fixture", version: "1.0.0", apiVersion: "^0.1.31",
+    entry: "entry.js", setup: true, permissions: ["document.read"]
+  });
+  const { mainSide, workerSide } = linkedEndpoints();
+  const replies: unknown[] = [];
+  workerSide.addEventListener("message", (event: { data: HostToWorkerMessage }) => {
+    if (event.data.kind === "invokeSetup") {
+      const { commandRequestId } = event.data;
+      workerSide.postMessage({ kind: "capabilityRequest", requestId: 1, commandRequestId,
+        namespace: "apps", method: "chooseApp", args: [{ purpose: "Choose companion" }] });
+      workerSide.postMessage({ kind: "capabilityRequest", requestId: 2, commandRequestId,
+        namespace: "documents", method: "getActiveDocument", args: [] });
+      workerSide.postMessage({ kind: "commandSettled", commandRequestId, ok: true });
+    }
+    if (event.data.kind === "capabilityResult") replies.push(event.data);
+  });
+  workerSide.postMessage({ kind: "ready", protocolVersion: PLUGIN_WORKER_PROTOCOL_VERSION, apiVersion: manifest.apiVersion, hasSetupHandler: true });
+  const bridge = new PluginWorkerBridge({ pluginId: manifest.id, createWorker: () => asHandle(mainSide), hostApiVersion: PluginApiVersion });
+  const getActiveDocument = vi.fn();
+  const chooseSetupApp = vi.fn();
+  const host = new PluginHost({ getActiveDocument, chooseSetupApp });
+  const options = createWorkerRoutedOptions(manifest, bridge);
+  host.registerPlugin(manifest, options);
+  await expect(host.runPluginSetup(manifest, options)).resolves.toBe("complete");
+  expect(replies).toEqual([1, 2].map(requestId => expect.objectContaining({
+    kind: "capabilityResult", requestId, ok: false,
+    error: expect.objectContaining({ code: PluginWorkerErrorCodes.CapabilityNotGranted })
+  })));
+  expect(getActiveDocument).not.toHaveBeenCalled();
+  expect(chooseSetupApp).not.toHaveBeenCalled();
+  bridge.terminate();
+});
+
 it("passes optional application identity and connection-point capability over the Worker boundary", async () => {
   const commandId = "plugin.connection-points.mark";
   const manifest = parsePluginManifest({

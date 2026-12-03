@@ -29,6 +29,8 @@ export { rebasePluginPatch } from "./rebasePluginPatch";
 import { Chemistry3dQueue } from "./chemistry3dQueue";
 import { chemistry3dTimeoutMs } from "./chemistry3dDeadline";
 import { chemistry3dResultError } from "./chemistry3dResult";
+import { PluginSetupLifecycle, type PluginSetupAppChooser, type PluginSetupResult, type PluginSetupStore } from "./pluginSetup";
+export type { PluginSetupAppChooser, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
 import {
   appHandoffProvenanceError, type AppHandoffMenuInvocation, type AssistantAppHandoffInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
   type PluginAppHandoffTransport
@@ -49,7 +51,7 @@ import {
   type PluginRequestNamespace, type PluginToolCall, type PluginToolCallResult, type PluginToolHandler,
   type PluginRefusalDetails, type PluginRefusalFields, supportsPluginRefusalFields
 } from "@chemdraft/plugin-api";
-import type { ChemDraftDocument } from "@chemdraft/plugin-api";
+import type { ChemDraftDocument, PluginWorkerRegistration } from "@chemdraft/plugin-api";
 
 function isRequestDepictionMethod(label: string): label is
   "chemistry.inspectStructure" | "chemistry.rings" | "depiction.measure" | "depiction.renderRegion" |
@@ -858,6 +860,7 @@ export class CommandRegistry {
 
 export interface RegisterPluginOptions {
   commandHandlers?: Record<string, PluginCommandHandler>;
+  onSetup?: PluginWorkerRegistration["onSetup"];
   /** Set by the host's Worker adapter, never read from the package manifest. */
   execution?: "worker";
   /** Called when the desktop closes one of the plugin's contributed panels, so the plugin can cancel
@@ -1097,6 +1100,8 @@ export interface PluginHostOptions {
   /** Storage backend factory (defaults to per-plugin in-memory maps). The desktop app
    *  supplies a disk-backed implementation; the host stays platform-free. */
   createStorage?: (pluginId: string) => PluginStorage;
+  setupStore?: PluginSetupStore;
+  chooseSetupApp?: PluginSetupAppChooser;
   /** Renders a validated panel report; absent hosts simply expose no panels API. */
   showPanelReport?: (pluginId: string, panelId: string, report: PluginPanelReport) => void | Promise<void>;
   /** Shows host-owned text-prompt UI. The signal aborts when the command ends or plugin unregisters.
@@ -1224,6 +1229,8 @@ export class PluginHost {
   private readonly proposedPatches = new Map<string, QueuedProposedPatch>();
   private readonly storageScopes = new Map<string, Map<string, unknown>>();
   private readonly storageByPluginId = new Map<string, PluginStorage>();
+  private readonly setup: PluginSetupLifecycle;
+  private readonly chooseSetupApp?: PluginSetupAppChooser;
   private readonly panelClosedHandlers = new Map<string, (panelId: string) => void>();
   private readonly requests = new Map<string, RequestState>();
   private readonly pendingRequestToolCapabilities = new Map<string, number>();
@@ -1307,6 +1314,8 @@ export class PluginHost {
     this.requestPageSpace = options.requestPageSpace;
     this.getRequestSelection = options.getRequestSelection;
     this.createStorage = options.createStorage;
+    this.setup = new PluginSetupLifecycle(options.setupStore);
+    this.chooseSetupApp = options.chooseSetupApp;
     this.showPanelReport = options.showPanelReport;
     this.promptText = options.promptText;
     this.externalTools = options.externalTools;
@@ -1391,6 +1400,7 @@ export class PluginHost {
    *  are already gone: accept/reject removes them from the queue. */
   unregisterPlugin(pluginId: string): void {
     const plugin = this.requireRegisteredPlugin(pluginId);
+    this.cancelPluginSetup(pluginId);
     this.cancelOpenTextPrompt(pluginId);
     this.cancelOpenImageRequests(pluginId);
     this.externalTools?.cancelAllForPlugin(pluginId);
@@ -1405,6 +1415,32 @@ export class PluginHost {
     this.panelClosedHandlers.delete(pluginId);
     this.toolAndDocumentHandlers.delete(pluginId);
     this.notifySubscribers();
+  }
+
+  /** Desktop lifecycle entry. A committed update can run its hook while the plugin stays disabled. */
+  async runPluginSetup(manifest: PluginManifest, registration: RegisterPluginOptions,
+    options?: { force?: boolean; signal?: AbortSignal }): Promise<PluginSetupResult> {
+    if (!manifest.setup || !registration.onSetup) return "unsupported";
+    return this.setup.run(manifest, registration.onSetup, () => this.getStorageScope(manifest.id),
+      async (plugin, request, signal) => {
+        if (registration.execution !== "worker") {
+          throw new PluginPermissionError("App handoff setup requires a plugin Worker.");
+        }
+        const record = await this.appHandoffProvenance?.forCall(plugin.id, plugin.version);
+        signal.throwIfAborted();
+        const refusal = appHandoffProvenanceError(plugin.id, record, this.appHandoffAllowSideload);
+        if (refusal) throw new PluginPermissionError(refusal);
+        if (!this.chooseSetupApp) throw new PluginHostError("The native app chooser is unavailable during plugin setup.");
+        return this.chooseSetupApp(plugin, request, signal);
+      }, options);
+  }
+
+  cancelPluginSetup(pluginId: string): void {
+    this.setup.cancel(pluginId);
+  }
+
+  forgetPluginSetup(pluginId: string): void {
+    this.setup.forget(pluginId);
   }
 
   async invokeCommand<Result = unknown>(
@@ -1565,8 +1601,10 @@ export class PluginHost {
     const handler = this.toolAndDocumentHandlers.get(pluginId)?.onAssistantToolCall;
     if (!handler) throw new PluginHostError("This plugin registered no assistant tool handler.");
     const token = Symbol(call.name);
+    const documentKey = this.getActiveDocumentKey?.();
+    const finishUse = this.setup.beginUse(pluginId);
     this.#activeCommandInvocations.set(token, {
-      pluginId, commandId: call.name, commandTitle: call.name, documentKey: this.getActiveDocumentKey?.(),
+      pluginId, commandId: call.name, commandTitle: call.name, documentKey,
       writeScope: new Set(writeSelection), writeScopePages: writeScopePages && new Map(writeScopePages),
       recognized: false, recognizedImages: [],
       writeStop: new AbortController(), onAppliedPatch, repeatUnitCleanup, tool: true
@@ -1579,6 +1617,7 @@ export class PluginHost {
       if (!this.#activeCommandInvocations.has(token)) throw new PluginHostError("The plugin invocation ended before it could start.");
       return await handler(context, call, signal);
     } finally {
+      finishUse();
       signal.removeEventListener("abort", cancel);
       this.finishCommandInvocation(token);
     }
@@ -1608,6 +1647,7 @@ export class PluginHost {
       tool: true, sharedAssistant: binding, assistantHandoff, writeScope: new Set(),
       recognized: false, recognizedImages: [], writeStop: new AbortController()
     };
+    const finishUse = this.setup.beginUse(pluginId);
     this.#activeCommandInvocations.set(token, invocation);
     const cancel = () => this.finishCommandInvocation(token);
     signal.addEventListener("abort", cancel, { once: true });
@@ -1619,6 +1659,7 @@ export class PluginHost {
       if (assistantHandoff) sharedToolHandoffs.add(context);
       return await handler(context, call, invocation.writeStop.signal);
     } finally {
+      finishUse();
       signal.removeEventListener("abort", cancel);
       this.finishCommandInvocation(token);
     }
@@ -1640,6 +1681,7 @@ export class PluginHost {
       documentKey: request.document.key, writeScope: new Set(), recognized: false, recognizedImages: [],
       writeStop: new AbortController()
     };
+    const finishUse = this.setup.beginUse(pluginId);
     this.#activeCommandInvocations.set(token, invocation);
     let context: PluginCommandContext | undefined;
     const stop = () => this.finishCommandInvocation(token);
@@ -1652,6 +1694,7 @@ export class PluginHost {
       toolRequests.set(context, requestId);
       return await handler(context, call, invocation.writeStop.signal);
     } finally {
+      finishUse();
       if (context) toolRequests.delete(context);
       signal.removeEventListener("abort", stop);
       request.stop.signal.removeEventListener("abort", stop);
@@ -2939,6 +2982,10 @@ export class PluginHost {
 
   getStorage(pluginId: string): PluginStorage {
     this.requirePermission(pluginId, "plugin.storage");
+    return this.getStorageScope(pluginId);
+  }
+
+  private getStorageScope(pluginId: string): PluginStorage {
     if (this.createStorage) {
       let storage = this.storageByPluginId.get(pluginId);
       if (!storage) {
@@ -2981,7 +3028,7 @@ export class PluginHost {
             defaultShortcut: command.defaultShortcut,
             enabled: command.enabled && Boolean(handler)
           },
-          async (invocationContext) => {
+          (invocationContext) => this.withPluginUse(manifest.id, async () => {
             if (!handler) {
               throw new CommandRegistryError(`Command "${command.id}" has no registered handler.`);
             }
@@ -3068,7 +3115,7 @@ export class PluginHost {
             } finally {
               this.finishCommandInvocation(invocationToken);
             }
-          }
+          })
         );
       }
     } catch (error) {
@@ -3076,6 +3123,15 @@ export class PluginHost {
         this.commands.unregisterOwnedByPlugin(commandId, manifest.id);
       }
       throw error;
+    }
+  }
+
+  private async withPluginUse<Result>(pluginId: string, run: () => Promise<Result>): Promise<Result> {
+    const finish = this.setup.beginUse(pluginId);
+    try {
+      return await run();
+    } finally {
+      finish();
     }
   }
 

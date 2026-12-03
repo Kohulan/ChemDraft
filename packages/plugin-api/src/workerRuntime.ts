@@ -9,7 +9,7 @@
  * exactly as in-process. Only the *execution location* moves.
  *
  * The runtime mirrors the host's `createCommandContext` optionality (a capability object is present
- * only when the manifest declares its permission). App handoff is exclusive to Worker commands.
+ * only when the manifest declares its permission). App handoff capabilities require a Worker.
  * The main-thread bridge additionally enforces declared-only access on every request.
  *
  * This file is framework-neutral and touches worker globals only through the injected endpoint, so it
@@ -33,6 +33,7 @@ import type {
   PluginOverlaysAPI,
   PluginPermission,
   PluginSelectionAPI,
+  PluginSetupContext,
   PluginStorage
 } from "./index";
 import { boundedHandoffText, PluginAppHandoffPermissions } from "./appHandoff";
@@ -62,12 +63,11 @@ import {
   type WorkerToHostMessage
 } from "./workerProtocol";
 
-/** What a worker entry hands the runtime: the plugin's manifest (for identity + declared permissions),
- *  its command handlers, and its optional panel-close hook (ADR-0012 cancellation). This is exactly the
- *  data the in-process `host.registerPlugin(manifest, { commandHandlers, onPanelClosed })` consumes. */
+/** The worker entry's manifest, command handlers, and optional lifecycle and tool handlers. */
 export interface PluginWorkerRegistration {
   manifest: PluginManifest;
   commandHandlers: Record<string, PluginCommandHandler>;
+  onSetup?: (context: PluginSetupContext) => void | Promise<void>;
   onPanelClosed?: (panelId: string) => void;
   onAssistantToolCall?: PluginAssistantToolHandler;
   onToolCall?: PluginToolHandler;
@@ -215,6 +215,41 @@ export function runPluginWorker(
     }
   };
 
+  const storageStubs = (call: (method: CapabilityMethodOf<"storage">, args: readonly unknown[]) => Promise<unknown>): PluginStorage => ({
+    get: <T>(key: string) => call("get", [key]) as Promise<T | undefined>,
+    set: (key, value) => call("set", [key, value]) as Promise<void>,
+    delete: key => call("delete", [key]) as Promise<void>,
+    listKeys: () => call("listKeys", []) as Promise<string[]>
+  });
+
+  const onSetup = registration.manifest.setup === true ? registration.onSetup : undefined;
+  const invokeSetup = async (commandRequestId: number): Promise<void> => {
+    if (!onSetup) {
+      post({ kind: "commandSettled", commandRequestId, ok: false,
+        error: { code: PluginWorkerErrorCodes.UnknownCommand, message: "This plugin worker registered no setup hook." } });
+      return;
+    }
+    let active = true;
+    const call = <N extends "storage" | "apps">(namespace: N, method: CapabilityMethodOf<N>, args: readonly unknown[]) =>
+      active ? callCapability(commandRequestId, namespace, method, args, true) :
+        Promise.reject(new PluginWorkerCapabilityError({ code: PluginWorkerErrorCodes.Terminated, message: "Setup ended." }));
+    const context: PluginSetupContext = {};
+    if (has("plugin.storage")) context.storage = storageStubs((method, args) => call("storage", method, args));
+    if (PluginAppHandoffPermissions.every(has)) {
+      context.apps = { chooseApp: request => call("apps", "chooseApp", [request]) as ReturnType<PluginAppsAPI["chooseApp"]> };
+    }
+    try {
+      await onSetup(context);
+      post({ kind: "commandSettled", commandRequestId, ok: true, value: undefined });
+    } catch (error) {
+      post({ kind: "commandSettled", commandRequestId, ok: false, error: toErrorPayload(error) });
+    } finally {
+      active = false;
+      finishRequestCapabilities(commandRequestId);
+      abortedCommands.delete(commandRequestId);
+    }
+  };
+
   const buildContext = (commandRequestId: number, isActive: () => boolean, input?: PluginCommandInput, readOnly = false,
     host?: PluginCommandContext["host"], addConnectionPoints?: true, handoff = false): PluginCommandContext => {
     const has = (permission: PluginPermission) => permissions.has(permission) &&
@@ -290,18 +325,7 @@ export function runPluginWorker(
         : {})
     };
 
-    // The capability objects are transport stubs: each method forwards to the boundary and resolves on
-    // the response. The generic methods (`storage.get<T>`, `analysis.write<T>`) can't be expressed with
-    // `ReturnType`, so each stub object is cast to its interface — type safety lives at the plugin's own
-    // call site (its declared payload types), exactly as it would in-process.
-    const storage: PluginStorage | undefined = has("plugin.storage")
-      ? ({
-          get: (key: string) => call("storage", "get", [key]),
-          set: (key: string, value: unknown) => call("storage", "set", [key, value]),
-          delete: (key: string) => call("storage", "delete", [key]),
-          listKeys: () => call("storage", "listKeys", [])
-        } as unknown as PluginStorage)
-      : undefined;
+    const storage = has("plugin.storage") ? storageStubs((method, args) => call("storage", method, args)) : undefined;
 
     const selection: PluginSelectionAPI | undefined = has("selection.read")
       ? { getSelection: async () => freezeSelection(await call("selection", "getSelection", []) as
@@ -679,6 +703,9 @@ export function runPluginWorker(
 
   const handle = (message: HostToWorkerMessage): void => {
     switch (message.kind) {
+      case "invokeSetup":
+        void invokeSetup(message.commandRequestId);
+        return;
       case "invokeTool":
         void invokeTool(message);
         return;
@@ -735,6 +762,7 @@ export function runPluginWorker(
   // Announce readiness last, so the listener is attached before the host can send an invocation.
   post({ kind: "ready", protocolVersion: PLUGIN_WORKER_PROTOCOL_VERSION, apiVersion: registration.manifest.apiVersion,
     hasAssistantToolHandler: typeof registration.onAssistantToolCall === "function",
+    ...(onSetup ? { hasSetupHandler: true } : {}),
     ...(requestTools ? { features: {
       requestCapabilities: true,
       ...(typeof registration.onToolCall === "function" ? { toolCalls: true } : {}),
