@@ -1029,7 +1029,7 @@ textarea:focus-visible,
 .plugin-canvas-overlay-transcript {
   flex: 1 1 48px; min-height: 0; overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere;
   border: 1px solid var(--cd-border-control); border-radius: var(--cd-radius-control);
-  padding: var(--cd-space-2); background: var(--cd-surface);
+  padding: var(--cd-space-2); background: var(--cd-bg-control);
   scrollbar-width: thin; scrollbar-color: var(--cd-text-muted) transparent;
   margin-top: var(--cd-space-2); overscroll-behavior: contain;
 }
