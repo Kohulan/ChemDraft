@@ -18,6 +18,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     ffi::OsString,
+    future::Future,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -241,7 +242,7 @@ pub(crate) fn app_handoff_menu_invocation(
     invocation: MenuInvocation,
     phase: InvocationPhase,
 ) -> Result<(), String> {
-    main_only(&window)?;
+    main_only(window.label())?;
     let state = window.state::<State>();
     match phase {
         InvocationPhase::Begin => state.arms.begin(&invocation, Instant::now()),
@@ -280,7 +281,7 @@ pub(crate) fn app_handoff_assistant_invocation(
     window: WebviewWindow,
     action: AssistantInvocationAction,
 ) -> Result<Option<MenuInvocation>, String> {
-    main_only(&window)?;
+    main_only(window.label())?;
     let state = window.state::<State>();
     match action {
         AssistantInvocationAction::Arm {
@@ -366,18 +367,36 @@ pub(crate) async fn app_handoff_call(
     window: WebviewWindow,
     ipc: IpcRequest<'_>,
 ) -> Result<Value, String> {
-    main_only(&window)?;
+    main_only(window.label())?;
     let InvokeBody::Json(payload) = ipc.body() else {
         return Err("App handoff requires a JSON request.".into());
     };
-    let platform = Platform::current()?;
     let app = window.app_handle();
     let state = app.state::<State>();
     if payload.get("setup").is_some() {
         let call: setup::Call = serde_json::from_value(payload.clone())
             .map_err(|_| "Invalid plugin setup app chooser request fields.")?;
-        return setup_call(&window, platform, &state, call.setup).await;
+        let window = &window;
+        return setup_call(
+            &state,
+            Platform::current(),
+            call.setup,
+            |id| Plugin::read(app, id),
+            |platform, purpose| async move {
+                picker::pick(window, platform, purpose)
+                    .await?
+                    .map(|path| {
+                        App::read(platform, &path, None).map_err(|error| error.message().to_owned())
+                    })
+                    .transpose()
+            },
+            |platform, id, plugin, chosen| {
+                remember_choice(platform, id, plugin, &store(app)?, chosen)
+            },
+        )
+        .await;
     }
+    let platform = Platform::current()?;
     let AuthorizedCall {
         plugin_id,
         arm: armed,
@@ -414,16 +433,18 @@ pub(crate) async fn app_handoff_call(
     }
 }
 
-async fn setup_call(
-    window: &WebviewWindow,
-    platform: Platform,
+pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>(
     state: &State,
+    platform: Result<Platform, String>,
     action: setup::Action,
+    read_plugin: impl Fn(&str) -> Result<Plugin, String>,
+    pick: impl FnOnce(Platform, String) -> F,
+    remember: impl FnOnce(Platform, &str, &Plugin, T) -> Result<ChooseResult, String>,
 ) -> Result<Value, String> {
-    let app = window.app_handle();
     match action {
         setup::Action::Begin { plugin_id, version } => {
-            let plugin = Plugin::read(app, &plugin_id)?;
+            platform?;
+            let plugin = read_plugin(&plugin_id)?;
             plugin.require_setup(&version)?;
             wire::encode(state.setups.begin(
                 plugin_id,
@@ -432,16 +453,20 @@ async fn setup_call(
                 || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
             )?)
         }
-        setup::Action::Issue { invocation } => wire::encode(state.setups.issue(&invocation)?),
+        setup::Action::Issue { invocation } => {
+            platform?;
+            wire::encode(state.setups.issue(&invocation)?)
+        }
         setup::Action::Choose {
             invocation,
             token,
             request,
         } => {
+            let platform = platform?;
             request.validate()?;
             let install_id = state.setups.consume(&invocation, &token)?;
-            let read_plugin = || -> Result<Plugin, String> {
-                let plugin = Plugin::read(app, &invocation.plugin_id)?;
+            let read_current = || -> Result<Plugin, String> {
+                let plugin = read_plugin(&invocation.plugin_id)?;
                 plugin.require_setup(&invocation.version)?;
                 if plugin.handoff_install_id != install_id {
                     return Err("The plugin installation changed during setup.".into());
@@ -449,29 +474,19 @@ async fn setup_call(
                 Ok(plugin)
             };
             let chosen = async {
-                read_plugin()?;
-                picker::pick(window, platform, request.purpose)
-                    .await?
-                    .map(|path| {
-                        App::read(platform, &path, None).map_err(|error| error.message().to_owned())
-                    })
-                    .transpose()
+                read_current()?;
+                pick(platform, request.purpose).await
             }
             .await;
             wire::encode(state.setups.finish_choice(&invocation, &token, || {
                 let Some(chosen) = chosen? else {
                     return Ok(ChooseResult::Cancelled);
                 };
-                remember_choice(
-                    platform,
-                    &invocation.plugin_id,
-                    &read_plugin()?,
-                    &store(app)?,
-                    chosen,
-                )
+                remember(platform, &invocation.plugin_id, &read_current()?, chosen)
             })?)
         }
         setup::Action::Finish { invocation } => {
+            // Cleanup only needs the invocation identity, even if the catalog or platform is unavailable.
             state.setups.finish(&invocation);
             Ok(Value::Null)
         }
@@ -1771,8 +1786,8 @@ impl ConsentSummary {
     }
 }
 
-fn main_only(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == crate::MAIN_WINDOW_LABEL {
+pub(super) fn main_only(label: &str) -> Result<(), String> {
+    if label == crate::MAIN_WINDOW_LABEL {
         Ok(())
     } else {
         Err("App handoff is available only from the document window.".into())
@@ -1783,7 +1798,7 @@ fn main_only(window: &WebviewWindow) -> Result<(), String> {
 pub(crate) fn app_handoff_consent_list(
     window: WebviewWindow,
 ) -> Result<Vec<ConsentSummary>, String> {
-    main_only(&window)?;
+    main_only(window.label())?;
     let app = window.app_handle();
     let mut installs = HashMap::new();
     Ok(store(app)?
@@ -1810,7 +1825,7 @@ pub(crate) fn app_handoff_consent_revoke(
     plugin_id: String,
     consent_id: String,
 ) -> Result<Vec<String>, String> {
-    main_only(&window)?;
+    main_only(window.label())?;
     let app = window.app_handle();
     let operation_ids = store(app)?
         .revoke(&plugin_id, &consent_id)
@@ -1829,7 +1844,7 @@ pub(crate) fn app_handoff_consent_clear_plugin(
     window: WebviewWindow,
     plugin_id: String,
 ) -> Result<(), String> {
-    main_only(&window)?;
+    main_only(window.label())?;
     if !super::plugin_id_valid(&plugin_id) {
         return Err("Invalid app handoff plugin ID.".into());
     }

@@ -49,6 +49,7 @@ vi.mock("./installPluginPackage", async (importOriginal) => {
 });
 
 import { PluginInstallError, PluginInstallErrorCodes, type InstalledPluginCatalogEntry } from "./installPluginPackage";
+import { PluginManagerDialog } from "./PluginManagerDialog";
 import { loadDisabledPluginIds, saveDisabledPluginIds } from "./pluginPreferences";
 import type { PreparedPluginUpdate } from "./pluginUpdates";
 import { usePluginRuntime, type PluginRuntimeView } from "./usePluginRuntime";
@@ -157,6 +158,84 @@ afterEach(() => {
 });
 
 describe("usePluginRuntime installed catalog readiness", () => {
+  it.each(["install", "update", "disabled update"] as const)("keeps the manager usable after %s", async operation => {
+    const installing = operation === "install";
+    const disabled = operation === "disabled update";
+    saveDisabledPluginIds(new Set(installing || disabled ? [pluginId] : []));
+    const initial = catalogEntry("1.0.0", "a".repeat(64));
+    hookMocks.loadInstalledPlugins.mockResolvedValue({ installed: installing ? [] : [initial], failures: [] });
+
+    const prepared = preparedUpdate();
+    const candidate = catalogEntry("2.0.0", prepared.inspection.sourceChecksum);
+    const setup = deferred<void>();
+    const onSetup = vi.fn(() => {
+      expect(loadDisabledPluginIds().has(pluginId)).toBe(false);
+      return setup.promise;
+    });
+    const descriptor = {
+      manifest: { ...candidate.manifest, apiVersion: "^0.1.31", setup: true },
+      options: { onSetup },
+      installedRecord: candidate.record
+    };
+    const commit = async ({ runtime }: { runtime: PluginRuntimeView["runtime"] }) => {
+      if (!disabled) runtime.registerPlugin(descriptor.manifest, descriptor.options, candidate.record);
+      return { record: candidate.record, descriptor };
+    };
+    hookMocks.installPluginPackage.mockImplementation(commit);
+    hookMocks.updateInstalledPluginPackage.mockImplementation(commit);
+
+    const onPluginsChanged = vi.fn();
+    const cached = [{ status: "available", pluginId, installedVersion: initial.record.version,
+      latestVersion: candidate.record.version, offer: prepared.offer }] as const;
+    let view: PluginRuntimeView;
+    function Probe() {
+      view = usePluginRuntime({
+        getActiveDocument: () => undefined,
+        getSelection: () => ({ objectIds: [], molecules: [] })
+      });
+      return createElement(PluginManagerDialog, {
+        runtime: view.runtime,
+        bundledPlugins: view.bundledPlugins,
+        installedPlugins: view.installedPlugins,
+        installedPluginCatalogReady: view.installedPluginCatalogReady,
+        onPickPackage: async () => prepared,
+        onInstallPackage: view.installPackage,
+        cachedPluginUpdateResults: view.installedPlugins[0]?.record.version === "1.0.0" ? cached : [],
+        onCheckPluginUpdates: view.checkInstalledPluginUpdates,
+        onPreparePluginUpdate: async () => prepared,
+        onUpdatePlugin: view.updateInstalledPlugin,
+        onUninstallPlugin: view.uninstallInstalledPlugin,
+        onClose: () => {},
+        onPluginsChanged
+      });
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(Probe)));
+    const button = (action: string) => document.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)!;
+    await act(async () => button(installing ? "add-plugin-package" : "review-plugin-update").click());
+    await act(async () => button(installing ? "confirm-install-package" : "confirm-plugin-update").click());
+
+    expect(onPluginsChanged).toHaveBeenCalledOnce();
+    expect(view!.installedPlugins[0]?.record.version).toBe("2.0.0");
+    expect(document.querySelector('[data-testid="plugin-manager-dialog"]')?.getAttribute("aria-busy")).toBe("false");
+    expect(button("add-plugin-package").disabled).toBe(false);
+    expect(button("uninstall-plugin").disabled).toBe(false);
+    const setupMessage = `Setting up ${descriptor.manifest.name}…`;
+    if (disabled) {
+      expect(onSetup).not.toHaveBeenCalled();
+      expect(loadDisabledPluginIds().has(pluginId)).toBe(true);
+      expect(document.body.textContent).not.toContain(setupMessage);
+      const enable = document.querySelector<HTMLInputElement>(`input[aria-label="Enable ${descriptor.manifest.name}"]`)!;
+      await act(async () => enable.click());
+    }
+    expect(onSetup).toHaveBeenCalledOnce();
+    expect(document.body.textContent).toContain(setupMessage);
+    await act(async () => setup.resolve());
+    expect(document.body.textContent).not.toContain(setupMessage);
+  });
+
   it.each(["catalog", "sideload"] as const)("dispatches native menu events and rechecks %s provenance", async source => {
     const id = "org.chemdraft.handoff.crystalBuilder";
     const commandId = "plugin.crystalBuilder.sendMolecule";

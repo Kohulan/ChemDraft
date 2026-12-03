@@ -6,9 +6,10 @@ use super::{
     command_line::{open_command, Pipeline, Platform},
     consent::{ListedConsent, Row, Store},
     dialogs::{self, Action},
-    endpoint::{BuildHost, BuildJob, JobError, State as Endpoint},
+    endpoint::{main_only, setup_call, BuildHost, BuildJob, JobError, State as Endpoint},
     identity, retry,
     runner::{self, CaptureError, ChildProcess},
+    setup,
     temp_files::{self, TempFiles},
     wire::{
         Call, Extension, Input, Request, Retry, RetryCondition, RunCode, RunResult, StepResult,
@@ -939,6 +940,122 @@ fn provenance_follows_the_native_build_identifier() {
         let refusal = catalog::load(&dir.0, "org.other", build).err().unwrap();
         assert!(refusal.contains("outside the official app handoff catalog"));
     }
+}
+
+#[tokio::test]
+async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_is_open() {
+    let dir = TestDir::new();
+    let version = "1.0.0";
+    let package = dir.0.join("installed-plugins").join(PLUGIN);
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("manifest.json"),
+        json!({"id": PLUGIN, "name": "Crystal Builder", "version": version, "setup": true,
+            "permissions": ["apps.handoff", "native.execute"]})
+        .to_string(),
+    )
+    .unwrap();
+    let install = |id: &str| {
+        fs::write(dir.0.join("installed-plugins.json"), json!({"version": 1, "plugins": [{
+            "id": PLUGIN, "version": version, "stagedPath": format!("installed-plugins/{PLUGIN}"),
+            "sourceChecksum": "a".repeat(64), "installedAt": "2026-11-24T00:00:00Z",
+            "handoffInstallId": id
+        }]}).to_string()).unwrap()
+    };
+    let read = |id: &str| catalog::load(&dir.0, id, true);
+    let endpoint = Endpoint::default();
+    let without_picker = |platform, action| {
+        setup_call(
+            &endpoint,
+            platform,
+            action,
+            read,
+            |_, _| async { Ok(None::<()>) },
+            |_, _, _, ()| panic!("no picker should be saved"),
+        )
+    };
+    let begin = || {
+        without_picker(
+            Ok(Platform::Mac),
+            setup::Action::Begin {
+                plugin_id: PLUGIN.into(),
+                version: version.into(),
+            },
+        )
+    };
+    for (finished, message) in [
+        (false, "The plugin installation changed during setup."),
+        (
+            true,
+            "This app chooser does not belong to an active plugin setup.",
+        ),
+    ] {
+        install(INSTALL_ID);
+        let run_id = begin().await.unwrap().as_str().unwrap().to_owned();
+        let invocation = || setup::Invocation {
+            plugin_id: PLUGIN.into(),
+            version: version.into(),
+            run_id: run_id.clone(),
+        };
+        let issue = || {
+            without_picker(
+                Ok(Platform::Mac),
+                setup::Action::Issue {
+                    invocation: invocation(),
+                },
+            )
+        };
+        let token = issue().await.unwrap().as_str().unwrap().to_owned();
+        let finish = || {
+            without_picker(
+                Err("Platform unavailable".into()),
+                setup::Action::Finish {
+                    invocation: invocation(),
+                },
+            )
+        };
+        let (opened, opened_rx) = tokio::sync::oneshot::channel();
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        let choose = setup_call(
+            &endpoint,
+            Ok(Platform::Mac),
+            setup::Action::Choose {
+                invocation: invocation(),
+                token,
+                request: super::wire::ChooseRequest {
+                    purpose: "Choose app".into(),
+                },
+            },
+            read,
+            |_, _| async move {
+                opened.send(()).unwrap();
+                reply_rx.await.unwrap();
+                Ok(Some(()))
+            },
+            |_, _, _, ()| panic!("a stale choice must not be saved"),
+        );
+        let invalidate = async {
+            opened_rx.await.unwrap();
+            if finished {
+                assert_eq!(finish().await.unwrap(), Value::Null);
+                assert!(issue().await.is_err());
+                assert!(begin().await.is_ok());
+            } else {
+                install("reinstalled-while-open");
+            }
+            reply.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(choose, invalidate);
+        assert_eq!(result.unwrap_err(), message);
+        // In particular, repeating a finish after a lost IPC acknowledgement is harmless.
+        assert_eq!(finish().await.unwrap(), Value::Null);
+    }
+}
+
+#[test]
+fn setup_ipc_is_document_window_only() {
+    assert!(main_only(crate::MAIN_WINDOW_LABEL).is_ok());
+    assert!(main_only("plugin-panel").is_err());
 }
 
 #[cfg(unix)]

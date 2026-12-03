@@ -303,7 +303,6 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
     }
     throw asInstallError(cause, pluginId);
   }
-  await runInstalledPluginSetup(runtime, descriptor);
   return { record, descriptor };
 }
 
@@ -485,11 +484,12 @@ export async function updateInstalledPluginPackage(
     } catch {
       // The diagnostic channel itself failed. The update stands; there is nowhere left to report to.
     }
-    try {
-      await runInstalledPluginSetup(runtime, candidate);
-      if (disabled) candidate.deactivate?.();
-    } catch (error) {
-      console.error(`Plugin "${pluginId}" updated, but setup cleanup failed.`, error);
+    if (disabled) {
+      try {
+        candidate.deactivate?.();
+      } catch (error) {
+        console.error(`Plugin "${pluginId}" updated, but its disabled worker did not tear down.`, error);
+      }
     }
     return { record, descriptor: candidate };
   } catch (cause: unknown) {

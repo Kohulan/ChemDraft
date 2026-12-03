@@ -25,6 +25,7 @@ const storageInvoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: storageInvoke }));
 
 import { createZipFixture, sidecarFor, tamperByte } from "../testSupport/zipFixture";
+import { deferred } from "../testSupport/deferred";
 import { createPluginRuntime, type DesktopPluginRuntime } from "./createPluginRuntime";
 import { INSTALLED_PLUGINS_RECORD_FILE } from "./installedPluginPaths";
 import {
@@ -46,7 +47,7 @@ import { PluginPackageError, PluginPackageErrorCodes } from "./pluginPackageArch
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { createPersistentPluginStorage, deletePersistentPluginStorage } from "./pluginStorage";
 import { applyEnabledPlugins } from "./registerBundledPlugins";
-import { createPluginSetupStore, pluginSetupCommandId } from "./pluginSetup";
+import { createPluginSetupStore, pluginSetupCommandId, runInstalledPluginSetup } from "./pluginSetup";
 
 const PLUGIN_ID = "org.chemdraft.test.installable";
 const COMMAND_ID = "plugin.installable.run";
@@ -1459,6 +1460,27 @@ describe("installed plugin setup", () => {
   const setupCommand = pluginSetupCommandId(PLUGIN_ID);
   const apiVersion = "^0.1.31";
 
+  it("returns committed install and update records independently of a pending setup hook", async () => {
+    const zip = await createPackage({ manifest: manifestDocument({ apiVersion, setup: true }) });
+    const setup = deferred<void>();
+    const onSetup = vi.fn(() => setup.promise);
+    const { fs, runtime, result } = await installFixture({ zip, worker: { apiVersion, onSetup } });
+    expect(await loadInstalledPluginRecords(fs)).toEqual([result.record]);
+    const installing = runInstalledPluginSetup(runtime, result.descriptor);
+    await vi.waitFor(() => expect(onSetup).toHaveBeenCalledOnce());
+    const updated = await updateInstalledPluginPackage({
+      runtime, fs, current: installedCatalogEntry(result), origin: ORIGIN, disabled: false,
+      inspection: await updateInspection("2.1.0", { apiVersion, setup: true }),
+      createWorker: () => createFakeWorker({ apiVersion, onSetup }).handle
+    });
+    expect(await loadInstalledPluginRecords(fs)).toEqual([updated.record]);
+    const updating = runInstalledPluginSetup(runtime, updated.descriptor);
+    await vi.waitFor(() => expect(onSetup).toHaveBeenCalledTimes(2));
+    expect(runtime.host.isPluginSetupRunning(PLUGIN_ID)).toBe(true);
+    setup.resolve();
+    await Promise.all([installing, updating]);
+  });
+
   it("starts after the install is recorded, skips completed versions on restart, and reruns by command", async () => {
     const fs = new MemoryStagingFs();
     const values = new Map<string, string>();
@@ -1468,12 +1490,16 @@ describe("installed plugin setup", () => {
       removeItem: (key: string) => { values.delete(key); }
     };
     const runtime = createPluginRuntime({ getActiveDocument: () => undefined, setupStore: createPluginSetupStore(storage) });
+    storage.setItem(`chemdraft.plugins.setup.${PLUGIN_ID}`, '["0.9.0"]');
+    expect(createPluginSetupStore(storage).get(PLUGIN_ID, "0.9.0")).toBe("complete");
     const onSetup = vi.fn(async () => {
       const records = await loadInstalledPluginRecords(fs);
       expect(records.some(record => record.id === PLUGIN_ID)).toBe(true);
     });
     const zip = await createPackage({ manifest: manifestDocument({ apiVersion, setup: true }) });
-    await installFixture({ fs, runtime, zip, worker: { apiVersion, onSetup } });
+    const { result } = await installFixture({ fs, runtime, zip, worker: { apiVersion, onSetup } });
+    await runInstalledPluginSetup(runtime, result.descriptor);
+    expect(createPluginSetupStore(storage).get(PLUGIN_ID, "0.9.0")).toBe("complete");
     expect(onSetup).toHaveBeenCalledTimes(1);
     expect(runtime.host.commands.get(setupCommand)?.title).toBe("Set Up Installable Test Plugin…");
     await expect(runtime.invokeCommand(setupCommand)).resolves.toBe("complete");
@@ -1492,16 +1518,18 @@ describe("installed plugin setup", () => {
       runtime: restarted, fs, current: reload.installed[0]!, inspection, origin: ORIGIN, disabled: false,
       createWorker: () => createFakeWorker({ apiVersion, onSetup }).handle
     });
+    await runInstalledPluginSetup(restarted, latest.descriptor);
     expect(onSetup).toHaveBeenCalledTimes(3);
-    expect(createPluginSetupStore(storage).has(PLUGIN_ID, latest.record.version)).toBe(true);
+    expect(createPluginSetupStore(storage).get(PLUGIN_ID, latest.record.version)).toBe("complete");
     await uninstallPlugin({ fs, runtime: restarted, pluginId: PLUGIN_ID, record: latest.record, descriptor: latest.descriptor });
-    expect(createPluginSetupStore(storage).has(PLUGIN_ID, latest.record.version)).toBe(false);
+    expect(createPluginSetupStore(storage).get(PLUGIN_ID, latest.record.version)).toBeUndefined();
   });
 
   it("keeps a package installed after a setup error and retries on startup and enable", async () => {
     const onSetup = vi.fn().mockRejectedValueOnce(new Error("setup failed")).mockRejectedValueOnce(new Error("still failing"));
     const zip = await createPackage({ manifest: manifestDocument({ apiVersion, setup: true }) });
     const { fs, result, runtime } = await installFixture({ zip, worker: { apiVersion, onSetup } });
+    await runInstalledPluginSetup(runtime, result.descriptor);
     expect(onSetup).toHaveBeenCalledTimes(1);
     expect(await loadInstalledPluginRecords(fs)).toEqual([result.record]);
     await expect(runtime.invokeCommand(COMMAND_ID)).resolves.toEqual({ from: "installed" });

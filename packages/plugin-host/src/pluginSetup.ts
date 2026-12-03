@@ -3,10 +3,12 @@ import {
   type PluginAppsAPI, type PluginManifest, type PluginSetupContext, type PluginStorage
 } from "@chemdraft/plugin-api";
 
+export type PluginSetupReceipt = "complete" | "declined";
+
 export interface PluginSetupStore {
-  has(id: string, version: string): boolean;
+  get(id: string, version: string): PluginSetupReceipt | undefined;
   complete(id: string, version: string, signal: AbortSignal, storage?: PluginStorage): void | Promise<void>;
-  reset(id: string, version: string): void;
+  decline(id: string, version: string): void;
   forget(id: string): void;
 }
 
@@ -25,16 +27,20 @@ export type PluginSetupAppChooserFactory = (plugin: SetupPlugin, signal: AbortSi
 }>;
 
 function memoryStore(): PluginSetupStore {
-  const versions = new Map<string, Set<string>>();
+  const receipts = new Map<string, Map<string, PluginSetupReceipt>>();
+  const get = (id: string, version: string) => receipts.get(id)?.get(version);
+  const write = (id: string, version: string, receipt: PluginSetupReceipt) => {
+    const versions = receipts.get(id) ?? new Map<string, PluginSetupReceipt>();
+    versions.set(version, receipt);
+    receipts.set(id, versions);
+  };
   return {
-    has: (id, version) => versions.get(id)?.has(version) ?? false,
-    complete(id, version) {
-      const completed = versions.get(id) ?? new Set<string>();
-      completed.add(version);
-      versions.set(id, completed);
+    get,
+    complete: (id, version) => write(id, version, "complete"),
+    decline(id, version) {
+      if (get(id, version) !== "complete") write(id, version, "declined");
     },
-    reset: (id, version) => { versions.get(id)?.delete(version); },
-    forget: id => { versions.delete(id); }
+    forget: id => { receipts.delete(id); }
   };
 }
 
@@ -48,7 +54,7 @@ export class PluginSetupLifecycle {
   }>();
   private readonly uses = new Map<string, Set<Promise<void>>>();
 
-  constructor(private readonly store = memoryStore()) {}
+  constructor(private readonly store = memoryStore(), private readonly onChange?: () => void) {}
 
   beginUse(id: string): () => void {
     if (this.running.get(id)?.active) throw new Error("Wait for plugin setup to finish before using this plugin.");
@@ -66,6 +72,10 @@ export class PluginSetupLifecycle {
 
   cancel(id: string): void {
     this.running.get(id)?.stop.abort();
+  }
+
+  isRunning(id: string): boolean {
+    return this.running.get(id)?.signal.aborted === false;
   }
 
   forget(id: string): void {
@@ -87,7 +97,7 @@ export class PluginSetupLifecycle {
       return this.run(manifest, hook, getStorage, openChooser, { force, signal });
     }
     if (signal?.aborted) return "cancelled";
-    if (!force && this.store.has(id, version)) return "unchanged";
+    if (!force && this.store.get(id, version)) return "unchanged";
     if (force && this.uses.has(id)) throw new Error("Finish using this plugin before running setup.");
 
     const stop = new AbortController();
@@ -99,8 +109,6 @@ export class PluginSetupLifecycle {
       }
       if (lifetime.aborted) return "cancelled";
       invocation.active = true;
-      if (force) this.store.reset(id, version);
-
       let active = true;
       let cancelled = false;
       let choosing = false;
@@ -111,8 +119,8 @@ export class PluginSetupLifecycle {
       const stopChoosing = () => {
         chooserStop.abort();
         if (chooser) {
-          closing ??= chooser.then(session => session.close?.(), () => {});
-          void closing.catch(() => {});
+          // Chooser cleanup must not change the result of the hook.
+          closing ??= chooser.then(session => session.close?.()).catch(() => {});
         }
       };
       const pending = new Set<Promise<unknown>>();
@@ -168,11 +176,13 @@ export class PluginSetupLifecycle {
       } finally {
         active = false;
         // A hook may return with the picker still open. Revoke the chooser and drain storage writes.
-        if (choosing) cancelled = true;
+        const abandoned = choosing;
         lifetime.removeEventListener("abort", stopChoosing);
         stopChoosing();
-        try { await closing; }
-        finally { await Promise.allSettled(pending); }
+        await closing;
+        await Promise.allSettled(pending);
+        if (!lifetime.aborted && cancelled) this.store.decline(id, version);
+        if (abandoned) cancelled = true;
       }
       if (cancelled || lifetime.aborted) return "cancelled";
       await this.store.complete(id, version, lifetime, storage);
@@ -183,10 +193,14 @@ export class PluginSetupLifecycle {
     signal?.addEventListener("abort", abortSetup, { once: true });
     if (signal?.aborted) abortSetup();
     try {
+      this.onChange?.();
       return await result;
     } finally {
       signal?.removeEventListener("abort", abortSetup);
-      if (this.running.get(id) === invocation) this.running.delete(id);
+      if (this.running.get(id) === invocation) {
+        this.running.delete(id);
+        this.onChange?.();
+      }
     }
   }
 }
