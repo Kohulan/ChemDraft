@@ -17,6 +17,7 @@ import type { DesktopPluginRuntime } from "./createPluginRuntime";
 import { PluginWorkerBridge, PluginWorkerBridgeError } from "./PluginWorkerBridge";
 import { loadDisabledPluginIds } from "./pluginPreferences";
 import type { InstalledPluginRecord } from "./installedPluginStore";
+import { runInstalledPluginSetup } from "./pluginSetup";
 
 export interface BundledPluginDescriptor {
   manifest: PluginManifest;
@@ -106,6 +107,7 @@ export function createWorkerRoutedOptions(manifest: PluginManifest, bridge: Plug
   return {
     execution: "worker",
     commandHandlers,
+    ...(manifest.setup ? { onSetup: context => bridge.invokeSetup(context) } : {}),
     onPanelClosed: (panelId) => bridge.notifyPanelClosed(panelId),
     get onAssistantToolCall(): PluginAssistantToolHandler | undefined {
       return sharesAssistantTools || bridge.hasAssistantToolHandler()
@@ -198,6 +200,7 @@ export function applyEnabledPlugins(
       descriptor.activate?.();
       try {
         runtime.registerPlugin(descriptor.manifest, descriptor.options, descriptor.installedRecord);
+        void runInstalledPluginSetup(runtime, descriptor);
       } catch (error) {
         descriptor.deactivate?.();
         throw error;

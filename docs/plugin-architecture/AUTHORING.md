@@ -141,7 +141,7 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.30`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.31`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -153,6 +153,7 @@ and binary CDX import/export (#316). API 0.1.25 adds optional bracketUsage, repe
 API 0.1.28 adds [app handoff](#app-handoff), selection connection points, and handoff chemistry graphs.
 API 0.1.29 adds an optional [bounded companion retry](#bounded-companion-retry) to `runCompanion`.
 API 0.1.30 adds [companion parameters, named inputs, candidate batches, and shared-tool handoff](#0130).
+API 0.1.31 adds [installed plugin setup](#plugin-setup).
 API 0.1.26 adds [request-bound plugin tools](#request-bound-plugin-tools), depiction, and document-change notifications.
 API 0.1.27 adds optional machine-readable [refusal fields](#refusal-reasons-and-details), `reason` and
 `details`, beside a refused call's code and message.
@@ -184,6 +185,7 @@ it declares.
 | --- | --- | --- |
 | 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
 | 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
+| 0.1.31 | Optional installed plugin setup hook | `plugin.storage` for settings, plus `apps.handoff` and `native.execute` for the app chooser |
 | 0.1.28 | App handoff and companion pipelines, warnings and success status; host identity; selection connection points and atom IDs; handoff chemistry graphs, graph input to `embed3d`, and connection point writes | `apps.handoff` and `native.execute` for handoff; `selection.read` and `chemistry.compute` for handoff chemistry; `document.write` for connection point writes |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
 | 0.1.26 | Request lifecycle, pinned document reads and patches, session-local tools, chemistry and depiction, and document-change notifications | Existing permissions, listed below |
@@ -1487,6 +1489,32 @@ options and native messaging APIs are preserved. The shim is installed in the pl
 not reinstalled by the nested worker's blob wrapper, which is why deeper nesting still fails.
 macOS and web builds retain their native behavior. Classic workers and cross-origin URLs are not
 shimmed. This grants no additional permissions or network access.
+
+### Plugin setup
+
+Declare `apiVersion: "^0.1.31"` and `setup: true` in your manifest and supply
+`onSetup?: (context: PluginSetupContext) => void | Promise<void>` in the worker registration.
+ChemDraft runs setup after installing or updating the package and retries incomplete setup on the next
+enable or app launch. In Add or Remove Plugins, users can select **Set Up <plugin name>…** to run it again.
+
+The setup context exposes the same per-plugin `storage` as commands when the manifest declares
+`plugin.storage`. It exposes only `apps.chooseApp` from the app handoff API, gated by both
+`apps.handoff` and `native.execute` and the existing app handoff install policy. Save the returned
+opaque app ID in setup and read it from storage during use. A cancelled picker or a thrown error
+leaves setup incomplete and the package installed.
+The chooser rejects if the desktop host cannot open a native picker during setup.
+
+```ts
+runPluginWorker({
+  manifest: companionManifest, // setup: true, with plugin.storage, apps.handoff and native.execute
+  commandHandlers,
+  async onSetup({ apps, storage }) {
+    if (!apps || !storage) throw new Error("Companion setup requires the app chooser and plugin storage.");
+    const result = await apps.chooseApp({ purpose: "Choose the companion app." });
+    if (result.status === "chosen") await storage.set("companionAppId", result.app.appId);
+  }
+});
+```
 
 ## Distribute
 
