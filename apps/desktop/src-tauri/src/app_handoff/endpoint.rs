@@ -5,7 +5,7 @@ use super::{
     consent::{self, Entry, ListedConsent, Row, Store},
     dialogs::{self, Action},
     identity::{App, Error as IdentityError, Opening},
-    picker, retry, runner,
+    picker, retry, runner, setup,
     temp_files::{self, TempFiles},
     wire::{
         self, Candidate, CandidateResult, ChooseResult, ChosenApp, OpenResult, Request, RunCode,
@@ -49,6 +49,7 @@ const RETRY_TIMEOUT: &str = "The companion attempts reached their 1200-second to
 #[derive(Default)]
 pub(crate) struct State {
     pub(super) arms: arming::State,
+    setups: setup::Setups,
     results: Mutex<HashMap<String, PendingResult>>,
     pub(super) stopped: AtomicBool,
 }
@@ -67,6 +68,7 @@ impl State {
     pub(crate) fn discard_menu_invocations(&self) {
         self.arms.discard_all();
         self.end_results();
+        self.setups.discard_all();
     }
 
     /// A quit is committed (`QuitHost::end_handoff_clicks`, and the operating system's session
@@ -77,6 +79,7 @@ impl State {
     pub(crate) fn end_for_quit(&self) {
         self.arms.close();
         self.end_results();
+        self.setups.close();
     }
 
     pub(crate) fn shutdown(&self) {
@@ -332,7 +335,7 @@ pub(super) struct AuthorizedCall {
     pub(super) submission: Option<Submission>,
 }
 
-// This is the IPC gate for all methods, including the non-consuming picker and status calls.
+// This is the IPC gate for menu and assistant methods, including the non-consuming picker and status calls.
 pub(super) fn authorize_call(
     arms: &arming::State,
     payload: Value,
@@ -370,6 +373,11 @@ pub(crate) async fn app_handoff_call(
     let platform = Platform::current()?;
     let app = window.app_handle();
     let state = app.state::<State>();
+    if payload.get("setup").is_some() {
+        let call: setup::Call = serde_json::from_value(payload.clone())
+            .map_err(|_| "Invalid plugin setup app chooser request fields.")?;
+        return setup_call(&window, platform, &state, call.setup).await;
+    }
     let AuthorizedCall {
         plugin_id,
         arm: armed,
@@ -406,6 +414,70 @@ pub(crate) async fn app_handoff_call(
     }
 }
 
+async fn setup_call(
+    window: &WebviewWindow,
+    platform: Platform,
+    state: &State,
+    action: setup::Action,
+) -> Result<Value, String> {
+    let app = window.app_handle();
+    match action {
+        setup::Action::Begin { plugin_id, version } => {
+            let plugin = Plugin::read(app, &plugin_id)?;
+            plugin.require_setup(&version)?;
+            wire::encode(state.setups.begin(
+                plugin_id,
+                version,
+                plugin.handoff_install_id,
+                || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
+            )?)
+        }
+        setup::Action::Issue { invocation } => wire::encode(state.setups.issue(&invocation)?),
+        setup::Action::Choose {
+            invocation,
+            token,
+            request,
+        } => {
+            request.validate()?;
+            let install_id = state.setups.consume(&invocation, &token)?;
+            let read_plugin = || -> Result<Plugin, String> {
+                let plugin = Plugin::read(app, &invocation.plugin_id)?;
+                plugin.require_setup(&invocation.version)?;
+                if plugin.handoff_install_id != install_id {
+                    return Err("The plugin installation changed during setup.".into());
+                }
+                Ok(plugin)
+            };
+            let chosen = async {
+                read_plugin()?;
+                picker::pick(window, platform, request.purpose)
+                    .await?
+                    .map(|path| {
+                        App::read(platform, &path, None).map_err(|error| error.message().to_owned())
+                    })
+                    .transpose()
+            }
+            .await;
+            wire::encode(state.setups.finish_choice(&invocation, &token, || {
+                let Some(chosen) = chosen? else {
+                    return Ok(ChooseResult::Cancelled);
+                };
+                remember_choice(
+                    platform,
+                    &invocation.plugin_id,
+                    &read_plugin()?,
+                    &store(app)?,
+                    chosen,
+                )
+            })?)
+        }
+        setup::Action::Finish { invocation } => {
+            state.setups.finish(&invocation);
+            Ok(Value::Null)
+        }
+    }
+}
+
 fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
     if arming::is_assistant_command(command) {
         arming::assistant_command_tool(command)
@@ -413,6 +485,35 @@ fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
     } else {
         plugin.owns_menu_command(command) && current_command(app, command)
     }
+}
+
+fn remember_choice(
+    platform: Platform,
+    plugin_id: &str,
+    plugin: &Plugin,
+    store: &Store,
+    chosen: App,
+) -> Result<ChooseResult, String> {
+    let shown = chosen.name.clone();
+    let id = store
+        .pick(plugin_id, chosen, |row| {
+            let pipeline = plugin.pipeline(row.pipeline.as_deref()?).ok()?;
+            if pipeline.digest() != row.template_digest {
+                return None;
+            }
+            let current = App::read(platform, &row.app_path, Some(&pipeline)).ok()?;
+            if current.path != row.app_path || !row.app_identity.main_matches(&current.identity) {
+                return None;
+            }
+            current.identity.companion
+        })
+        .map_err(io_error)?;
+    Ok(ChooseResult::Chosen {
+        app: ChosenApp {
+            app_id: id,
+            display_name: shown,
+        },
+    })
 }
 
 struct Context<'a> {
@@ -444,28 +545,13 @@ impl Context<'_> {
             return Err("The app picker no longer belongs to the active menu click.".into());
         }
         let chosen = App::read(self.platform, &path, None).map_err(|error| error.message())?;
-        let shown = chosen.name.clone();
-        let id = self
-            .store
-            .pick(self.plugin_id, chosen, |row| {
-                let pipeline = self.plugin.pipeline(row.pipeline.as_deref()?).ok()?;
-                if pipeline.digest() != row.template_digest {
-                    return None;
-                }
-                let current = App::read(self.platform, &row.app_path, Some(&pipeline)).ok()?;
-                if current.path != row.app_path || !row.app_identity.main_matches(&current.identity)
-                {
-                    return None;
-                }
-                current.identity.companion
-            })
-            .map_err(io_error)?;
-        Ok(ChooseResult::Chosen {
-            app: ChosenApp {
-                app_id: id,
-                display_name: shown,
-            },
-        })
+        remember_choice(
+            self.platform,
+            self.plugin_id,
+            &self.plugin,
+            &self.store,
+            chosen,
+        )
     }
 
     fn status(&self, id: &str) -> Result<StatusResult, String> {
@@ -1748,8 +1834,9 @@ pub(crate) fn app_handoff_consent_clear_plugin(
         return Err("Invalid app handoff plugin ID.".into());
     }
     let app = window.app_handle();
-    store(app)?.clear(&plugin_id).map_err(io_error)?;
     let state = app.state::<State>();
+    state.setups.discard_plugin(&plugin_id);
+    store(app)?.clear(&plugin_id).map_err(io_error)?;
     state.arms.disarm(&plugin_id);
     state.clear_result(&plugin_id, None);
     Ok(())

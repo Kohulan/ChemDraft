@@ -107,7 +107,7 @@ export function createWorkerRoutedOptions(manifest: PluginManifest, bridge: Plug
   return {
     execution: "worker",
     commandHandlers,
-    ...(manifest.setup ? { onSetup: context => bridge.invokeSetup(context) } : {}),
+    ...(manifest.setup ? { onSetup: (context, signal) => bridge.invokeSetup(context, signal) } : {}),
     onPanelClosed: (panelId) => bridge.notifyPanelClosed(panelId),
     get onAssistantToolCall(): PluginAssistantToolHandler | undefined {
       return sharesAssistantTools || bridge.hasAssistantToolHandler()

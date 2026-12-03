@@ -29,8 +29,11 @@ export { rebasePluginPatch } from "./rebasePluginPatch";
 import { Chemistry3dQueue } from "./chemistry3dQueue";
 import { chemistry3dTimeoutMs } from "./chemistry3dDeadline";
 import { chemistry3dResultError } from "./chemistry3dResult";
-import { PluginSetupLifecycle, type PluginSetupAppChooser, type PluginSetupResult, type PluginSetupStore } from "./pluginSetup";
-export type { PluginSetupAppChooser, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
+import {
+  PluginSetupLifecycle, type PluginSetupAppChooser, type PluginSetupAppChooserFactory,
+  type PluginSetupHandler, type PluginSetupResult, type PluginSetupStore
+} from "./pluginSetup";
+export type { PluginSetupAppChooser, PluginSetupAppChooserFactory, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
 import {
   appHandoffProvenanceError, type AppHandoffMenuInvocation, type AssistantAppHandoffInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
   type PluginAppHandoffTransport
@@ -51,7 +54,7 @@ import {
   type PluginRequestNamespace, type PluginToolCall, type PluginToolCallResult, type PluginToolHandler,
   type PluginRefusalDetails, type PluginRefusalFields, supportsPluginRefusalFields
 } from "@chemdraft/plugin-api";
-import type { ChemDraftDocument, PluginWorkerRegistration } from "@chemdraft/plugin-api";
+import type { ChemDraftDocument } from "@chemdraft/plugin-api";
 
 function isRequestDepictionMethod(label: string): label is
   "chemistry.inspectStructure" | "chemistry.rings" | "depiction.measure" | "depiction.renderRegion" |
@@ -860,7 +863,7 @@ export class CommandRegistry {
 
 export interface RegisterPluginOptions {
   commandHandlers?: Record<string, PluginCommandHandler>;
-  onSetup?: PluginWorkerRegistration["onSetup"];
+  onSetup?: PluginSetupHandler;
   /** Set by the host's Worker adapter, never read from the package manifest. */
   execution?: "worker";
   /** Called when the desktop closes one of the plugin's contributed panels, so the plugin can cancel
@@ -1102,6 +1105,7 @@ export interface PluginHostOptions {
   createStorage?: (pluginId: string) => PluginStorage;
   setupStore?: PluginSetupStore;
   chooseSetupApp?: PluginSetupAppChooser;
+  openSetupAppChooser?: PluginSetupAppChooserFactory;
   /** Renders a validated panel report; absent hosts simply expose no panels API. */
   showPanelReport?: (pluginId: string, panelId: string, report: PluginPanelReport) => void | Promise<void>;
   /** Shows host-owned text-prompt UI. The signal aborts when the command ends or plugin unregisters.
@@ -1230,7 +1234,7 @@ export class PluginHost {
   private readonly storageScopes = new Map<string, Map<string, unknown>>();
   private readonly storageByPluginId = new Map<string, PluginStorage>();
   private readonly setup: PluginSetupLifecycle;
-  private readonly chooseSetupApp?: PluginSetupAppChooser;
+  private readonly openSetupAppChooser?: PluginSetupAppChooserFactory;
   private readonly panelClosedHandlers = new Map<string, (panelId: string) => void>();
   private readonly requests = new Map<string, RequestState>();
   private readonly pendingRequestToolCapabilities = new Map<string, number>();
@@ -1315,7 +1319,10 @@ export class PluginHost {
     this.getRequestSelection = options.getRequestSelection;
     this.createStorage = options.createStorage;
     this.setup = new PluginSetupLifecycle(options.setupStore);
-    this.chooseSetupApp = options.chooseSetupApp;
+    const chooseSetupApp = options.chooseSetupApp;
+    this.openSetupAppChooser = chooseSetupApp
+      ? async (plugin, signal) => ({ chooseApp: request => chooseSetupApp(plugin, request, signal) })
+      : options.openSetupAppChooser;
     this.showPanelReport = options.showPanelReport;
     this.promptText = options.promptText;
     this.externalTools = options.externalTools;
@@ -1422,7 +1429,7 @@ export class PluginHost {
     options?: { force?: boolean; signal?: AbortSignal }): Promise<PluginSetupResult> {
     if (!manifest.setup || !registration.onSetup) return "unsupported";
     return this.setup.run(manifest, registration.onSetup, () => this.getStorageScope(manifest.id),
-      async (plugin, request, signal) => {
+      async (plugin, signal) => {
         if (registration.execution !== "worker") {
           throw new PluginPermissionError("App handoff setup requires a plugin Worker.");
         }
@@ -1430,8 +1437,8 @@ export class PluginHost {
         signal.throwIfAborted();
         const refusal = appHandoffProvenanceError(plugin.id, record, this.appHandoffAllowSideload);
         if (refusal) throw new PluginPermissionError(refusal);
-        if (!this.chooseSetupApp) throw new PluginHostError("The native app chooser is unavailable during plugin setup.");
-        return this.chooseSetupApp(plugin, request, signal);
+        if (!this.openSetupAppChooser) throw new PluginHostError("The native app chooser is unavailable during plugin setup.");
+        return this.openSetupAppChooser(plugin, signal);
       }, options);
   }
 

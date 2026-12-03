@@ -56,6 +56,44 @@ describe("PluginHost setup", () => {
     expect(chooser).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["returns", "aborts"] as const)("closes a pending native chooser when setup %s", async end => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
+    const choosing = deferred();
+    const reply = deferred();
+    const canReturn = deferred();
+    const closed = deferred();
+    const close = vi.fn(async () => { closed.resolve(); });
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({
+        async chooseApp() {
+          choosing.resolve();
+          await reply.promise;
+          return { status: "chosen", app: { appId: "opaque", displayName: "App" } };
+        },
+        close
+      })
+    });
+    let lateChoice!: Promise<unknown>;
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps }) => {
+      lateChoice = apps!.chooseApp({ purpose: "Choose a companion app" }).catch(error => error);
+      await canReturn.promise;
+    } };
+    host.registerPlugin(manifest, options);
+    const controller = new AbortController();
+    const result = host.runPluginSetup(manifest, options, { signal: controller.signal });
+    await choosing.promise;
+    if (end === "aborts") {
+      controller.abort();
+      await closed.promise;
+    }
+    canReturn.resolve();
+    await expect(result).resolves.toBe("cancelled");
+    expect(close).toHaveBeenCalledOnce();
+    reply.resolve();
+    await expect(lateChoice).resolves.toMatchObject({ name: "AbortError" });
+  });
+
   it("waits for commands and assistant handlers, including an aborted handler that is still unwinding", async () => {
     const manifest = parsePluginManifest({ ...base, permissions: [...AssistantCapabilityPermissions] });
     const host = new PluginHost();

@@ -84,7 +84,7 @@ import {
 import { chemistry3dReplyLogRequestedFromWindow } from "../chemistry3d/client";
 import { handoffGraphForPlugin, suggestConnectionPointsForPlugin } from "./handoffGraph";
 import { configureChemistry3dReplyLogger } from "./PluginWorkerBridge";
-import { createPluginSetupStore, pluginSetupCommandId } from "./pluginSetup";
+import { createPluginSetupStore, createTauriSetupAppChooser, pluginSetupCommandId } from "./pluginSetup";
 
 /** Serves an isotope envelope to a plugin holding `chemistry.compute`. */
 export type DesktopIsotopeEnvelopeProvider = (
@@ -612,6 +612,7 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
     commandRegistry: options.commandRegistry,
     setupStore: options.setupStore ?? createPluginSetupStore(),
     chooseSetupApp: options.chooseSetupApp,
+    openSetupAppChooser: isTauriHost() ? createTauriSetupAppChooser() : undefined,
     appHandoffAllowSideload: isTauriHost() &&
       (window as Window & { readonly __CHEMDRAFT_HANDOFF_SIDELOAD_ALLOWED__?: boolean })
         .__CHEMDRAFT_HANDOFF_SIDELOAD_ALLOWED__ === true,
