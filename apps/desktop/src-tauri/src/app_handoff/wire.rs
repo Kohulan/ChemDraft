@@ -65,6 +65,15 @@ pub(super) struct ChooseRequest {
     pub purpose: String,
 }
 
+impl ChooseRequest {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.purpose.chars().count() > 200 || self.purpose.contains('\0') {
+            return Err("The app picker purpose must fit 200 characters.".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct StatusRequest {
@@ -242,9 +251,7 @@ impl Call {
         let request = match method {
             Method::ChooseApp => {
                 let request: ChooseRequest = decode(request)?;
-                if request.purpose.chars().count() > 200 || request.purpose.contains('\0') {
-                    return Err("The app picker purpose must fit 200 characters.".into());
-                }
+                request.validate()?;
                 Request::Choose(request)
             }
             Method::Status => {

@@ -172,16 +172,49 @@ fn named_inputs_are_portable_exact_and_byte_bounded() {
 }
 
 #[test]
-fn candidate_confirmation_lists_every_choice_in_one_message() {
+fn candidate_confirmation_keeps_every_choice_in_details() {
     let pipeline: Pipeline = serde_json::from_value(parameterized()).unwrap();
     let candidates = [candidate("exit"), candidate("1x1x1")];
     let compositions = candidates
         .each_ref()
         .map(|input| dialogs::candidate_composition(input).unwrap());
-    let message =
-        dialogs::build_confirmation(&pipeline, "", &candidates, &compositions, &[], None, true);
-    assert!(message.contains("Candidate 1\n2 XYZ files: CX2 (3 atoms each)\nRepeat: exit"));
-    assert!(message.contains("Candidate 2\n2 XYZ files: CX2 (3 atoms each)\nRepeat: 1x1x1"));
+    let warnings = vec!["Check the candidate geometry.".into()];
+    let details = dialogs::candidate_details(
+        &pipeline,
+        "",
+        &candidates,
+        &compositions,
+        &warnings,
+        None,
+        true,
+    );
+    let app = Path::new("/Applications/Crystal Builder.app");
+    let mut prompt = dialogs::NativePrompt::build(
+        "Crystal Builder",
+        app,
+        "Crystal Builder Plugin",
+        candidates.len(),
+        " You can choose a result to open after the build.",
+        details,
+    );
+    let commands = pipeline.describe(Platform::Mac).unwrap();
+    let developer_note = "\n\nHand-installed on this development build.";
+    prompt.add_disclosure(app, PLUGIN, &commands, developer_note, false);
+    assert_eq!(prompt.title, "Build in Crystal Builder?");
+    assert_eq!(prompt.allow, "Build");
+    assert!(prompt
+        .message
+        .contains("build 2 candidates from the supplied inputs"));
+    for detail in [
+        "repeat={param.repeat}",
+        "Candidate 1\n2 XYZ files: CX2 (3 atoms each)\nRepeat: exit",
+        "Candidate 2\n2 XYZ files: CX2 (3 atoms each)\nRepeat: 1x1x1",
+        "Plugin warnings\nCheck the candidate geometry.",
+        developer_note.trim(),
+    ] {
+        assert!(prompt.details.contains(detail));
+        assert!(!prompt.message.contains(detail));
+    }
 }
 
 #[test]
@@ -263,6 +296,7 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
             "request-one",
             "build_framework-invocation-one",
             now,
+            Duration::from_secs(600),
             || false,
         )
         .unwrap();
@@ -292,6 +326,136 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
     state.end_assistant_request("request-one");
     assert!(proof.assert_used().is_err());
     assert!(authorize_call(&state, assistant_call(&invocation), now).is_err());
+}
+
+#[test]
+fn assistant_arm_rejects_a_zero_timeout_or_more_than_ten_minutes() {
+    let state = State::default();
+    let now = Instant::now();
+    for millis in [0, 600_001] {
+        assert_eq!(
+            state
+                .arm_assistant(
+                    PLUGIN,
+                    "request-one",
+                    "build_framework-first",
+                    now,
+                    Duration::from_millis(millis),
+                    || false,
+                )
+                .err()
+                .unwrap(),
+            "Invalid assistant handoff invocation."
+        );
+    }
+    assert!(state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-first",
+            now,
+            Duration::from_millis(600_000),
+            || false,
+        )
+        .is_ok());
+}
+
+#[test]
+fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
+    let state = State::default();
+    let now = Instant::now();
+    let timeout = Duration::from_secs(600);
+    let initial = now - Duration::from_secs(80);
+    let invocation = state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-first",
+            initial,
+            timeout,
+            || false,
+        )
+        .unwrap();
+    // An app picker can complete after the 60-second menu arming window.
+    assert!(state.for_call(&invocation, now, false).is_ok());
+    // A distinct invocation for the same tool can arm during the picker, or if the first call
+    // never hands off. Even an in-progress submission has not yet reserved a confirmation.
+    let parallel = state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-parallel",
+            now,
+            timeout,
+            || false,
+        )
+        .unwrap();
+    let proof = authorize_call(&state, assistant_call(&invocation), now)
+        .unwrap()
+        .submission
+        .unwrap();
+    let second = authorize_call(&state, assistant_call(&parallel), now)
+        .unwrap()
+        .submission
+        .unwrap();
+    let confirmation = state.begin_confirmation(PLUGIN, &proof).unwrap();
+    let invalidated = proof.invalidated();
+
+    let wait =
+        "Wait for the user's answer to the open app handoff confirmation. Do not retry this call.";
+    assert_eq!(
+        authorize_call(&state, assistant_call(&invocation), now)
+            .err()
+            .unwrap(),
+        wait
+    );
+    assert_eq!(
+        state.begin_confirmation(PLUGIN, &second).err().unwrap(),
+        wait
+    );
+    assert!(second
+        .launch(|| panic!("A refused duplicate cannot launch"))
+        .is_err());
+    assert!(!invalidated.has_changed().unwrap());
+    for id in ["build_framework-first", "build_framework-retry"] {
+        assert_eq!(
+            state
+                .arm_assistant(PLUGIN, "request-one", id, now, timeout, || false)
+                .err()
+                .unwrap(),
+            wait
+        );
+    }
+    for (request, id, when) in [
+        ("request-two", "build_framework-other-request", now),
+        ("request-one", "another_tool-other-tool", now),
+        ("request-one", "build_framework-after-expiry", now + timeout),
+    ] {
+        assert!(state
+            .arm_assistant(PLUGIN, request, id, when, timeout, || false)
+            .is_ok());
+    }
+    assert!(!invalidated.has_changed().unwrap());
+    assert!(proof.assert_pending().is_ok());
+    assert!(proof.launch(|| panic!("Launch before consent")).is_err());
+
+    drop(confirmation);
+    assert!(state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-after-answer",
+            now,
+            timeout,
+            || false
+        )
+        .is_ok());
+    assert!(state
+        .for_call(&invocation, initial + timeout, false)
+        .is_err());
+    state.finish_assistant(&invocation);
+    assert!(invalidated.has_changed().unwrap());
+    assert!(proof.approve_assistant().is_err());
 }
 
 fn candidate_job() -> BuildJob {

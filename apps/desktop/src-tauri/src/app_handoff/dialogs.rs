@@ -1,16 +1,24 @@
 use super::{
-    arming::Submission,
+    arming::{State, Submission},
     command_line::Pipeline,
     wire::{self, Candidate, Extension, Input, NamedInputExtension, StepResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 use tauri::{Manager, WebviewWindow};
-use tauri_plugin_dialog::{
-    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
-};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+#[cfg(target_os = "macos")]
+#[path = "dialogs/macos.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "dialogs/windows.rs"]
+mod native;
+#[cfg(any(windows, test))]
+#[path = "dialogs/windows_template.rs"]
+mod windows_template;
 
 pub(crate) const KIND: &str = "appHandoff";
 
@@ -128,18 +136,14 @@ pub(super) fn display_warnings(warnings: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn send_warning_message(
-    app_name: &str,
-    plugin_name: &str,
-    warnings: &[String],
-) -> String {
+pub(super) fn send_warning_details(plugin_name: &str, warnings: &[String]) -> String {
     let warnings = display_warnings(warnings).join("\n");
-    let mut message = format!("Send the file to {app_name}?");
-    if !warnings.is_empty() {
+    if warnings.is_empty() {
+        String::new()
+    } else {
         let plugin_name = plugin_display_name(plugin_name);
-        message.push_str(&format!("\n\nPlugin ({plugin_name}) warnings\n{warnings}"));
+        format!("Plugin ({plugin_name}) warnings\n{warnings}")
     }
-    message
 }
 
 #[derive(Serialize)]
@@ -190,7 +194,7 @@ impl BuildDetails<'_> {
     }
 }
 
-pub(super) fn build_confirmation(
+pub(super) fn candidate_details(
     pipeline: &Pipeline,
     combination: &str,
     inputs: &[Candidate],
@@ -205,9 +209,6 @@ pub(super) fn build_confirmation(
         for (name, value) in row.iter().filter(|(name, _)| name.as_str() != "rebuildAs") {
             text.push_str(&format!("\n{name}: {value}"));
         }
-    }
-    if batch {
-        text.push_str("\n\nRun these candidates in order. You can open one output after the run.");
     }
     for (index, (input, composition)) in inputs.iter().zip(compositions).enumerate() {
         if batch {
@@ -569,108 +570,125 @@ pub(super) fn rebuild_requested(action: Result<Action, String>) -> bool {
     }
 }
 
+pub(super) struct NativePrompt {
+    pub title: String,
+    pub message: String,
+    pub details: String,
+    pub allow: &'static str,
+}
+
+impl NativePrompt {
+    pub(super) fn send(app_name: &str, plugin_name: &str, warnings: &[String]) -> Self {
+        Self {
+            title: "Confirm app handoff".into(),
+            message: format!(
+                "{} wants to send a temporary file to {}.",
+                plugin_display_name(plugin_name),
+                display_text(app_name, 54),
+            ),
+            details: send_warning_details(plugin_name, warnings),
+            allow: "Send",
+        }
+    }
+
+    pub(super) fn build(
+        app_name: &str,
+        app_path: &std::path::Path,
+        plugin_name: &str,
+        candidates: usize,
+        after_build: &str,
+        details: String,
+    ) -> Self {
+        let name = display_text(app_name, 40);
+        let plugin_name = display_text(plugin_name, 40);
+        // Keep the summary bounded even for a deeply nested install. Show the full path in Details.
+        let path = app_path.to_string_lossy();
+        let path_chars = path.chars().count();
+        let path = if path_chars <= 60
+            && path_chars + name.chars().count() + plugin_name.chars().count() <= 110
+        {
+            format!(" ({})", display_text(&path, 60))
+        } else {
+            String::new()
+        };
+        let noun = if candidates == 1 {
+            "candidate"
+        } else {
+            "candidates"
+        };
+        Self {
+            title: format!("Build in {name}?"),
+            message: format!(
+                "{plugin_name} wants to use {name}{path} to build {candidates} {noun} from the supplied inputs.{after_build}"
+            ),
+            details,
+            allow: "Build",
+        }
+    }
+
+    pub(super) fn add_disclosure(
+        &mut self,
+        app_path: &std::path::Path,
+        plugin_id: &str,
+        operation: &str,
+        developer_note: &str,
+        stores_grant: bool,
+    ) {
+        if stores_grant {
+            self.message = format!(
+                "ChemDraft will remember this approval for future menu runs until you revoke it under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.\n\n{}",
+                self.message
+            );
+        }
+        let extra = self.details.trim_start_matches('\n');
+        let separator = if extra.is_empty() { "" } else { "\n\n" };
+        self.details = format!(
+            "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{separator}{extra}",
+            display_text(&app_path.to_string_lossy(), usize::MAX),
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+type Answer = tokio::sync::oneshot::Sender<Result<bool, String>>;
+
 pub(super) async fn native_choice(
     window: &WebviewWindow,
+    arms: &State,
+    plugin: &str,
     submission: &Submission,
-    title: &'static str,
-    message: String,
-    allow: &'static str,
+    prompt: NativePrompt,
 ) -> Result<bool, String> {
-    submission.show_box()?;
-    let mut invalidated = submission.invalidated();
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    if *invalidated.borrow() {
-        return submission.assert_pending().map(|()| false);
-    }
-    window
-        .dialog()
-        .message(message)
-        .parent(window)
-        .title(title)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            allow.into(),
-            "Cancel".into(),
-        ))
-        .show_with_result(move |result| {
-            let _ = tx.send(result);
-        });
-    tokio::select! {
-        biased;
-        _ = invalidated.changed() => {
-            for _ in 0..20 {
-                dismiss(window, title);
-                if tokio::time::timeout(Duration::from_millis(10), &mut rx).await.is_ok() { break; }
+    let _confirmation = arms.begin_confirmation(plugin, submission)?;
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut invalidated = submission.invalidated();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dismiss = native::show(window, prompt, invalidated.clone(), tx)?;
+        tokio::select! {
+            biased;
+            _ = invalidated.wait_for(|ended| *ended) => {
+                dismiss();
+                submission.assert_pending().map(|()| false)
             }
-            submission.assert_pending().map(|()| false)
-        }
-        result = &mut rx => {
-            submission.assert_pending()?;
-            Ok(matches!(result, Ok(MessageDialogResult::Custom(label)) if label == allow))
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn dismiss(window: &WebviewWindow, _title: &'static str) {
-    let owner = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        if let Ok(raw) = owner.ns_window() {
-            // RFD presents the handoff alert as a sheet on this owner.
-            let owner = unsafe { &*raw.cast::<objc2_app_kit::NSWindow>() };
-            if let Some(sheet) = owner.attachedSheet() {
-                owner.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseCancel);
+            result = rx => {
+                submission.assert_pending()?;
+                result.map_err(|_| "The confirmation closed unexpectedly.".to_string())?
             }
         }
-    });
-}
-
-#[cfg(windows)]
-fn dismiss(window: &WebviewWindow, title: &'static str) {
-    use windows_sys::core::BOOL;
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM},
-        UI::WindowsAndMessaging::{
-            EnumWindows, GetWindow, GetWindowTextW, PostMessageW, GW_OWNER, WM_CLOSE,
-        },
-    };
-    struct Search<'a> {
-        parent: HWND,
-        title: &'a [u16],
     }
-    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> BOOL {
-        // EnumWindows calls synchronously while the search reference is still live.
-        let search = unsafe { &*(data as *const Search<'_>) };
-        let mut text = [0u16; 128];
-        if unsafe { GetWindow(hwnd, GW_OWNER) } == search.parent {
-            let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
-            if usize::try_from(len)
-                .ok()
-                .and_then(|length| text.get(..length))
-                == Some(search.title)
-            {
-                unsafe {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                }
-                return 0;
-            }
-        }
-        1
-    }
-    if let Ok(parent) = window.hwnd() {
-        let title: Vec<u16> = title.encode_utf16().collect();
-        let search = Search {
-            parent: parent.0.cast(),
-            title: &title,
-        };
-        unsafe {
-            EnumWindows(Some(find), (&search as *const Search<'_>) as LPARAM);
-        }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (
+            window,
+            prompt.title,
+            prompt.message,
+            prompt.details,
+            prompt.allow,
+        );
+        Err("App handoff confirmation is available on macOS and Windows.".into())
     }
 }
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn dismiss(_window: &WebviewWindow, _title: &'static str) {}
 
 pub(super) fn explain_location(
     window: &WebviewWindow,

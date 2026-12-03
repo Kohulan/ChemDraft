@@ -9,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const pluginId = "org.chemdraft.handoff.crystalBuilder";
 const requestId = "request-one";
 const invocationId = "invocation-one";
-const input = { pluginId, requestId, invocationId };
+const input = { pluginId, requestId, invocationId, timeoutMs: 600_000 };
 const token = { pluginId, commandId: "assistant:invocation-one", nonce: "0123456789abcdef0123456789abcdef" };
 
 describe("assistant handoff native relay", () => {
@@ -51,10 +51,14 @@ describe("assistant handoff native relay", () => {
     expect(getAssistantToolHandoffInvocation(input)).toBeUndefined();
   });
 
-  it("expires its relay lookup in ten minutes", async () => {
+  it("refuses a duplicate relay without forgetting or disarming the original", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(token);
     await armAssistantToolHandoff(input);
-    await vi.advanceTimersByTimeAsync(600_000);
+    await expect(armAssistantToolHandoff(input)).rejects.toThrow("already armed");
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(getAssistantToolHandoffInvocation(input)).toEqual(token);
+    await disarmAssistantToolHandoff(input);
     expect(getAssistantToolHandoffInvocation(input)).toBeUndefined();
   });
 });

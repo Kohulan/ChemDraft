@@ -40,6 +40,8 @@ pub(super) struct Manifest {
     pub name: String,
     permissions: Vec<String>,
     #[serde(default)]
+    setup: bool,
+    #[serde(default)]
     contributes: Contributions,
     #[serde(default)]
     companions: Vec<Pipeline>,
@@ -85,6 +87,15 @@ impl Plugin {
             .app_data_dir()
             .map_err(|_| "ChemDraft's installed plugin catalog is unavailable.")?;
         load(&base, id, is_development_build(&app.config().identifier))
+    }
+
+    pub(super) fn require_setup(&self, version: &str) -> Result<(), String> {
+        if !self.manifest.setup || self.manifest.version != version {
+            return Err(
+                "This installed plugin version does not match the declared setup hook.".into(),
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn consent_note(&self) -> &'static str {

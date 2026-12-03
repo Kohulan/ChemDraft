@@ -70,6 +70,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  *   one, with `attempts` and `variant` in the result.
  * 0.1.30 adds declared companion parameters, named XYZ and CGD inputs and consented candidate batches,
  *   plus shared assistant tools with the `assistant.tools.share` permission.
+ * 0.1.31 adds opt-in worker setup with scoped plugin storage and the native app chooser.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -79,7 +80,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * local structure recognition, `^0.1.7` for structure naming, `^0.1.8` for external tools), which this host satisfies and an
  * older one correctly does not.
  */
-export const PluginApiVersion = "0.1.30" as const;
+export const PluginApiVersion = "0.1.31" as const;
 
 // The public manifest extends the original handoff grammar. The native host compiles the
 // declarations and re-checks every request against the installed manifest before showing consent.
@@ -577,6 +578,7 @@ export const PluginManifestSchema = z
     description: z.string().optional(),
     author: z.string().optional(),
     license: z.string().optional(),
+    setup: z.literal(true).optional(),
     companions: z.array(PluginCompanionPipelineSchema).optional(),
     contributes: PluginContributionsSchema
   })
@@ -2060,6 +2062,14 @@ export interface PluginRuntimeIdentity {
 
 export const PluginHostIdentitySchema = z.object({ name: z.literal("ChemDraft"), version: z.string().min(1) }).strict();
 export type PluginHostIdentity = Readonly<z.infer<typeof PluginHostIdentitySchema>>;
+
+/** The capabilities available during an installed plugin's setup. */
+export interface PluginSetupContext {
+  /** Present when the plugin declares `plugin.storage`. */
+  storage?: PluginStorage;
+  /** Present when the plugin declares both `apps.handoff` and `native.execute`. */
+  apps?: Pick<PluginAppsAPI, "chooseApp">;
+}
 
 export interface PluginCommandContext {
   /** The running application. Older hosts may omit this field. */

@@ -69,6 +69,7 @@ import {
 import type { PluginStagingFs } from "./pluginStagingFs";
 import { comparePluginVersions } from "./pluginVersion";
 import { deletePersistentPluginStorage } from "./pluginStorage";
+import { runInstalledPluginSetup } from "./pluginSetup";
 
 /** Stable codes for the install-level failures (the archive's own codes live in the archive module). */
 export const PluginInstallErrorCodes = {
@@ -251,11 +252,12 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
   await fs.removeDir(stagingDir);
 
   let descriptor: PackagedPluginDescriptor | undefined;
+  let record: InstalledPluginRecord;
   let replacementRegistered = false;
   try {
     await stagePluginEntries(fs, stagingDir, inspection.entries);
 
-    const record = createInstalledPluginRecord({
+    record = createInstalledPluginRecord({
       id: pluginId,
       version: inspection.manifest.version,
       name: inspection.manifest.name,
@@ -276,7 +278,6 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
     replacementRegistered = true;
 
     await upsertInstalledPluginRecord(fs, record);
-    return { record, descriptor };
   } catch (cause: unknown) {
     // Roll back to "never installed": drop the staged bytes and any registration we managed to make.
     await safelyRemove(fs, stagingDir);
@@ -302,6 +303,8 @@ export async function installPluginPackage(options: InstallPluginPackageOptions)
     }
     throw asInstallError(cause, pluginId);
   }
+  await runInstalledPluginSetup(runtime, descriptor);
+  return { record, descriptor };
 }
 
 /**
@@ -459,22 +462,8 @@ export async function updateInstalledPluginPackage(
     // names the new one. Even `reportDiagnostic` can throw, so the fence wraps the handlers too.
     try {
       try {
-        if (disabled) {
-          // The handshake proves loadability, then total teardown preserves the user's disabled state.
-          // applyEnabledPlugins calls activate() before a later user-initiated enable.
-          candidate.deactivate?.();
-          // The superseded descriptor still has to go: its worker may have been started earlier in
-          // the session, and its files are deleted immediately below.
-          current.descriptor?.deactivate?.();
-          if (!current.descriptor) {
-            options.replaces?.deactivate?.();
-          }
-        } else {
-          current.descriptor?.deactivate?.();
-          if (!current.descriptor) {
-            options.replaces?.deactivate?.();
-          }
-        }
+        current.descriptor?.deactivate?.();
+        if (!current.descriptor) options.replaces?.deactivate?.();
         oldDescriptorTornDown = true;
       } catch (teardownFailure: unknown) {
         runtime.panels.reportDiagnostic(
@@ -495,6 +484,12 @@ export async function updateInstalledPluginPackage(
       }
     } catch {
       // The diagnostic channel itself failed. The update stands; there is nowhere left to report to.
+    }
+    try {
+      await runInstalledPluginSetup(runtime, candidate);
+      if (disabled) candidate.deactivate?.();
+    } catch (error) {
+      console.error(`Plugin "${pluginId}" updated, but setup cleanup failed.`, error);
     }
     return { record, descriptor: candidate };
   } catch (cause: unknown) {
@@ -694,6 +689,7 @@ export async function loadInstalledPlugins(options: {
           descriptor,
           options.replacements?.find((candidate) => candidate.manifest.id === record.id)
         );
+        void runInstalledPluginSetup(runtime, descriptor, options.signal);
       }
       installed.push({ record, manifest, descriptor });
     } catch (cause: unknown) {
@@ -846,6 +842,7 @@ export async function uninstallPlugin(options: {
   }
 
   const registered = runtime.host.getPlugin(pluginId);
+  runtime.host.cancelPluginSetup(pluginId);
 
   closePluginPanels(runtime, pluginId);
   descriptor?.deactivate?.();
@@ -888,6 +885,11 @@ export async function uninstallPlugin(options: {
     runtime.registerPlugin(restores.manifest, restores.options);
   }
 
+  try {
+    runtime.host.forgetPluginSetup(pluginId);
+  } catch (error) {
+    console.warn(`Uninstalling "${pluginId}": could not clear its setup receipt.`, error);
+  }
   // A bundled/installed handover keeps the same plugin id and its settings. Otherwise, delete
   // only after teardown and the catalog commit: no live worker or pending save may recreate them.
   // Failure reports that uninstall completed but settings remain; the hook still removes its UI

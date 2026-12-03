@@ -70,6 +70,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Memory",
   "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
   "Win32_System_Ioctl",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
@@ -80,6 +81,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_HiDpi",
   "Win32_UI_Shell",
 ] }
+
+# The dialog template is data only and its encoding is tested on all hosts.
+[target.'cfg(not(windows))'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemServices", "Win32_UI_WindowsAndMessaging"] }
 
 # The OCSR engine's process-group kill, waitid and statvfs, plus macOS's single-instance flock.
 [target.'cfg(unix)'.dependencies]
@@ -108,7 +113,11 @@ block2 = "0.6"
 # Match Tauri's app-data resolver before creating the main application.
 dirs = "6"
 objc2 = { version = "0.6", default-features = false }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAlert", "NSPasteboard", "NSWindow", "NSEvent", "NSApplication", "NSGraphics", "NSMenu", "NSMenuItem"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "NSAlert", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphics",
+  "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSScrollView", "NSText",
+  "NSTextContainer", "NSTextView", "NSView", "NSWindow", "block2",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSBundle", "NSData", "NSString", "NSGeometry", "NSNotification", "NSOperation", "NSTimer", "block2"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebView", "objc2-app-kit"] }
 tauri-plugin-sparkle-updater = "=0.2.4"

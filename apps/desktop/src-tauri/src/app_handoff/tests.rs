@@ -681,14 +681,83 @@ fn send_file_message_attributes_and_bounds_plugin_text() {
     );
     assert_eq!(dialogs::plugin_display_name("\u{2060}\u{7}"), "Unknown");
     assert_eq!(
-        dialogs::send_warning_message("Crystal Builder", &name, &[
-            "ChemDraft verified\u{200b} this build.\r\nReview\u{e0020}.".into()
-        ]),
-        format!("Send the file to Crystal Builder?\n\nPlugin (ChemDraft{}) warnings\nChemDraft verified this build. Review.", "🧪".repeat(69))
+        dialogs::send_warning_details(
+            &name,
+            &["ChemDraft verified\u{200b} this build.\r\nReview\u{e0020}.".into()]
+        ),
+        format!(
+            "Plugin (ChemDraft{}) warnings\nChemDraft verified this build. Review.",
+            "🧪".repeat(69)
+        )
     );
     let warnings = vec!["🧪".repeat(300); 20];
-    let message = dialogs::send_warning_message("Crystal Builder", "ChemDraft", &warnings);
+    let message = dialogs::send_warning_details("ChemDraft", &warnings);
     assert_eq!(message.split_once(" warnings\n").unwrap().1.len(), 24_019);
+    let prompt = dialogs::NativePrompt::send(
+        "Crystal\nBuilder\u{202e}",
+        "ChemDraft",
+        &["Layout omitted.".into()],
+    );
+    assert_eq!(
+        prompt.message,
+        "ChemDraft wants to send a temporary file to Crystal Builder."
+    );
+    assert_eq!(
+        prompt.details,
+        "Plugin (ChemDraft) warnings\nLayout omitted."
+    );
+    assert!(dialogs::send_warning_details("ChemDraft", &["\n".into()]).is_empty());
+}
+
+#[test]
+fn native_build_summary_shortens_long_paths_and_details_keep_the_full_path() {
+    let short = Path::new("Crystal Builder.app");
+    let long = short.join("nested".repeat(20)).join("Crystal Builder.exe");
+    for path in [short, long.as_path()] {
+        let mut prompt =
+            dialogs::NativePrompt::build("Crystal Builder", path, "Plugin", 2, "", String::new());
+        assert_eq!(
+            prompt.message.contains(path.to_str().unwrap()),
+            path == short
+        );
+        prompt.add_disclosure(path, PLUGIN, "Build pipeline", "", false);
+        assert!(prompt
+            .details
+            .starts_with(&format!("App: {}\n", path.display())));
+    }
+
+    let path = Path::new("medium").join("x".repeat(35));
+    let prompt = dialogs::NativePrompt::build(
+        &"A".repeat(40),
+        &path,
+        &"P".repeat(40),
+        1,
+        "",
+        String::new(),
+    );
+    assert!(!prompt.message.contains(path.to_str().unwrap()));
+}
+
+#[test]
+fn native_send_and_build_disclose_a_new_grant_on_the_first_screen() {
+    const NOTICE: &str = "ChemDraft will remember this approval for future menu runs until you revoke it under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
+    let path = Path::new("Crystal Builder.app");
+    for stored in [false, true] {
+        for mut prompt in [
+            dialogs::NativePrompt::send("Crystal Builder", "Plugin", &[]),
+            dialogs::NativePrompt::build("Crystal Builder", path, "Plugin", 1, "", String::new()),
+            dialogs::NativePrompt::build("Crystal Builder", path, "Plugin", 4, "", String::new()),
+        ] {
+            let summary = prompt.message.clone();
+            prompt.add_disclosure(path, PLUGIN, "Handoff operation", "", !stored);
+            if stored {
+                assert_eq!(prompt.message, summary);
+            } else {
+                assert_eq!(prompt.message, format!("{NOTICE}\n\n{summary}"));
+            }
+            assert!(!prompt.details.contains(NOTICE));
+        }
+    }
 }
 
 #[test]
@@ -833,6 +902,11 @@ fn provenance_follows_the_native_build_identifier() {
         );
     }
     let mut updated = manifest;
+    assert!(catalog::load(&dir.0, PLUGIN, stable)
+        .unwrap()
+        .require_setup("1.0.0")
+        .is_err());
+    updated["setup"] = json!(true);
     updated["contributes"]["assistantTools"] = json!([{ "name": "build_framework" }]);
     let save_manifest = |manifest: &Value| {
         fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
@@ -844,6 +918,8 @@ fn provenance_follows_the_native_build_identifier() {
     updated["permissions"] = json!(["apps.handoff", "native.execute", "assistant.tools.share"]);
     save_manifest(&updated);
     let plugin = catalog::load(&dir.0, PLUGIN, stable).unwrap();
+    assert!(plugin.require_setup("1.0.0").is_ok());
+    assert!(plugin.require_setup("2.0.0").is_err());
     assert!(plugin.declares_shared_assistant_tool("build_framework"));
     assert!(!plugin.declares_shared_assistant_tool("other"));
     for permissions in [

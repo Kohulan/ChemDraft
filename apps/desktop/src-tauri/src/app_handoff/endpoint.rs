@@ -5,7 +5,7 @@ use super::{
     consent::{self, Entry, ListedConsent, Row, Store},
     dialogs::{self, Action},
     identity::{App, Error as IdentityError, Opening},
-    picker, retry, runner,
+    picker, retry, runner, setup,
     temp_files::{self, TempFiles},
     wire::{
         self, Candidate, CandidateResult, ChooseResult, ChosenApp, OpenResult, Request, RunCode,
@@ -49,6 +49,7 @@ const RETRY_TIMEOUT: &str = "The companion attempts reached their 1200-second to
 #[derive(Default)]
 pub(crate) struct State {
     pub(super) arms: arming::State,
+    setups: setup::Setups,
     results: Mutex<HashMap<String, PendingResult>>,
     pub(super) stopped: AtomicBool,
 }
@@ -67,6 +68,7 @@ impl State {
     pub(crate) fn discard_menu_invocations(&self) {
         self.arms.discard_all();
         self.end_results();
+        self.setups.discard_all();
     }
 
     /// A quit is committed (`QuitHost::end_handoff_clicks`, and the operating system's session
@@ -77,6 +79,7 @@ impl State {
     pub(crate) fn end_for_quit(&self) {
         self.arms.close();
         self.end_results();
+        self.setups.close();
     }
 
     pub(crate) fn shutdown(&self) {
@@ -261,6 +264,7 @@ pub(crate) enum AssistantInvocationAction {
         plugin_id: String,
         request_id: String,
         invocation_id: String,
+        timeout_ms: u64,
     },
     Disarm {
         invocation: MenuInvocation,
@@ -283,6 +287,7 @@ pub(crate) fn app_handoff_assistant_invocation(
             plugin_id,
             request_id,
             invocation_id,
+            timeout_ms,
         } => {
             Platform::current()?;
             let tool = arming::assistant_tool_name(&invocation_id)
@@ -294,17 +299,20 @@ pub(crate) fn app_handoff_assistant_invocation(
                     "Assistant app handoff requires a declared shared assistant tool.".into(),
                 );
             }
+            let now = Instant::now();
+            let timeout = Duration::from_millis(timeout_ms);
             let invocation = state.arms.arm_assistant(
                 &plugin_id,
                 &request_id,
                 &invocation_id,
-                Instant::now(),
+                now,
+                timeout,
                 || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
             )?;
             let app = window.app_handle().clone();
             let expired = invocation.clone();
             drop(tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(arming::ASSISTANT_LIMIT).await;
+                tokio::time::sleep_until((now + timeout).into()).await;
                 app.state::<State>().arms.finish_assistant(&expired);
             }));
             Ok(Some(invocation))
@@ -327,7 +335,7 @@ pub(super) struct AuthorizedCall {
     pub(super) submission: Option<Submission>,
 }
 
-// This is the IPC gate for all methods, including the non-consuming picker and status calls.
+// This is the IPC gate for menu and assistant methods, including the non-consuming picker and status calls.
 pub(super) fn authorize_call(
     arms: &arming::State,
     payload: Value,
@@ -365,6 +373,11 @@ pub(crate) async fn app_handoff_call(
     let platform = Platform::current()?;
     let app = window.app_handle();
     let state = app.state::<State>();
+    if payload.get("setup").is_some() {
+        let call: setup::Call = serde_json::from_value(payload.clone())
+            .map_err(|_| "Invalid plugin setup app chooser request fields.")?;
+        return setup_call(&window, platform, &state, call.setup).await;
+    }
     let AuthorizedCall {
         plugin_id,
         arm: armed,
@@ -401,6 +414,70 @@ pub(crate) async fn app_handoff_call(
     }
 }
 
+async fn setup_call(
+    window: &WebviewWindow,
+    platform: Platform,
+    state: &State,
+    action: setup::Action,
+) -> Result<Value, String> {
+    let app = window.app_handle();
+    match action {
+        setup::Action::Begin { plugin_id, version } => {
+            let plugin = Plugin::read(app, &plugin_id)?;
+            plugin.require_setup(&version)?;
+            wire::encode(state.setups.begin(
+                plugin_id,
+                version,
+                plugin.handoff_install_id,
+                || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
+            )?)
+        }
+        setup::Action::Issue { invocation } => wire::encode(state.setups.issue(&invocation)?),
+        setup::Action::Choose {
+            invocation,
+            token,
+            request,
+        } => {
+            request.validate()?;
+            let install_id = state.setups.consume(&invocation, &token)?;
+            let read_plugin = || -> Result<Plugin, String> {
+                let plugin = Plugin::read(app, &invocation.plugin_id)?;
+                plugin.require_setup(&invocation.version)?;
+                if plugin.handoff_install_id != install_id {
+                    return Err("The plugin installation changed during setup.".into());
+                }
+                Ok(plugin)
+            };
+            let chosen = async {
+                read_plugin()?;
+                picker::pick(window, platform, request.purpose)
+                    .await?
+                    .map(|path| {
+                        App::read(platform, &path, None).map_err(|error| error.message().to_owned())
+                    })
+                    .transpose()
+            }
+            .await;
+            wire::encode(state.setups.finish_choice(&invocation, &token, || {
+                let Some(chosen) = chosen? else {
+                    return Ok(ChooseResult::Cancelled);
+                };
+                remember_choice(
+                    platform,
+                    &invocation.plugin_id,
+                    &read_plugin()?,
+                    &store(app)?,
+                    chosen,
+                )
+            })?)
+        }
+        setup::Action::Finish { invocation } => {
+            state.setups.finish(&invocation);
+            Ok(Value::Null)
+        }
+    }
+}
+
 fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
     if arming::is_assistant_command(command) {
         arming::assistant_command_tool(command)
@@ -408,6 +485,35 @@ fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
     } else {
         plugin.owns_menu_command(command) && current_command(app, command)
     }
+}
+
+fn remember_choice(
+    platform: Platform,
+    plugin_id: &str,
+    plugin: &Plugin,
+    store: &Store,
+    chosen: App,
+) -> Result<ChooseResult, String> {
+    let shown = chosen.name.clone();
+    let id = store
+        .pick(plugin_id, chosen, |row| {
+            let pipeline = plugin.pipeline(row.pipeline.as_deref()?).ok()?;
+            if pipeline.digest() != row.template_digest {
+                return None;
+            }
+            let current = App::read(platform, &row.app_path, Some(&pipeline)).ok()?;
+            if current.path != row.app_path || !row.app_identity.main_matches(&current.identity) {
+                return None;
+            }
+            current.identity.companion
+        })
+        .map_err(io_error)?;
+    Ok(ChooseResult::Chosen {
+        app: ChosenApp {
+            app_id: id,
+            display_name: shown,
+        },
+    })
 }
 
 struct Context<'a> {
@@ -439,28 +545,13 @@ impl Context<'_> {
             return Err("The app picker no longer belongs to the active menu click.".into());
         }
         let chosen = App::read(self.platform, &path, None).map_err(|error| error.message())?;
-        let shown = chosen.name.clone();
-        let id = self
-            .store
-            .pick(self.plugin_id, chosen, |row| {
-                let pipeline = self.plugin.pipeline(row.pipeline.as_deref()?).ok()?;
-                if pipeline.digest() != row.template_digest {
-                    return None;
-                }
-                let current = App::read(self.platform, &row.app_path, Some(&pipeline)).ok()?;
-                if current.path != row.app_path || !row.app_identity.main_matches(&current.identity)
-                {
-                    return None;
-                }
-                current.identity.companion
-            })
-            .map_err(io_error)?;
-        Ok(ChooseResult::Chosen {
-            app: ChosenApp {
-                app_id: id,
-                display_name: shown,
-            },
-        })
+        remember_choice(
+            self.platform,
+            self.plugin_id,
+            &self.plugin,
+            &self.store,
+            chosen,
+        )
     }
 
     fn status(&self, id: &str) -> Result<StatusResult, String> {
@@ -476,7 +567,7 @@ impl Context<'_> {
         entry: Entry,
         target: &App,
         pipeline: Option<&Pipeline>,
-        confirmation: Option<(&'static str, String)>,
+        confirmation: Option<dialogs::NativePrompt>,
     ) -> Result<Option<Row>, String> {
         let digest = pipeline.map_or_else(send_template_digest, Pipeline::digest);
         let install_id = &self.plugin.handoff_install_id;
@@ -489,27 +580,37 @@ impl Context<'_> {
         if stored && confirmation.is_none() {
             return Ok(Some(entry.row));
         }
+        let action = if pipeline.is_some() {
+            "run the companion tool in"
+        } else {
+            "send a temporary file to"
+        };
+        let mut prompt = confirmation.unwrap_or_else(|| dialogs::NativePrompt {
+            title: "Allow app handoff?".into(),
+            message: format!(
+                "{} wants to {action} {} each time you run this command.",
+                dialogs::plugin_display_name(&self.plugin.manifest.name),
+                dialogs::display_text(&target.name, 54),
+            ),
+            details: String::new(),
+            allow: "Allow",
+        });
         let operation = match pipeline {
-            Some(pipeline) => format!("Start the chosen app's companion tool and give it the handoff file each time you run the command.\n\nPipeline \"{}\"\n{}",
-                pipeline.id, pipeline.describe(self.platform)?),
-            None => "Give this app a temporary file and open it each time you run the command. A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
+            Some(pipeline) => format!(
+                "Pipeline \"{}\"\n\nCommands\n{}",
+                pipeline.id,
+                pipeline.describe(self.platform)?,
+            ),
+            None => "A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
         };
-        let developer_note = self.plugin.consent_note();
-        let (title, details) = confirmation.unwrap_or(("Allow app handoff?", String::new()));
-        let text = format!(
-            "{} ({}) requests permission to hand off data to {}.\n\n{}\n\n{}{developer_note}{details}",
-            dialogs::plugin_display_name(&self.plugin.manifest.name),
+        prompt.add_disclosure(
+            &target.path,
             self.plugin_id,
-            target.name,
-            target.path.display(),
-            operation,
+            &operation,
+            self.plugin.consent_note(),
+            !stored,
         );
-        let allow = match title {
-            "Confirm companion build" => "Build",
-            "Confirm app handoff" => "Send",
-            _ => "Allow",
-        };
-        if !dialogs::native_choice(self.window, proof, title, text, allow).await? {
+        if !self.native_choice(proof, prompt).await? {
             return Ok(None);
         }
         proof.approve_assistant()?;
@@ -550,16 +651,10 @@ impl Context<'_> {
         let state = app.state::<State>();
         state.clear_result(self.plugin_id, None);
         let confirmation = self.arm.is_assistant().then(|| {
-            (
-                "Confirm app handoff",
-                format!(
-                    "\n\n{}",
-                    dialogs::send_warning_message(
-                        &target.name,
-                        &self.plugin.manifest.name,
-                        request.warnings.as_deref().unwrap_or_default()
-                    )
-                ),
+            dialogs::NativePrompt::send(
+                &target.name,
+                &self.plugin.manifest.name,
+                request.warnings.as_deref().unwrap_or_default(),
             )
         });
         let Some(grant) = self
@@ -572,17 +667,16 @@ impl Context<'_> {
             .warnings
             .filter(|warnings| !warnings.is_empty() && !self.arm.is_assistant())
         {
-            let warning =
-                dialogs::send_warning_message(&target.name, &self.plugin.manifest.name, &warnings);
-            if !dialogs::native_choice(
-                self.window,
-                &proof,
-                "App handoff format warnings",
-                warning,
-                "Send",
-            )
-            .await?
-            {
+            let prompt = dialogs::NativePrompt {
+                title: "App handoff format warnings".into(),
+                message: format!(
+                    "Send the file to {}?",
+                    dialogs::display_text(&target.name, 54)
+                ),
+                details: dialogs::send_warning_details(&self.plugin.manifest.name, &warnings),
+                allow: "Send",
+            };
+            if !self.native_choice(&proof, prompt).await? {
                 return Ok(SendResult::Declined);
             }
         }
@@ -624,6 +718,15 @@ impl Context<'_> {
             }
             Err(_) => Ok(send_failed(SendCode::LaunchFailed, "The chosen app could not open the handoff file. Check for an operating system security prompt.")),
         }
+    }
+
+    async fn native_choice(
+        &self,
+        proof: &Submission,
+        prompt: dialogs::NativePrompt,
+    ) -> Result<bool, String> {
+        let state = self.app().state::<State>();
+        dialogs::native_choice(self.window, &state.arms, self.plugin_id, proof, prompt).await
     }
 
     fn still_authorized(
@@ -729,7 +832,7 @@ impl Context<'_> {
             .map(|retry| dialogs::RetryNotice::new(1 + retry.inputs.len(), &retry.when));
         let batch = request.candidates.is_some();
         let native_confirmation = if batch || self.arm.is_assistant() {
-            let details = dialogs::build_confirmation(
+            let details = dialogs::candidate_details(
                 &pipeline,
                 combination,
                 inputs,
@@ -738,7 +841,21 @@ impl Context<'_> {
                 retry_notice.as_ref(),
                 batch,
             );
-            Some(("Confirm companion build", details))
+            let after_build = if batch {
+                " You can choose a result to open after the build."
+            } else if request.open_output.unwrap_or(false) {
+                " The result will open in the app."
+            } else {
+                ""
+            };
+            Some(dialogs::NativePrompt::build(
+                &target.name,
+                &target.path,
+                &plugin_name,
+                inputs.len(),
+                after_build,
+                details,
+            ))
         } else {
             None
         };
@@ -1717,8 +1834,9 @@ pub(crate) fn app_handoff_consent_clear_plugin(
         return Err("Invalid app handoff plugin ID.".into());
     }
     let app = window.app_handle();
-    store(app)?.clear(&plugin_id).map_err(io_error)?;
     let state = app.state::<State>();
+    state.setups.discard_plugin(&plugin_id);
+    store(app)?.clear(&plugin_id).map_err(io_error)?;
     state.arms.disarm(&plugin_id);
     state.clear_result(&plugin_id, None);
     Ok(())
