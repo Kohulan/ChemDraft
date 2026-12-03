@@ -36,11 +36,12 @@ describe("PluginHost setup", () => {
     expect(onSetup).toHaveBeenCalledTimes(1);
   });
 
-  it("retries a cancelled picker even when the worker handles cancellation", async () => {
+  it("skips a declined picker automatically and preserves completion when a forced rerun is cancelled", async () => {
     const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
     const chooser = vi.fn<PluginSetupAppChooser>()
       .mockResolvedValueOnce({ status: "cancelled" })
-      .mockResolvedValueOnce({ status: "chosen", app: { appId: "opaque", displayName: "App" } });
+      .mockResolvedValueOnce({ status: "chosen", app: { appId: "opaque", displayName: "App" } })
+      .mockResolvedValueOnce({ status: "cancelled" });
     const host = new PluginHost({
       chooseSetupApp: chooser,
       appHandoffProvenance: { forRegistration: () => official, forCall: () => official }
@@ -51,9 +52,30 @@ describe("PluginHost setup", () => {
     } };
     host.registerPlugin(manifest, options);
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("cancelled");
+    await expect(host.runPluginSetup(manifest, options)).resolves.toBe("unchanged");
+    await expect(host.runPluginSetup(manifest, options, { force: true })).resolves.toBe("complete");
+    await expect(host.runPluginSetup(manifest, options, { force: true })).resolves.toBe("cancelled");
+    await expect(host.runPluginSetup(manifest, options)).resolves.toBe("unchanged");
+    expect(chooser).toHaveBeenCalledTimes(3);
+  });
+
+  it("records a completed hook even when closing the chooser rejects", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
+    const close = vi.fn().mockRejectedValue(new Error("Finish IPC rejected"));
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({
+        chooseApp: async () => ({ status: "chosen", app: { appId: "opaque", displayName: "App" } }),
+        close
+      })
+    });
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps }) => {
+      await apps!.chooseApp({ purpose: "Choose a companion app" });
+    } };
+    host.registerPlugin(manifest, options);
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("complete");
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("unchanged");
-    expect(chooser).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it.each(["returns", "aborts"] as const)("closes a pending native chooser when setup %s", async end => {

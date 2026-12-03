@@ -36,6 +36,7 @@ import { pickPluginPackage, type PickedPluginPackage } from "./pickPluginPackage
 import { buildPluginMenuItems } from "./pluginMenuModel";
 import { buildOfficialPluginMenuItems } from "./officialPluginMenus";
 import { loadDisabledPluginIds, saveDisabledPluginIds } from "./pluginPreferences";
+import { runInstalledPluginSetup } from "./pluginSetup";
 import { createTauriPluginStagingFs, isTauriHost, type PluginStagingFs } from "./pluginStagingFs";
 import {
   checkForPluginUpdates,
@@ -426,6 +427,7 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
         ...current.filter((entry) => entry.record.id !== record.id),
         { record, manifest: descriptor.manifest, descriptor }
       ]);
+      void runInstalledPluginSetup(runtime, descriptor);
     },
     [bundledPlugins, runtime, stagingFs]
   );
@@ -544,19 +546,21 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
             `${current.record.version}. Check for updates again.`
         );
       }
+      const disabled = loadDisabledPluginIds().has(current.record.id);
       const { record, descriptor } = await updateInstalledPluginPackage({
         runtime,
         fs: stagingFs,
         current,
         inspection: prepared.inspection,
         provenance: installedPackageProvenance(prepared.inspection),
-        disabled: loadDisabledPluginIds().has(current.record.id),
+        disabled,
         replaces: bundledPlugins.find((candidate) => candidate.manifest.id === current.record.id)
       });
       setInstalledPlugins((catalog) => [
         ...catalog.filter((entry) => entry.record.id !== record.id),
         { record, manifest: descriptor.manifest, descriptor }
       ]);
+      if (!disabled) void runInstalledPluginSetup(runtime, descriptor);
     },
     [bundledPlugins, installedPlugins, runtime, stagingFs]
   );

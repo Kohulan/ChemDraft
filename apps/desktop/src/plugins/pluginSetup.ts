@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { PluginSetupAppChooserFactory, PluginSetupStore } from "@chemdraft/plugin-host";
+import type { PluginSetupAppChooserFactory, PluginSetupReceipt, PluginSetupStore } from "@chemdraft/plugin-host";
 import { safeLocalStorage } from "../appUpdates";
 import { flushPersistentPluginStorage } from "./pluginStorage";
 import type { DesktopPluginRuntime } from "./createPluginRuntime";
@@ -23,7 +23,16 @@ export function createTauriSetupAppChooser(): PluginSetupAppChooserFactory {
     }
     return value;
   };
+  type Invocation = { pluginId: string; version: string; runId: string };
+  const unclosed = new Map<string, Invocation>();
+  const finish = async (invocation: Invocation) => {
+    await send({ phase: "finish", invocation });
+    if (unclosed.get(invocation.pluginId) === invocation) unclosed.delete(invocation.pluginId);
+  };
   return async ({ id: pluginId, version }, signal) => {
+    signal.throwIfAborted();
+    const previous = unclosed.get(pluginId);
+    if (previous) await finish(previous);
     signal.throwIfAborted();
     const runId = tokenFrom(await send({ phase: "begin", pluginId, version }));
     const invocation = { pluginId, version, runId };
@@ -34,7 +43,16 @@ export function createTauriSetupAppChooser(): PluginSetupAppChooserFactory {
         signal.throwIfAborted();
         return send({ phase: "choose", invocation, token, request });
       },
-      async close() { await send({ phase: "finish", invocation }); }
+      async close() {
+        unclosed.set(pluginId, invocation);
+        try {
+          await finish(invocation);
+        } catch {
+          // Finish is idempotent. If the bridge is still unavailable after retrying, the next
+          // chooser clears this invocation before asking Rust to start a new one.
+          await finish(invocation);
+        }
+      }
     };
   };
 }
@@ -42,30 +60,39 @@ export function createTauriSetupAppChooser(): PluginSetupAppChooserFactory {
 export function createPluginSetupStore(
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined = safeLocalStorage()
 ): PluginSetupStore {
-  const session = new Map<string, string[]>();
-  const read = (id: string): string[] => {
-    if (!storage) return session.get(id) ?? [];
+  const session = new Map<string, Map<string, PluginSetupReceipt>>();
+  const read = (id: string): Map<string, PluginSetupReceipt> => {
+    if (!storage) return session.get(id) ?? new Map();
     const raw = storage.getItem(setupKey(id));
-    if (raw === null) return [];
+    if (raw === null) return new Map();
     try {
       const value: unknown = JSON.parse(raw);
-      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-    } catch {
-      return [];
-    }
+      if (Array.isArray(value)) {
+        // Older receipts stored only the completed versions.
+        return new Map(value.filter(version => typeof version === "string").map(version => [version, "complete"]));
+      }
+      if (value && typeof value === "object") {
+        return new Map(Object.entries(value).filter((entry): entry is [string, PluginSetupReceipt] =>
+          entry[1] === "complete" || entry[1] === "declined"));
+      }
+    } catch { /* Ignore a corrupt receipt. */ }
+    return new Map();
   };
-  const write = (id: string, versions: string[]) => {
-    if (storage) storage.setItem(setupKey(id), JSON.stringify(versions));
+  const write = (id: string, versions: Map<string, PluginSetupReceipt>) => {
+    if (storage) storage.setItem(setupKey(id), JSON.stringify(Object.fromEntries(versions)));
     else session.set(id, versions);
   };
   return {
-    has: (id, version) => read(id).includes(version),
+    get: (id, version) => read(id).get(version),
     async complete(id, version, signal, settings) {
       await flushPersistentPluginStorage(settings);
       signal.throwIfAborted();
-      write(id, [...new Set([...read(id), version])]);
+      write(id, read(id).set(version, "complete"));
     },
-    reset: (id, version) => write(id, read(id).filter(value => value !== version)),
+    decline(id, version) {
+      const versions = read(id);
+      if (versions.get(version) !== "complete") write(id, versions.set(version, "declined"));
+    },
     forget(id) {
       if (storage) storage.removeItem(setupKey(id));
       else session.delete(id);

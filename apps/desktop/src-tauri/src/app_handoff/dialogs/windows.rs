@@ -3,7 +3,6 @@ use super::{
     Answer, NativePrompt,
 };
 use std::{
-    cell::Cell,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
     thread,
@@ -72,11 +71,7 @@ fn show_modal(
     if *invalidated.borrow() {
         return Ok(false);
     }
-    let dialog = Dialog {
-        hwnd,
-        invalidated,
-        icon: Cell::new(null_mut()),
-    };
+    let dialog = Dialog { hwnd, invalidated };
     let template = template(&prompt);
     // The template is DWORD-aligned. The modal call owns the HWND on this thread and borrows
     // the template and dialog state through WM_NCDESTROY.
@@ -90,10 +85,6 @@ fn show_modal(
             (&dialog as *const Dialog) as LPARAM,
         )
     };
-    let icon = dialog.icon.get();
-    if !icon.is_null() {
-        unsafe { DestroyIcon(icon) };
-    }
     if result == -1 {
         Err("Windows could not open the app handoff confirmation.".into())
     } else {
@@ -104,11 +95,10 @@ fn show_modal(
 struct Dialog {
     hwnd: Arc<Mutex<usize>>,
     invalidated: watch::Receiver<bool>,
-    icon: Cell<HICON>,
 }
 
-fn set_warning_icon(hwnd: HWND, dialog: &Dialog, dpi: u32) {
-    // Load at the dialog monitor's icon size. The dialog owns this non-shared icon.
+fn set_warning_icon(hwnd: HWND, dpi: u32) {
+    // System icons require LR_SHARED. Windows owns the returned handle.
     unsafe {
         let icon = LoadImageW(
             null_mut(),
@@ -116,15 +106,11 @@ fn set_warning_icon(hwnd: HWND, dialog: &Dialog, dpi: u32) {
             IMAGE_ICON,
             GetSystemMetricsForDpi(SM_CXICON, dpi),
             GetSystemMetricsForDpi(SM_CYICON, dpi),
-            0,
+            LR_SHARED,
         );
         if !icon.is_null() {
             let control = GetDlgItem(hwnd, WARNING_ICON.into());
             SendMessageW(control, STM_SETICON, icon as WPARAM, 0);
-            let previous = dialog.icon.replace(icon);
-            if !previous.is_null() {
-                DestroyIcon(previous);
-            }
         }
     }
 }
@@ -143,7 +129,7 @@ unsafe extern "system" fn dialog_proc(
             if *dialog.invalidated.borrow() {
                 unsafe { EndDialog(hwnd, IDCANCEL as isize) };
             } else {
-                set_warning_icon(hwnd, dialog, unsafe { GetDpiForWindow(hwnd) });
+                set_warning_icon(hwnd, unsafe { GetDpiForWindow(hwnd) });
                 unsafe { SetFocus(GetDlgItem(hwnd, IDCANCEL)) };
             }
             0 // The dialog procedure chose the initial focus.
@@ -163,8 +149,7 @@ unsafe extern "system" fn dialog_proc(
         WM_DPICHANGED => {
             let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
             if data != 0 {
-                let dialog = unsafe { &*(data as *const Dialog) };
-                set_warning_icon(hwnd, dialog, (wparam & 0xffff) as u32);
+                set_warning_icon(hwnd, (wparam & 0xffff) as u32);
             }
             0 // Let the dialog manager scale and position the controls.
         }

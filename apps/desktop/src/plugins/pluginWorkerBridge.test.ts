@@ -35,11 +35,12 @@ import { PluginHost, PluginHostError, type PluginAppHandoffProvenanceProvider, t
 import { describe, expect, it, vi } from "vitest";
 import { AssistantCapabilityPermissions } from "@chemdraft/plugin-api";
 
-import { createBundledPluginDescriptors, createWorkerRoutedOptions } from "./registerBundledPlugins";
+import { applyEnabledPlugins, createBundledPluginDescriptors, createWorkerRoutedOptions } from "./registerBundledPlugins";
 import { createPluginRuntime } from "./createPluginRuntime";
 import { createInstalledPluginRecord } from "./installedPluginStore";
 import { createPluginSetupStore, pluginSetupCommandId, runInstalledPluginSetup } from "./pluginSetup";
 import { deferred } from "../testSupport/deferred";
+import { MemoryStorage } from "../testSupport/memoryStorage";
 import { PluginWorkerBridge, PluginWorkerBridgeError } from "./PluginWorkerBridge";
 import { applyPatch, createEmptyDocument, MoleculeObjectSchema } from "@chemdraft/chem-core";
 import { ToolSessionController } from "./toolSessions/ToolSessionController";
@@ -170,7 +171,7 @@ function startWorkerRoutedPlugin(registration: PluginWorkerRegistration): Plugin
 
 const handoffCommand = "plugin.crystalBuilder.buildMof";
 
-it("routes setup through native chooser tokens and passes the saved app to a later build", async () => {
+it.each([1, 2])("routes setup chooser tokens and recovers from %i rejected finishes", async failedFinishes => {
   const manifest = parsePluginManifest({
     id: "org.chemdraft.handoff.crystalBuilder", name: "Setup Fixture", version: "1.0.0",
     apiVersion: "^0.1.31", entry: "entry.js", setup: true,
@@ -206,40 +207,69 @@ it("routes setup through native chooser tokens and passes the saved app to a lat
       source: "catalog", repository: "jgassens/ChemDraft-CrystalBuilder-Plugin", checksumVerified: true
     }
   });
-  const setupStore = createPluginSetupStore();
+  const storage = new MemoryStorage();
+  const setupStore = createPluginSetupStore(storage);
+  const descriptor = { manifest, options, installedRecord: record };
   let attempt = 0;
+  let nativeRunId: string | undefined;
+  let rejectFinishes = 0;
   const chooserToken = (tryNumber: number) => String(tryNumber + 2).repeat(32);
   const done = { status: "done", steps: [], opened: false };
   const native = vi.fn(async (command: string, args: { setup?: { phase: string }; method?: string }) => {
     if (command !== "app_handoff_call") return "1.2.3";
     switch (args.setup?.phase) {
-      case "begin": return String(++attempt).repeat(32);
+      case "begin":
+        if (nativeRunId) throw "This plugin already has an active setup app chooser.";
+        nativeRunId = String(++attempt).repeat(32);
+        return nativeRunId;
       case "issue": return chooserToken(attempt);
-      case "choose": return attempt === 1 ? { status: "cancelled" } : { status: "chosen", app: { appId, displayName: "App" } };
-      case "finish": return null;
+      case "choose": return attempt === 2 ? { status: "chosen", app: { appId, displayName: "App" } } : { status: "cancelled" };
+      case "finish":
+        if (rejectFinishes > 0) {
+          rejectFinishes--;
+          throw "Finish did not reach the native host.";
+        }
+        nativeRunId = undefined;
+        return null;
     }
     if (args.method === "runCompanion") return done;
     throw new Error("Unexpected handoff call.");
   });
   vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: native } });
   try {
-    const runtime = createPluginRuntime({ getActiveDocument: () => undefined, setupStore, readAppHandoffRecord: async () => record });
-    runtime.registerPlugin(manifest, options, record);
-    await runInstalledPluginSetup(runtime, { manifest, options, installedRecord: record });
-    expect(setupStore.has(manifest.id, manifest.version)).toBe(false);
+    const createRuntime = () => createPluginRuntime({
+      getActiveDocument: () => undefined, setupStore: createPluginSetupStore(storage), readAppHandoffRecord: async () => record
+    });
+    const original = createRuntime();
+    original.registerPlugin(manifest, options, record);
+    await runInstalledPluginSetup(original, descriptor);
+    expect(setupStore.get(manifest.id, manifest.version)).toBe("declined");
 
+    const runtime = createRuntime();
+    runtime.registerPlugin(manifest, options, record);
+    await runInstalledPluginSetup(runtime, descriptor);
+    applyEnabledPlugins(runtime, new Set([manifest.id]), [descriptor]);
+    applyEnabledPlugins(runtime, new Set(), [descriptor]);
+    expect(attempt).toBe(1);
+
+    rejectFinishes = failedFinishes;
     await expect(runtime.invokeCommand(pluginSetupCommandId(manifest.id))).resolves.toBe("complete");
-    expect(setupStore.has(manifest.id, manifest.version)).toBe(true);
+    expect(setupStore.get(manifest.id, manifest.version)).toBe("complete");
+    if (failedFinishes === 1) expect(nativeRunId).toBeUndefined();
+    await expect(runtime.invokeCommand(pluginSetupCommandId(manifest.id))).resolves.toBe("cancelled");
+    expect(setupStore.get(manifest.id, manifest.version)).toBe("complete");
+    expect(nativeRunId).toBeUndefined();
     const menu = { pluginId: manifest.id, commandId: handoffCommand, nonce: "f".repeat(32) };
     await expect(runtime.invokeAppHandoffMenuCommand(menu)).resolves.toEqual(done);
     const plugin = { pluginId: manifest.id, version: manifest.version };
-    const setupCalls = [1, 2].flatMap(tryNumber => {
+    const setupCalls = [1, 2, 3].flatMap(tryNumber => {
       const invocation = { ...plugin, runId: String(tryNumber).repeat(32) };
       return [
         { setup: { phase: "begin", ...plugin } },
         { setup: { phase: "issue", invocation } },
         { setup: { phase: "choose", invocation, token: chooserToken(tryNumber), request: purpose } },
-        { setup: { phase: "finish", invocation } }
+        { setup: { phase: "finish", invocation } },
+        ...Array.from({ length: tryNumber === 2 ? failedFinishes : 0 }, () => ({ setup: { phase: "finish", invocation } }))
       ];
     });
     expect(native.mock.calls.filter(([command]) => command === "app_handoff_call").map(([, args]) => args)).toEqual([

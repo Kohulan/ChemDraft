@@ -33,7 +33,7 @@ import {
   PluginSetupLifecycle, type PluginSetupAppChooser, type PluginSetupAppChooserFactory,
   type PluginSetupHandler, type PluginSetupResult, type PluginSetupStore
 } from "./pluginSetup";
-export type { PluginSetupAppChooser, PluginSetupAppChooserFactory, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
+export type { PluginSetupAppChooser, PluginSetupAppChooserFactory, PluginSetupReceipt, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
 import {
   appHandoffProvenanceError, type AppHandoffMenuInvocation, type AssistantAppHandoffInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
   type PluginAppHandoffTransport
@@ -1318,7 +1318,7 @@ export class PluginHost {
     this.requestPageSpace = options.requestPageSpace;
     this.getRequestSelection = options.getRequestSelection;
     this.createStorage = options.createStorage;
-    this.setup = new PluginSetupLifecycle(options.setupStore);
+    this.setup = new PluginSetupLifecycle(options.setupStore, () => this.notifySubscribers());
     const chooseSetupApp = options.chooseSetupApp;
     this.openSetupAppChooser = chooseSetupApp
       ? async (plugin, signal) => ({ chooseApp: request => chooseSetupApp(plugin, request, signal) })
@@ -1424,7 +1424,7 @@ export class PluginHost {
     this.notifySubscribers();
   }
 
-  /** Desktop lifecycle entry. A committed update can run its hook while the plugin stays disabled. */
+  /** Desktop lifecycle entry for an enabled installed plugin. */
   async runPluginSetup(manifest: PluginManifest, registration: RegisterPluginOptions,
     options?: { force?: boolean; signal?: AbortSignal }): Promise<PluginSetupResult> {
     if (!manifest.setup || !registration.onSetup) return "unsupported";
@@ -1440,6 +1440,10 @@ export class PluginHost {
         if (!this.openSetupAppChooser) throw new PluginHostError("The native app chooser is unavailable during plugin setup.");
         return this.openSetupAppChooser(plugin, signal);
       }, options);
+  }
+
+  isPluginSetupRunning(pluginId: string): boolean {
+    return this.setup.isRunning(pluginId);
   }
 
   cancelPluginSetup(pluginId: string): void {

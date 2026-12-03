@@ -105,7 +105,6 @@ export interface PluginManagerDialogProps {
 type PluginManagerBusyOperation =
   | { kind: "pickPackage" }
   | { kind: "installPackage" }
-  | { kind: "setupPlugin"; pluginName: string }
   | { kind: "prepareOfficialInstall"; pluginId: string; pluginName: string }
   | { kind: "uninstallPlugin"; pluginId: string; pluginName: string }
   | { kind: "removeRecognitionEngine" }
@@ -357,6 +356,17 @@ export function PluginManagerDialog({
         setNoticeState(undefined);
       }
     });
+
+  const setUpPlugin = async (pluginId: string): Promise<void> => {
+    setError(undefined);
+    setNoticeState(undefined);
+    try {
+      const result = await runtime.invokeCommand(pluginSetupCommandId(pluginId));
+      if (result === "cancelled") setNoticeState({ text: "Plugin setup was cancelled." });
+    } catch (cause) {
+      setError(messageOf(cause));
+    }
+  };
 
   const engineInstalling =
     recognitionEngineInstall?.running === true || recognitionEngineStatus?.state === "installing";
@@ -622,6 +632,7 @@ export function PluginManagerDialog({
               const unavailable =
                 installed && (installedEntry?.descriptor === undefined || unavailablePermissions.length > 0);
               const updateResult = updateResults.get(manifest.id);
+              const settingUp = enabled && runtime.host.isPluginSetupRunning(manifest.id);
               return (
                 <li className="plugin-manager-item" data-plugin-id={manifest.id} key={manifest.id}>
                   <div className="plugin-manager-details">
@@ -638,6 +649,7 @@ export function PluginManagerDialog({
                       ) : null}
                     </div>
                     <div className="plugin-manager-id">{manifest.id}</div>
+                    {settingUp ? <p role="status">Setting up {manifest.name}…</p> : null}
                     {manifest.description ? <p>{manifest.description}</p> : null}
                     {isOfficialPluginExperimental(manifest.id) ? (
                       <p className="plugin-manager-experimental-note" data-testid="plugin-experimental-note">
@@ -691,11 +703,8 @@ export function PluginManagerDialog({
                     {enabled && runtime.host.commands.get(pluginSetupCommandId(manifest.id)) ? (
                       <button
                         className="plugin-manager-button"
-                        disabled={busy}
-                        onClick={() => void run({ kind: "setupPlugin", pluginName: manifest.name }, async () => {
-                          const result = await runtime.invokeCommand(pluginSetupCommandId(manifest.id));
-                          if (result === "cancelled") setNoticeState({ text: "Plugin setup was cancelled." });
-                        })}
+                        disabled={busy || settingUp}
+                        onClick={() => void setUpPlugin(manifest.id)}
                         type="button"
                       >
                         Set Up {manifest.name}…
@@ -1344,8 +1353,6 @@ function pluginManagerProgressMessage(
       return "Waiting for plugin package selection…";
     case "installPackage":
       return "Installing and verifying the plugin package…";
-    case "setupPlugin":
-      return `Setting up ${operation.pluginName}…`;
     case "prepareOfficialInstall":
       return `Downloading and verifying ${operation.pluginName}…`;
     case "uninstallPlugin":
