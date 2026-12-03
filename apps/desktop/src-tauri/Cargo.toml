@@ -82,6 +82,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
 ] }
 
+# The dialog template is data only and its encoding is tested on all hosts.
+[target.'cfg(not(windows))'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemServices", "Win32_UI_WindowsAndMessaging"] }
+
 # The OCSR engine's process-group kill, waitid and statvfs, plus macOS's single-instance flock.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

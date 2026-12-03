@@ -522,8 +522,9 @@ impl Context<'_> {
             self.plugin_id,
             &operation,
             self.plugin.consent_note(),
+            !stored,
         );
-        if !dialogs::native_choice(self.window, proof, prompt).await? {
+        if !self.native_choice(proof, prompt).await? {
             return Ok(None);
         }
         proof.approve_assistant()?;
@@ -563,22 +564,12 @@ impl Context<'_> {
         let app = self.app();
         let state = app.state::<State>();
         state.clear_result(self.plugin_id, None);
-        let confirmation = self.arm.is_assistant().then(|| dialogs::NativePrompt {
-            title: "Confirm app handoff".into(),
-            message: format!(
-                "{} wants to send a temporary file to {}.",
-                dialogs::plugin_display_name(&self.plugin.manifest.name),
-                dialogs::display_text(&target.name, 54),
-            ),
-            details: format!(
-                "\n\n{}",
-                dialogs::send_warning_message(
-                    &target.name,
-                    &self.plugin.manifest.name,
-                    request.warnings.as_deref().unwrap_or_default(),
-                )
-            ),
-            allow: "Send",
+        let confirmation = self.arm.is_assistant().then(|| {
+            dialogs::NativePrompt::send(
+                &target.name,
+                &self.plugin.manifest.name,
+                request.warnings.as_deref().unwrap_or_default(),
+            )
         });
         let Some(grant) = self
             .consent(&proof, entry, &target, None, confirmation)
@@ -596,14 +587,10 @@ impl Context<'_> {
                     "Send the file to {}?",
                     dialogs::display_text(&target.name, 54)
                 ),
-                details: dialogs::send_warning_message(
-                    &target.name,
-                    &self.plugin.manifest.name,
-                    &warnings,
-                ),
+                details: dialogs::send_warning_details(&self.plugin.manifest.name, &warnings),
                 allow: "Send",
             };
-            if !dialogs::native_choice(self.window, &proof, prompt).await? {
+            if !self.native_choice(&proof, prompt).await? {
                 return Ok(SendResult::Declined);
             }
         }
@@ -645,6 +632,15 @@ impl Context<'_> {
             }
             Err(_) => Ok(send_failed(SendCode::LaunchFailed, "The chosen app could not open the handoff file. Check for an operating system security prompt.")),
         }
+    }
+
+    async fn native_choice(
+        &self,
+        proof: &Submission,
+        prompt: dialogs::NativePrompt,
+    ) -> Result<bool, String> {
+        let state = self.app().state::<State>();
+        dialogs::native_choice(self.window, &state.arms, self.plugin_id, proof, prompt).await
     }
 
     fn still_authorized(

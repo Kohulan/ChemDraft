@@ -53,7 +53,7 @@ use tokio::sync::watch;
 
 pub(super) const RACE: &str = "App handoff refused because two requests claimed one menu click.";
 const ASSISTANT_BUSY: &str =
-    "This assistant request already has a handoff for this tool in progress.";
+    "Wait for the user's answer to the open app handoff confirmation. Do not retry this call.";
 const ASSISTANT_PREFIX: &str = "assistant:";
 pub(super) const ASSISTANT_LIMIT: Duration = Duration::from_secs(600);
 pub(super) fn is_assistant_command(command: &str) -> bool {
@@ -129,6 +129,7 @@ enum Stage {
     Ready,
     Pending {
         shown: bool,
+        confirming: bool,
         consent_id: Option<String>,
     },
     Rejected,
@@ -200,20 +201,58 @@ impl State {
         if self.closed.load(Ordering::Relaxed) || closing() {
             return Err(NO_ARMING.into());
         }
-        let key = invocation.key();
-        if arms.contains_key(&key)
-            || arms.iter().any(|((owner, _), active)| {
-                owner == plugin
-                    && active.assistant_request.as_deref() == Some(request_id)
-                    && assistant_command_tool(&active.command) == Some(tool)
-                    && now < active.expires
-            })
-        {
+        if Self::confirmation_pending(&arms, plugin, request_id, tool, now) {
             return Err(ASSISTANT_BUSY.into());
+        }
+        let key = invocation.key();
+        if arms.contains_key(&key) {
+            return Err("The assistant handoff invocation is already armed.".into());
         }
         arm.claimed.set(()).unwrap();
         arms.insert(key, arm);
         Ok(invocation)
+    }
+
+    fn confirmation_pending(
+        arms: &HashMap<ArmKey, Arc<Arm>>,
+        plugin: &str,
+        request_id: &str,
+        tool: &str,
+        now: Instant,
+    ) -> bool {
+        arms.iter().any(|((owner, _), arm)| {
+            owner == plugin
+                && arm.assistant_request.as_deref() == Some(request_id)
+                && assistant_command_tool(&arm.command) == Some(tool)
+                && now < arm.expires
+                && matches!(
+                    *arm.stage.lock().unwrap(),
+                    Stage::Pending {
+                        confirming: true,
+                        ..
+                    }
+                )
+        })
+    }
+
+    pub(super) fn begin_confirmation<'a>(
+        &self,
+        plugin: &str,
+        proof: &'a Submission,
+    ) -> Result<Confirmation<'a>, String> {
+        if let Some(request_id) = &proof.0.assistant_request {
+            let tool = assistant_command_tool(&proof.0.command).ok_or(NO_ARMING)?;
+            // Reserve the box under the same lock used by arming. Another invocation of this
+            // tool may already be armed by the time the first one gets here.
+            let arms = self.arms.lock().unwrap();
+            if Self::confirmation_pending(&arms, plugin, request_id, tool, Instant::now()) {
+                return Err(ASSISTANT_BUSY.into());
+            }
+            proof.mark_box_shown(true)?;
+        } else {
+            proof.mark_box_shown(true)?;
+        }
+        Ok(Confirmation(&proof.0))
     }
 
     pub(super) fn end_assistant_request(&self, request_id: &str) {
@@ -489,12 +528,17 @@ impl Arm {
             Stage::Ready if now < self.expires && !*self.invalidated.borrow() => {
                 *state = Stage::Pending {
                     shown: false,
+                    confirming: false,
                     consent_id: None,
                 };
                 Ok(Submission(self.clone()))
             }
             Stage::Ready => Err(NO_ARMING.into()),
-            Stage::Pending { .. } if self.is_assistant() => Err(ASSISTANT_BUSY.into()),
+            Stage::Pending { confirming, .. } if self.is_assistant() => Err(if confirming {
+                ASSISTANT_BUSY.into()
+            } else {
+                "This assistant handoff is already in progress. Do not retry this call.".into()
+            }),
             Stage::Pending { .. } if !*self.invalidated.borrow() => {
                 *state = Stage::Rejected;
                 self.invalidate();
@@ -534,12 +578,19 @@ impl Submission {
     }
 
     pub(super) fn show_box(&self) -> Result<(), String> {
+        self.mark_box_shown(false)
+    }
+
+    fn mark_box_shown(&self, confirming: bool) -> Result<(), String> {
         let mut stage = self.0.stage.lock().unwrap();
         match &mut *stage {
-            Stage::Pending { shown, .. }
-                if self.0.live() && (*shown || Instant::now() < self.0.expires) =>
-            {
+            Stage::Pending {
+                shown,
+                confirming: pending,
+                ..
+            } if self.0.live() && (*shown || Instant::now() < self.0.expires) => {
                 *shown = true;
+                *pending = confirming;
                 Ok(())
             }
             Stage::Rejected => Err(RACE.into()),
@@ -681,6 +732,16 @@ impl Submission {
 
     pub(super) fn invalidated(&self) -> watch::Receiver<bool> {
         self.0.invalidated.subscribe()
+    }
+}
+
+pub(super) struct Confirmation<'a>(&'a Arm);
+
+impl Drop for Confirmation<'_> {
+    fn drop(&mut self) {
+        if let Stage::Pending { confirming, .. } = &mut *self.0.stage.lock().unwrap() {
+            *confirming = false;
+        }
     }
 }
 
