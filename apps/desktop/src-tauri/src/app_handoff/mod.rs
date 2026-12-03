@@ -8,6 +8,7 @@ mod identity;
 mod picker;
 mod retry;
 mod runner;
+mod setup;
 mod temp_files;
 mod wire;
 

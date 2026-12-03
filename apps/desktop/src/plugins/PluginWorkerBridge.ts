@@ -203,12 +203,14 @@ export class PluginWorkerBridge {
     return this.invokeCommandCancellable(commandId, context).promise;
   }
 
-  async invokeSetup(context: PluginSetupContext): Promise<void> {
+  async invokeSetup(context: PluginSetupContext, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     await this.ensureStarted();
+    signal?.throwIfAborted();
     if (this.terminated) throw this.terminatedError();
     if (!this.setupHandler) throw new Error("This plugin worker registered no setup hook.");
     const commandRequestId = this.nextCommandRequestId++;
-    await new Promise<unknown>((resolve, reject) => {
+    const pending = new Promise<unknown>((resolve, reject) => {
       this.pending.set(commandRequestId, { kind: "setup", context, resolve, reject, tool: undefined, aborted: false });
       try {
         this.postToWorker({ kind: "invokeSetup", commandRequestId });
@@ -217,6 +219,14 @@ export class PluginWorkerBridge {
         reject(this.wrapCrash(error));
       }
     });
+    const cancel = () => this.abortCommand(commandRequestId);
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      if (signal?.aborted) cancel();
+      await pending;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   }
 
   async invokeAssistantTool(context: PluginCommandContext, call: PluginAssistantToolCall, signal: AbortSignal): Promise<PluginAssistantToolResult> {

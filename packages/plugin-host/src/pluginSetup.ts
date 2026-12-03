@@ -1,6 +1,6 @@
 import {
   PluginAppHandoffPermissions, PluginAppHandoffSchemas,
-  type PluginAppsAPI, type PluginManifest, type PluginSetupContext, type PluginStorage, type PluginWorkerRegistration
+  type PluginAppsAPI, type PluginManifest, type PluginSetupContext, type PluginStorage
 } from "@chemdraft/plugin-api";
 
 export interface PluginSetupStore {
@@ -11,11 +11,18 @@ export interface PluginSetupStore {
 }
 
 export type PluginSetupResult = "complete" | "cancelled" | "unchanged" | "unsupported";
+type SetupPlugin = Pick<PluginManifest, "id" | "version">;
+type ChooseRequest = Parameters<PluginAppsAPI["chooseApp"]>[0];
+export type PluginSetupHandler = (context: PluginSetupContext, signal?: AbortSignal) => void | Promise<void>;
 export type PluginSetupAppChooser = (
-  plugin: Pick<PluginManifest, "id" | "version">,
-  request: Parameters<PluginAppsAPI["chooseApp"]>[0],
+  plugin: SetupPlugin,
+  request: ChooseRequest,
   signal: AbortSignal
 ) => Promise<unknown>;
+export type PluginSetupAppChooserFactory = (plugin: SetupPlugin, signal: AbortSignal) => Promise<{
+  chooseApp(request: ChooseRequest): Promise<unknown>;
+  close?(): Promise<void>;
+}>;
 
 function memoryStore(): PluginSetupStore {
   const versions = new Map<string, Set<string>>();
@@ -67,9 +74,9 @@ export class PluginSetupLifecycle {
 
   async run(
     manifest: PluginManifest,
-    hook: NonNullable<PluginWorkerRegistration["onSetup"]>,
+    hook: PluginSetupHandler,
     getStorage: () => PluginStorage,
-    chooseApp: PluginSetupAppChooser,
+    openChooser: PluginSetupAppChooserFactory,
     { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {}
   ): Promise<PluginSetupResult> {
     const { id, version, permissions } = manifest;
@@ -77,14 +84,15 @@ export class PluginSetupLifecycle {
     if (previous) {
       if (!previous.signal.aborted) return previous.result;
       await previous.result.catch(() => {});
-      return this.run(manifest, hook, getStorage, chooseApp, { force, signal });
+      return this.run(manifest, hook, getStorage, openChooser, { force, signal });
     }
     if (signal?.aborted) return "cancelled";
     if (!force && this.store.has(id, version)) return "unchanged";
     if (force && this.uses.has(id)) throw new Error("Finish using this plugin before running setup.");
 
     const stop = new AbortController();
-    const lifetime = signal ? AbortSignal.any([stop.signal, signal]) : stop.signal;
+    const lifetime = stop.signal;
+    const abortSetup = () => stop.abort(signal?.reason);
     const result = Promise.resolve().then(async (): Promise<PluginSetupResult> => {
       for (let inUse = this.uses.get(id); inUse && !lifetime.aborted; inUse = this.uses.get(id)) {
         await Promise.all(inUse);
@@ -96,6 +104,17 @@ export class PluginSetupLifecycle {
       let active = true;
       let cancelled = false;
       let choosing = false;
+      const chooserStop = new AbortController();
+      const chooserSignal = chooserStop.signal;
+      let chooser: ReturnType<PluginSetupAppChooserFactory> | undefined;
+      let closing: Promise<void> | undefined;
+      const stopChoosing = () => {
+        chooserStop.abort();
+        if (chooser) {
+          closing ??= chooser.then(session => session.close?.(), () => {});
+          void closing.catch(() => {});
+        }
+      };
       const pending = new Set<Promise<unknown>>();
       const use = <T>(action: () => Promise<T>): Promise<T> => {
         if (!active || lifetime.aborted) return Promise.reject(new Error("Plugin setup has ended."));
@@ -119,14 +138,18 @@ export class PluginSetupLifecycle {
         };
       }
       if (PluginAppHandoffPermissions.every(permission => permissions.includes(permission))) {
-        context.apps = { chooseApp: request => use(async () => {
+        context.apps = { chooseApp: async request => {
+          chooserSignal.throwIfAborted();
           if (cancelled) return { status: "cancelled" };
           if (choosing) throw new Error("Plugin setup already has an open app chooser.");
           const parsed = PluginAppHandoffSchemas.chooseApp.request.safeParse(request);
           if (!parsed.success) throw new Error("Invalid apps.chooseApp request.");
           choosing = true;
           try {
-            const reply = await chooseApp({ id, version }, parsed.data, lifetime);
+            const session = await (chooser ??= openChooser({ id, version }, chooserSignal));
+            chooserSignal.throwIfAborted();
+            const reply = await session.chooseApp(parsed.data);
+            chooserSignal.throwIfAborted();
             const result = PluginAppHandoffSchemas.chooseApp.result.safeParse(reply);
             if (!result.success) throw new Error("The desktop returned an invalid apps.chooseApp result.");
             cancelled = result.data.status === "cancelled";
@@ -134,13 +157,22 @@ export class PluginSetupLifecycle {
           } finally {
             choosing = false;
           }
-        }) };
+        } };
       }
+      lifetime.addEventListener("abort", stopChoosing, { once: true });
       try {
-        await hook(context);
+        lifetime.throwIfAborted();
+        await hook(context, lifetime);
+      } catch (error) {
+        if (!lifetime.aborted) throw error;
       } finally {
         active = false;
-        await Promise.allSettled(pending);
+        // A hook may return with the picker still open. Revoke the chooser and drain storage writes.
+        if (choosing) cancelled = true;
+        lifetime.removeEventListener("abort", stopChoosing);
+        stopChoosing();
+        try { await closing; }
+        finally { await Promise.allSettled(pending); }
       }
       if (cancelled || lifetime.aborted) return "cancelled";
       await this.store.complete(id, version, lifetime, storage);
@@ -148,9 +180,12 @@ export class PluginSetupLifecycle {
     });
     const invocation = { stop, signal: lifetime, active: false, result };
     this.running.set(id, invocation);
+    signal?.addEventListener("abort", abortSetup, { once: true });
+    if (signal?.aborted) abortSetup();
     try {
       return await result;
     } finally {
+      signal?.removeEventListener("abort", abortSetup);
       if (this.running.get(id) === invocation) this.running.delete(id);
     }
   }

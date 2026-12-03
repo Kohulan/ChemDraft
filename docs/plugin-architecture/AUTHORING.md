@@ -1500,9 +1500,11 @@ enable or app launch. In Add or Remove Plugins, users can select **Set Up <plugi
 The setup context exposes the same per-plugin `storage` as commands when the manifest declares
 `plugin.storage`. It exposes only `apps.chooseApp` from the app handoff API, gated by both
 `apps.handoff` and `native.execute` and the existing app handoff install policy. Save the returned
-opaque app ID in setup and read it from storage during use. A cancelled picker or a thrown error
-leaves setup incomplete and the package installed.
-The chooser rejects if the desktop host cannot open a native picker during setup.
+opaque app ID in setup and read it from storage in later commands and shared assistant tools. They
+can use that ID with the same native app-choice store and the usual operation consent. The macOS
+and Windows picker is owned by the document window. Await each chooser call within `onSetup`.
+The host ends the chooser grant when setup returns. A cancelled picker or a thrown error leaves
+setup incomplete and the package installed.
 
 ```ts
 runPluginWorker({

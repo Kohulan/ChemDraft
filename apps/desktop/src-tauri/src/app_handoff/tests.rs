@@ -902,6 +902,11 @@ fn provenance_follows_the_native_build_identifier() {
         );
     }
     let mut updated = manifest;
+    assert!(catalog::load(&dir.0, PLUGIN, stable)
+        .unwrap()
+        .require_setup("1.0.0")
+        .is_err());
+    updated["setup"] = json!(true);
     updated["contributes"]["assistantTools"] = json!([{ "name": "build_framework" }]);
     let save_manifest = |manifest: &Value| {
         fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
@@ -913,6 +918,8 @@ fn provenance_follows_the_native_build_identifier() {
     updated["permissions"] = json!(["apps.handoff", "native.execute", "assistant.tools.share"]);
     save_manifest(&updated);
     let plugin = catalog::load(&dir.0, PLUGIN, stable).unwrap();
+    assert!(plugin.require_setup("1.0.0").is_ok());
+    assert!(plugin.require_setup("2.0.0").is_err());
     assert!(plugin.declares_shared_assistant_tool("build_framework"));
     assert!(!plugin.declares_shared_assistant_tool("other"));
     for permissions in [
