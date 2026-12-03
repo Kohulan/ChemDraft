@@ -1,15 +1,31 @@
-use super::{Answer, NativePrompt};
+use super::{
+    windows_template::{template, WARNING_ICON},
+    Answer, NativePrompt,
+};
 use std::{
-    ptr::null,
+    cell::Cell,
+    ptr::{null, null_mut},
     sync::{Arc, Mutex},
+    thread,
 };
 use tauri::WebviewWindow;
 use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_NOPREFIX},
-    UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{
+            GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
+            SetThreadDpiAwarenessContext,
+        },
+        Input::KeyboardAndMouse::SetFocus,
+        WindowsAndMessaging::*,
+    },
 };
+
+// DialogBox disables the owner until it returns. Serialize our boxes so one cannot re-enable
+// the document while another still needs it disabled. Only dialog workers take this lock.
+static MODAL: Mutex<()> = Mutex::new(());
 
 pub(super) fn show(
     window: &WebviewWindow,
@@ -19,40 +35,16 @@ pub(super) fn show(
 ) -> Result<impl FnOnce(), String> {
     let owner = window.clone();
     let hwnd = Arc::new(Mutex::new(0usize));
-    let dialog = Dialog {
-        hwnd: hwnd.clone(),
-        invalidated,
-    };
-    window
-        .run_on_main_thread(move || {
-            let result = owner
-                .hwnd()
-                .map_err(|_| "The confirmation has no document window.".to_owned())
-                .and_then(|parent| {
-                    if *dialog.invalidated.borrow() {
-                        return Ok(false);
-                    }
-                    let template = template(&prompt);
-                    // The template is DWORD-aligned. The modal call borrows it and `dialog` until the
-                    // dialog is destroyed, including during all calls to dialog_proc.
-                    let result = unsafe {
-                        DialogBoxIndirectParamW(
-                            GetModuleHandleW(null()),
-                            template.as_ptr().cast(),
-                            parent.0.cast(),
-                            Some(dialog_proc),
-                            (&dialog as *const Dialog) as LPARAM,
-                        )
-                    };
-                    if result == -1 {
-                        Err("Windows could not open the app handoff confirmation.".into())
-                    } else {
-                        Ok(result == IDOK as isize)
-                    }
-                });
+    let published = hwnd.clone();
+    // DialogBox runs its own message loop. Running it from a tao event handler would prevent
+    // tao from dispatching further events until the dialog closes.
+    thread::Builder::new()
+        .name("app-handoff-confirmation".into())
+        .spawn(move || {
+            let result = show_modal(&owner, prompt, published, invalidated);
             let _ = answer.send(result);
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("Could not start the app handoff confirmation: {error}"))?;
     Ok(move || {
         let hwnd = hwnd.lock().unwrap();
         if *hwnd != 0 {
@@ -62,9 +54,79 @@ pub(super) fn show(
     })
 }
 
+fn show_modal(
+    owner: &WebviewWindow,
+    prompt: NativePrompt,
+    hwnd: Arc<Mutex<usize>>,
+    invalidated: watch::Receiver<bool>,
+) -> Result<bool, String> {
+    let _modal = MODAL.lock().unwrap();
+    if *invalidated.borrow() {
+        return Ok(false);
+    }
+    let parent = owner
+        .hwnd()
+        .map_err(|_| "The confirmation has no document window.")?
+        .0
+        .cast();
+    if *invalidated.borrow() {
+        return Ok(false);
+    }
+    let dialog = Dialog {
+        hwnd,
+        invalidated,
+        icon: Cell::new(null_mut()),
+    };
+    let template = template(&prompt);
+    // The template is DWORD-aligned. The modal call owns the HWND on this thread and borrows
+    // the template and dialog state through WM_NCDESTROY.
+    let result = unsafe {
+        SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
+        DialogBoxIndirectParamW(
+            GetModuleHandleW(null()),
+            template.as_ptr().cast(),
+            parent,
+            Some(dialog_proc),
+            (&dialog as *const Dialog) as LPARAM,
+        )
+    };
+    let icon = dialog.icon.get();
+    if !icon.is_null() {
+        unsafe { DestroyIcon(icon) };
+    }
+    if result == -1 {
+        Err("Windows could not open the app handoff confirmation.".into())
+    } else {
+        Ok(result == IDOK as isize)
+    }
+}
+
 struct Dialog {
     hwnd: Arc<Mutex<usize>>,
     invalidated: watch::Receiver<bool>,
+    icon: Cell<HICON>,
+}
+
+fn set_warning_icon(hwnd: HWND, dialog: &Dialog, dpi: u32) {
+    // Load at the dialog monitor's icon size. The dialog owns this non-shared icon.
+    unsafe {
+        let icon = LoadImageW(
+            null_mut(),
+            IDI_WARNING,
+            IMAGE_ICON,
+            GetSystemMetricsForDpi(SM_CXICON, dpi),
+            GetSystemMetricsForDpi(SM_CYICON, dpi),
+            0,
+        );
+        if !icon.is_null() {
+            let control = GetDlgItem(hwnd, WARNING_ICON.into());
+            SendMessageW(control, STM_SETICON, icon as WPARAM, 0);
+            let previous = dialog.icon.replace(icon);
+            if !previous.is_null() {
+                DestroyIcon(previous);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn dialog_proc(
@@ -81,6 +143,7 @@ unsafe extern "system" fn dialog_proc(
             if *dialog.invalidated.borrow() {
                 unsafe { EndDialog(hwnd, IDCANCEL as isize) };
             } else {
+                set_warning_icon(hwnd, dialog, unsafe { GetDpiForWindow(hwnd) });
                 unsafe { SetFocus(GetDlgItem(hwnd, IDCANCEL)) };
             }
             0 // The dialog procedure chose the initial focus.
@@ -97,6 +160,14 @@ unsafe extern "system" fn dialog_proc(
             unsafe { EndDialog(hwnd, IDCANCEL as isize) };
             1
         }
+        WM_DPICHANGED => {
+            let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if data != 0 {
+                let dialog = unsafe { &*(data as *const Dialog) };
+                set_warning_icon(hwnd, dialog, (wparam & 0xffff) as u32);
+            }
+            0 // Let the dialog manager scale and position the controls.
+        }
         WM_NCDESTROY => {
             let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
             if data != 0 {
@@ -107,98 +178,4 @@ unsafe extern "system" fn dialog_proc(
         }
         _ => 0,
     }
-}
-
-// A standard native dialog with a fixed-height multiline edit control. Task Dialog expanded
-// information grows with its content, so use a read-only scrollable control for long disclosures.
-fn template(prompt: &NativePrompt) -> Vec<u32> {
-    const STATIC: u16 = 0x0082;
-    const EDIT: u16 = 0x0081;
-    const BUTTON: u16 = 0x0080;
-    let details = !prompt.details.is_empty();
-    let bottom = if details { 189 } else { 63 };
-    let mut words = Vec::new();
-    dword(
-        &mut words,
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32,
-    );
-    dword(&mut words, 0); // extended style
-    words.extend([if details { 5 } else { 3 }, 0, 0, 300, bottom + 26, 0, 0]);
-    string(&mut words, &prompt.title);
-    words.push(9); // point size, then the shell's UI font
-    string(&mut words, "Segoe UI");
-
-    control(
-        &mut words,
-        STATIC,
-        u16::MAX,
-        [12, 11, 276, 48],
-        SS_NOPREFIX,
-        &prompt.message,
-    );
-    if details {
-        control(
-            &mut words,
-            STATIC,
-            u16::MAX,
-            [12, 60, 276, 10],
-            SS_NOPREFIX,
-            "Details",
-        );
-        // EDIT uses CRLF for its line breaks.
-        control(
-            &mut words,
-            EDIT,
-            100,
-            [12, 73, 276, 109],
-            WS_BORDER
-                | WS_VSCROLL
-                | WS_TABSTOP
-                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
-            &prompt.details.replace('\n', "\r\n"),
-        );
-    }
-    control(
-        &mut words,
-        BUTTON,
-        IDCANCEL as u16,
-        [232, bottom, 56, 16],
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        "Cancel",
-    );
-    control(
-        &mut words,
-        BUTTON,
-        IDOK as u16,
-        [168, bottom, 56, 16],
-        WS_TABSTOP,
-        prompt.allow,
-    );
-    if !words.len().is_multiple_of(2) {
-        words.push(0);
-    }
-    words
-        .chunks_exact(2)
-        .map(|pair| u32::from(pair[0]) | (u32::from(pair[1]) << 16))
-        .collect()
-}
-
-fn control(words: &mut Vec<u16>, class: u16, id: u16, bounds: [u16; 4], style: u32, title: &str) {
-    if !words.len().is_multiple_of(2) {
-        words.push(0);
-    }
-    dword(words, WS_CHILD | WS_VISIBLE | style);
-    dword(words, 0); // extended style
-    words.extend(bounds);
-    words.extend([id, u16::MAX, class]);
-    string(words, title);
-    words.push(0); // no creation data
-}
-
-fn dword(words: &mut Vec<u16>, value: u32) {
-    words.extend([value as u16, (value >> 16) as u16]);
-}
-
-fn string(words: &mut Vec<u16>, text: &str) {
-    words.extend(text.encode_utf16().filter(|unit| *unit != 0).chain(Some(0)));
 }

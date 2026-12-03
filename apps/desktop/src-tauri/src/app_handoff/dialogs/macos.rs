@@ -70,7 +70,8 @@ pub(super) fn show(
             if let Ok(raw_owner) = owner.ns_window() {
                 let owner = unsafe { &*raw_owner.cast::<NSWindow>() };
                 let id = sheet_id.load(Ordering::Relaxed);
-                // Match this exact sheet, including one queued behind another app dialog.
+                // AppKit documents NSWindow.sheets as presented sheets followed by queued
+                // sheets. Match this sheet by identity so ending it also removes it from the queue.
                 if let Some(sheet) = owner
                     .sheets()
                     .to_vec()

@@ -199,7 +199,7 @@ fn candidate_confirmation_keeps_every_choice_in_details() {
     );
     let commands = pipeline.describe(Platform::Mac).unwrap();
     let developer_note = "\n\nHand-installed on this development build.";
-    prompt.add_disclosure(app, PLUGIN, &commands, developer_note);
+    prompt.add_disclosure(app, PLUGIN, &commands, developer_note, false);
     assert_eq!(prompt.title, "Build in Crystal Builder?");
     assert_eq!(prompt.allow, "Build");
     assert!(prompt
@@ -329,6 +329,38 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
 }
 
 #[test]
+fn assistant_arm_rejects_a_zero_timeout_or_more_than_ten_minutes() {
+    let state = State::default();
+    let now = Instant::now();
+    for millis in [0, 600_001] {
+        assert_eq!(
+            state
+                .arm_assistant(
+                    PLUGIN,
+                    "request-one",
+                    "build_framework-first",
+                    now,
+                    Duration::from_millis(millis),
+                    || false,
+                )
+                .err()
+                .unwrap(),
+            "Invalid assistant handoff invocation."
+        );
+    }
+    assert!(state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-first",
+            now,
+            Duration::from_millis(600_000),
+            || false,
+        )
+        .is_ok());
+}
+
+#[test]
 fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
     let state = State::default();
     let now = Instant::now();
@@ -346,24 +378,78 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
         .unwrap();
     // An app picker can complete after the 60-second menu arming window.
     assert!(state.for_call(&invocation, now, false).is_ok());
+    // A distinct invocation for the same tool can arm during the picker, or if the first call
+    // never hands off. Even an in-progress submission has not yet reserved a confirmation.
+    let parallel = state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-parallel",
+            now,
+            timeout,
+            || false,
+        )
+        .unwrap();
     let proof = authorize_call(&state, assistant_call(&invocation), now)
         .unwrap()
         .submission
         .unwrap();
-    proof.show_box().unwrap();
+    let second = authorize_call(&state, assistant_call(&parallel), now)
+        .unwrap()
+        .submission
+        .unwrap();
+    let confirmation = state.begin_confirmation(PLUGIN, &proof).unwrap();
     let invalidated = proof.invalidated();
 
-    assert!(authorize_call(&state, assistant_call(&invocation), now).is_err());
+    let wait =
+        "Wait for the user's answer to the open app handoff confirmation. Do not retry this call.";
+    assert_eq!(
+        authorize_call(&state, assistant_call(&invocation), now)
+            .err()
+            .unwrap(),
+        wait
+    );
+    assert_eq!(
+        state.begin_confirmation(PLUGIN, &second).err().unwrap(),
+        wait
+    );
+    assert!(second
+        .launch(|| panic!("A refused duplicate cannot launch"))
+        .is_err());
     assert!(!invalidated.has_changed().unwrap());
     for id in ["build_framework-first", "build_framework-retry"] {
+        assert_eq!(
+            state
+                .arm_assistant(PLUGIN, "request-one", id, now, timeout, || false)
+                .err()
+                .unwrap(),
+            wait
+        );
+    }
+    for (request, id, when) in [
+        ("request-two", "build_framework-other-request", now),
+        ("request-one", "another_tool-other-tool", now),
+        ("request-one", "build_framework-after-expiry", now + timeout),
+    ] {
         assert!(state
-            .arm_assistant(PLUGIN, "request-one", id, now, timeout, || false)
-            .is_err());
+            .arm_assistant(PLUGIN, request, id, when, timeout, || false)
+            .is_ok());
     }
     assert!(!invalidated.has_changed().unwrap());
     assert!(proof.assert_pending().is_ok());
     assert!(proof.launch(|| panic!("Launch before consent")).is_err());
 
+    drop(confirmation);
+    assert!(state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "build_framework-after-answer",
+            now,
+            timeout,
+            || false
+        )
+        .is_ok());
     assert!(state
         .for_call(&invocation, initial + timeout, false)
         .is_err());

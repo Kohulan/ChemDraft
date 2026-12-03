@@ -1,5 +1,5 @@
 use super::{
-    arming::Submission,
+    arming::{State, Submission},
     command_line::Pipeline,
     wire::{self, Candidate, Extension, Input, NamedInputExtension, StepResult},
 };
@@ -16,6 +16,9 @@ mod native;
 #[cfg(windows)]
 #[path = "dialogs/windows.rs"]
 mod native;
+#[cfg(any(windows, test))]
+#[path = "dialogs/windows_template.rs"]
+mod windows_template;
 
 pub(crate) const KIND: &str = "appHandoff";
 
@@ -133,18 +136,14 @@ pub(super) fn display_warnings(warnings: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn send_warning_message(
-    app_name: &str,
-    plugin_name: &str,
-    warnings: &[String],
-) -> String {
+pub(super) fn send_warning_details(plugin_name: &str, warnings: &[String]) -> String {
     let warnings = display_warnings(warnings).join("\n");
-    let mut message = format!("Send the file to {app_name}?");
-    if !warnings.is_empty() {
+    if warnings.is_empty() {
+        String::new()
+    } else {
         let plugin_name = plugin_display_name(plugin_name);
-        message.push_str(&format!("\n\nPlugin ({plugin_name}) warnings\n{warnings}"));
+        format!("Plugin ({plugin_name}) warnings\n{warnings}")
     }
-    message
 }
 
 #[derive(Serialize)]
@@ -579,6 +578,19 @@ pub(super) struct NativePrompt {
 }
 
 impl NativePrompt {
+    pub(super) fn send(app_name: &str, plugin_name: &str, warnings: &[String]) -> Self {
+        Self {
+            title: "Confirm app handoff".into(),
+            message: format!(
+                "{} wants to send a temporary file to {}.",
+                plugin_display_name(plugin_name),
+                display_text(app_name, 54),
+            ),
+            details: send_warning_details(plugin_name, warnings),
+            allow: "Send",
+        }
+    }
+
     pub(super) fn build(
         app_name: &str,
         app_path: &std::path::Path,
@@ -620,11 +632,19 @@ impl NativePrompt {
         plugin_id: &str,
         operation: &str,
         developer_note: &str,
+        stores_grant: bool,
     ) {
+        if stores_grant {
+            self.message = format!(
+                "ChemDraft will remember this approval for future menu runs until you revoke it under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.\n\n{}",
+                self.message
+            );
+        }
+        let extra = self.details.trim_start_matches('\n');
+        let separator = if extra.is_empty() { "" } else { "\n\n" };
         self.details = format!(
-            "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{}",
+            "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{separator}{extra}",
             display_text(&app_path.to_string_lossy(), usize::MAX),
-            self.details,
         );
     }
 }
@@ -634,10 +654,12 @@ type Answer = tokio::sync::oneshot::Sender<Result<bool, String>>;
 
 pub(super) async fn native_choice(
     window: &WebviewWindow,
+    arms: &State,
+    plugin: &str,
     submission: &Submission,
     prompt: NativePrompt,
 ) -> Result<bool, String> {
-    submission.show_box()?;
+    let _confirmation = arms.begin_confirmation(plugin, submission)?;
     #[cfg(any(target_os = "macos", windows))]
     {
         let mut invalidated = submission.invalidated();
