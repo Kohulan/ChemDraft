@@ -259,7 +259,7 @@ describe("shared assistant tools", () => {
       expect(response).toMatchObject({ result: success ? result : { isError: true, content: [{ text: "Build failed" }] } });
       expect(order).toEqual(["arm", "handler", "disarm"]);
       const { invocationId } = arming.armAssistantToolHandoff.mock.calls[0]![0];
-      expect(arming.armAssistantToolHandoff).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, requestId, invocationId });
+      expect(arming.armAssistantToolHandoff).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, requestId, invocationId, timeoutMs: 120_000 });
       expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledExactlyOnceWith({ pluginId: crystalBuilder.id, invocationId });
       if (success) expect(s.transport).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, invocationId },
         "sendFile", expect.anything());
@@ -282,16 +282,17 @@ describe("shared assistant tools", () => {
     } finally { s.finish(); }
   });
 
-  it.each(["request end", "MCP cancellation", "owner unload"] as const)("disarms on %s while the worker callback is pending", async reason => {
+  it.each(["request end", "MCP cancellation", "owner unload", "tool deadline"] as const)("disarms on %s while the worker callback is pending", async reason => {
     const arming = { armAssistantToolHandoff: vi.fn(async () => {}), disarmAssistantToolHandoff: vi.fn(async () => {}) };
     const s = setup(arming);
+    if (reason === "tool deadline") vi.useFakeTimers();
     let finish!: () => void;
     const handler = vi.fn(async () => {
       await new Promise<void>(resolve => { finish = resolve; });
       return result;
     });
     try {
-      register(s.host, crystalBuilder, [tool("build_framework")], () => ({
+      register(s.host, crystalBuilder, [tool("build_framework", 600)], () => ({
         execution: "worker", onAssistantToolCall: handler
       }), ["apps.handoff", "native.execute"]);
       const { sessionId, requestId } = await s.open();
@@ -299,10 +300,15 @@ describe("shared assistant tools", () => {
       await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
       if (reason === "request end") await s.controller.endRequest(requester, { requestId });
       else if (reason === "MCP cancellation") s.cancel(sessionId, pending.requestId);
-      else s.host.unregisterPlugin(crystalBuilder.id);
+      else if (reason === "owner unload") s.host.unregisterPlugin(crystalBuilder.id);
+      else {
+        await vi.advanceTimersByTimeAsync(80_000);
+        expect(arming.disarmAssistantToolHandoff).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(520_000);
+      }
       expect(await pending.response()).toMatchObject({ result: { isError: true } });
       expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledOnce();
-    } finally { finish?.(); s.finish(); }
+    } finally { finish?.(); s.finish(); vi.useRealTimers(); }
   });
 
   it("runs the owner's candidates through native confirmation and opens just one output", async () => {
@@ -386,7 +392,7 @@ describe("shared assistant tools", () => {
       expect(launchOutput).toHaveBeenCalledOnce();
       expect(invocationId).toMatch(/^build_framework-/);
       expect(native).toHaveBeenCalledWith("app_handoff_assistant_invocation", { action: {
-        phase: "arm", pluginId: crystalBuilder.id, requestId, invocationId
+        phase: "arm", pluginId: crystalBuilder.id, requestId, invocationId, timeoutMs: 600_000
       } }, undefined);
       expect(live).toBeUndefined();
       const callsAfterDisarm = native.mock.calls.length;

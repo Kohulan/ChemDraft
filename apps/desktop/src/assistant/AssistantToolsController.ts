@@ -61,7 +61,7 @@ interface Request {
   opening: number;
 }
 export interface HandoffArming {
-  armAssistantToolHandoff(input: { pluginId: string; requestId: string; invocationId: string }): Promise<void>;
+  armAssistantToolHandoff(input: { pluginId: string; requestId: string; invocationId: string; timeoutMs: number }): Promise<void>;
   disarmAssistantToolHandoff(input: { pluginId: string; invocationId: string }): Promise<void>;
 }
 
@@ -482,9 +482,10 @@ export class AssistantToolsController implements PluginHostAssistant {
         abort.signal.addEventListener("abort", () => reject(abort.signal.reason ?? new Error("Assistant tool call was canceled.")), { once: true });
       });
       const seconds = shared ? shared.tool.timeoutSeconds ?? readComputeSeconds : assistantToolDeadlineMs(input.name) / 1_000;
-      deadline = setTimeout(() => abort.abort(new Error(`Assistant tool deadline exceeded (${seconds} s).`)), seconds * 1_000);
+      const timeoutMs = seconds * 1_000;
+      deadline = setTimeout(() => abort.abort(new Error(`Assistant tool deadline exceeded (${seconds} s).`)), timeoutMs);
       work = shared
-        ? this.invokeSharedTool(shared, plugin, requestId, request, { sessionId, ...input }, abort.signal)
+        ? this.invokeSharedTool(shared, plugin, requestId, request, { sessionId, ...input }, abort.signal, timeoutMs)
         : this.options.host().invokeAssistantTool(plugin.id, { sessionId, ...input }, abort.signal,
           [...request.selection, ...request.inserted], (receipt, insertions) => {
             if (request.ended || abort.signal.aborted) return;
@@ -515,7 +516,7 @@ export class AssistantToolsController implements PluginHostAssistant {
   }
 
   private async invokeSharedTool({ owner }: SharedTool, requester: Plugin, requestId: string, request: Request,
-    call: Parameters<PluginHost["invokeSharedAssistantTool"]>[1], signal: AbortSignal): Promise<PluginAssistantToolResult> {
+    call: Parameters<PluginHost["invokeSharedAssistantTool"]>[1], signal: AbortSignal, timeoutMs: number): Promise<PluginAssistantToolResult> {
     const host = this.options.host();
     const pluginId = owner.manifest.id;
     const read = request.context.getDocument;
@@ -583,7 +584,8 @@ export class AssistantToolsController implements PluginHostAssistant {
     const disarmOnAbort = () => { void disarm().catch(() => console.warn(`Shared assistant tool handoff could not be disarmed for "${pluginId}".`)); };
     signal.addEventListener("abort", disarmOnAbort, { once: true });
     try {
-      await handoff.armAssistantToolHandoff({ pluginId, requestId, invocationId });
+      // The native backup uses the tool's own budget, which includes time waiting for the user.
+      await handoff.armAssistantToolHandoff({ pluginId, requestId, invocationId, timeoutMs });
       check();
       return await host.invokeSharedAssistantTool(owner, call, signal, binding, invocationId);
     } finally {
