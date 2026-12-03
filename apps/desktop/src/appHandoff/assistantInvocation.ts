@@ -5,17 +5,15 @@ interface AssistantHandoff {
   requestId: string;
   token: Promise<AppHandoffMenuInvocation>;
   invocation?: AppHandoffMenuInvocation;
-  expiry?: ReturnType<typeof setTimeout>;
 }
 
 const active = new Map<string, AssistantHandoff>();
 const command = "app_handoff_assistant_invocation";
-const limitMs = 600_000;
 const keyFor = (pluginId: string, invocationId: string) => JSON.stringify([pluginId, invocationId]);
 
 /** Called by the trusted host immediately before dispatching a shared tool to its owning worker. */
 export async function armAssistantToolHandoff(input: {
-  pluginId: string; requestId: string; invocationId: string;
+  pluginId: string; requestId: string; invocationId: string; timeoutMs: number;
 }): Promise<void> {
   const key = keyFor(input.pluginId, input.invocationId);
   if (active.has(key)) throw new Error("The assistant handoff invocation is already armed.");
@@ -26,7 +24,6 @@ export async function armAssistantToolHandoff(input: {
     const invocation = await token;
     if (active.get(key) !== entry) throw new Error("The assistant handoff invocation ended.");
     entry.invocation = Object.freeze(invocation);
-    entry.expiry = setTimeout(() => { if (active.get(key) === entry) active.delete(key); }, limitMs);
   } catch (error) {
     if (active.get(key) === entry) active.delete(key);
     throw error;
@@ -42,7 +39,6 @@ export function getAssistantToolHandoffInvocation(input: {
 
 async function disarm(key: string, entry: AssistantHandoff): Promise<void> {
   active.delete(key);
-  clearTimeout(entry.expiry);
   const invocation = await entry.token.catch(() => undefined);
   if (invocation) await invoke(command, { action: { phase: "disarm", invocation } });
 }

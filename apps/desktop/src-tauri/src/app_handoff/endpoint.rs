@@ -261,6 +261,7 @@ pub(crate) enum AssistantInvocationAction {
         plugin_id: String,
         request_id: String,
         invocation_id: String,
+        timeout_ms: u64,
     },
     Disarm {
         invocation: MenuInvocation,
@@ -283,6 +284,7 @@ pub(crate) fn app_handoff_assistant_invocation(
             plugin_id,
             request_id,
             invocation_id,
+            timeout_ms,
         } => {
             Platform::current()?;
             let tool = arming::assistant_tool_name(&invocation_id)
@@ -294,17 +296,20 @@ pub(crate) fn app_handoff_assistant_invocation(
                     "Assistant app handoff requires a declared shared assistant tool.".into(),
                 );
             }
+            let now = Instant::now();
+            let timeout = Duration::from_millis(timeout_ms);
             let invocation = state.arms.arm_assistant(
                 &plugin_id,
                 &request_id,
                 &invocation_id,
-                Instant::now(),
+                now,
+                timeout,
                 || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
             )?;
             let app = window.app_handle().clone();
             let expired = invocation.clone();
             drop(tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(arming::ASSISTANT_LIMIT).await;
+                tokio::time::sleep_until((now + timeout).into()).await;
                 app.state::<State>().arms.finish_assistant(&expired);
             }));
             Ok(Some(invocation))
@@ -476,7 +481,7 @@ impl Context<'_> {
         entry: Entry,
         target: &App,
         pipeline: Option<&Pipeline>,
-        confirmation: Option<(&'static str, String)>,
+        confirmation: Option<dialogs::NativePrompt>,
     ) -> Result<Option<Row>, String> {
         let digest = pipeline.map_or_else(send_template_digest, Pipeline::digest);
         let install_id = &self.plugin.handoff_install_id;
@@ -489,27 +494,36 @@ impl Context<'_> {
         if stored && confirmation.is_none() {
             return Ok(Some(entry.row));
         }
+        let action = if pipeline.is_some() {
+            "run the companion tool in"
+        } else {
+            "send a temporary file to"
+        };
+        let mut prompt = confirmation.unwrap_or_else(|| dialogs::NativePrompt {
+            title: "Allow app handoff?".into(),
+            message: format!(
+                "{} wants to {action} {} each time you run this command.",
+                dialogs::plugin_display_name(&self.plugin.manifest.name),
+                dialogs::display_text(&target.name, 54),
+            ),
+            details: String::new(),
+            allow: "Allow",
+        });
         let operation = match pipeline {
-            Some(pipeline) => format!("Start the chosen app's companion tool and give it the handoff file each time you run the command.\n\nPipeline \"{}\"\n{}",
-                pipeline.id, pipeline.describe(self.platform)?),
-            None => "Give this app a temporary file and open it each time you run the command. A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
+            Some(pipeline) => format!(
+                "Pipeline \"{}\"\n\nCommands\n{}",
+                pipeline.id,
+                pipeline.describe(self.platform)?,
+            ),
+            None => "A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
         };
-        let developer_note = self.plugin.consent_note();
-        let (title, details) = confirmation.unwrap_or(("Allow app handoff?", String::new()));
-        let text = format!(
-            "{} ({}) requests permission to hand off data to {}.\n\n{}\n\n{}{developer_note}{details}",
-            dialogs::plugin_display_name(&self.plugin.manifest.name),
+        prompt.add_disclosure(
+            &target.path,
             self.plugin_id,
-            target.name,
-            target.path.display(),
-            operation,
+            &operation,
+            self.plugin.consent_note(),
         );
-        let allow = match title {
-            "Confirm companion build" => "Build",
-            "Confirm app handoff" => "Send",
-            _ => "Allow",
-        };
-        if !dialogs::native_choice(self.window, proof, title, text, allow).await? {
+        if !dialogs::native_choice(self.window, proof, prompt).await? {
             return Ok(None);
         }
         proof.approve_assistant()?;
@@ -549,18 +563,22 @@ impl Context<'_> {
         let app = self.app();
         let state = app.state::<State>();
         state.clear_result(self.plugin_id, None);
-        let confirmation = self.arm.is_assistant().then(|| {
-            (
-                "Confirm app handoff",
-                format!(
-                    "\n\n{}",
-                    dialogs::send_warning_message(
-                        &target.name,
-                        &self.plugin.manifest.name,
-                        request.warnings.as_deref().unwrap_or_default()
-                    )
-                ),
-            )
+        let confirmation = self.arm.is_assistant().then(|| dialogs::NativePrompt {
+            title: "Confirm app handoff".into(),
+            message: format!(
+                "{} wants to send a temporary file to {}.",
+                dialogs::plugin_display_name(&self.plugin.manifest.name),
+                dialogs::display_text(&target.name, 54),
+            ),
+            details: format!(
+                "\n\n{}",
+                dialogs::send_warning_message(
+                    &target.name,
+                    &self.plugin.manifest.name,
+                    request.warnings.as_deref().unwrap_or_default(),
+                )
+            ),
+            allow: "Send",
         });
         let Some(grant) = self
             .consent(&proof, entry, &target, None, confirmation)
@@ -572,17 +590,20 @@ impl Context<'_> {
             .warnings
             .filter(|warnings| !warnings.is_empty() && !self.arm.is_assistant())
         {
-            let warning =
-                dialogs::send_warning_message(&target.name, &self.plugin.manifest.name, &warnings);
-            if !dialogs::native_choice(
-                self.window,
-                &proof,
-                "App handoff format warnings",
-                warning,
-                "Send",
-            )
-            .await?
-            {
+            let prompt = dialogs::NativePrompt {
+                title: "App handoff format warnings".into(),
+                message: format!(
+                    "Send the file to {}?",
+                    dialogs::display_text(&target.name, 54)
+                ),
+                details: dialogs::send_warning_message(
+                    &target.name,
+                    &self.plugin.manifest.name,
+                    &warnings,
+                ),
+                allow: "Send",
+            };
+            if !dialogs::native_choice(self.window, &proof, prompt).await? {
                 return Ok(SendResult::Declined);
             }
         }
@@ -729,7 +750,7 @@ impl Context<'_> {
             .map(|retry| dialogs::RetryNotice::new(1 + retry.inputs.len(), &retry.when));
         let batch = request.candidates.is_some();
         let native_confirmation = if batch || self.arm.is_assistant() {
-            let details = dialogs::build_confirmation(
+            let details = dialogs::candidate_details(
                 &pipeline,
                 combination,
                 inputs,
@@ -738,7 +759,21 @@ impl Context<'_> {
                 retry_notice.as_ref(),
                 batch,
             );
-            Some(("Confirm companion build", details))
+            let after_build = if batch {
+                " You can choose a result to open after the build."
+            } else if request.open_output.unwrap_or(false) {
+                " The result will open in the app."
+            } else {
+                ""
+            };
+            Some(dialogs::NativePrompt::build(
+                &target.name,
+                &target.path,
+                &plugin_name,
+                inputs.len(),
+                after_build,
+                details,
+            ))
         } else {
             None
         };

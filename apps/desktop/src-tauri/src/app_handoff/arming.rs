@@ -6,7 +6,7 @@
 //! attempt, a rebuild's steps, and opening the output) checks that the click is live and starts
 //! its process or open inside the click's launch gate (`Arm::while_live`). Every invalidation
 //! (`Arm::invalidate`: window close or reload, a new arming, finish, release, disarm, consent
-//! revoke, shutdown, and a duplicate request) marks the click ended inside the same gate. So once
+//! revoke, shutdown, and a duplicate menu submission) marks the click ended inside the same gate. So once
 //! an invalidation has returned, no launch of that click starts, and a launch already inside the
 //! gate has started its process or open before the invalidation returns. An arm can only be
 //! dropped once no `Submission` holds it, so dropping one never races a launch.
@@ -52,6 +52,8 @@ use std::{
 use tokio::sync::watch;
 
 pub(super) const RACE: &str = "App handoff refused because two requests claimed one menu click.";
+const ASSISTANT_BUSY: &str =
+    "This assistant request already has a handoff for this tool in progress.";
 const ASSISTANT_PREFIX: &str = "assistant:";
 pub(super) const ASSISTANT_LIMIT: Duration = Duration::from_secs(600);
 pub(super) fn is_assistant_command(command: &str) -> bool {
@@ -171,13 +173,17 @@ impl State {
         request_id: &str,
         invocation_id: &str,
         now: Instant,
+        timeout: Duration,
         closing: impl FnOnce() -> bool,
     ) -> Result<MenuInvocation, String> {
+        let tool =
+            assistant_tool_name(invocation_id).ok_or("Invalid assistant handoff invocation.")?;
         if request_id.is_empty()
             || request_id.len() > 256
             || request_id.chars().any(char::is_control)
             || invocation_id.len() > 256
-            || assistant_tool_name(invocation_id).is_none()
+            || timeout.is_zero()
+            || timeout > ASSISTANT_LIMIT
         {
             return Err("Invalid assistant handoff invocation.".into());
         }
@@ -186,17 +192,27 @@ impl State {
         let arm = Arc::new(Arm::new(
             &format!("{ASSISTANT_PREFIX}{invocation_id}"),
             nonce,
-            now + ASSISTANT_LIMIT,
+            now + timeout,
             Some(request_id.into()),
         ));
         let invocation = arm.invocation(plugin);
         let mut arms = wait_lock(&self.arms).unwrap();
-        if self.closed.load(Ordering::Relaxed) || closing() || arms.contains_key(&invocation.key())
-        {
+        if self.closed.load(Ordering::Relaxed) || closing() {
             return Err(NO_ARMING.into());
         }
+        let key = invocation.key();
+        if arms.contains_key(&key)
+            || arms.iter().any(|((owner, _), active)| {
+                owner == plugin
+                    && active.assistant_request.as_deref() == Some(request_id)
+                    && assistant_command_tool(&active.command) == Some(tool)
+                    && now < active.expires
+            })
+        {
+            return Err(ASSISTANT_BUSY.into());
+        }
         arm.claimed.set(()).unwrap();
-        arms.insert(invocation.key(), arm);
+        arms.insert(key, arm);
         Ok(invocation)
     }
 
@@ -478,6 +494,7 @@ impl Arm {
                 Ok(Submission(self.clone()))
             }
             Stage::Ready => Err(NO_ARMING.into()),
+            Stage::Pending { .. } if self.is_assistant() => Err(ASSISTANT_BUSY.into()),
             Stage::Pending { .. } if !*self.invalidated.borrow() => {
                 *state = Stage::Rejected;
                 self.invalidate();
@@ -643,8 +660,8 @@ impl Submission {
         }
     }
 
-    // Recheck under the same lock as submit. A duplicate that arrives before this launch
-    // boundary rejects both requests. A duplicate after this boundary has no remaining allowance.
+    // Recheck under the same lock as submit. A duplicate menu submission before this boundary
+    // rejects both requests. An assistant submission keeps its own host-issued call token.
     // Liveness is checked in the gate, with the launch.
     pub(super) fn launch<T>(&self, launch: impl FnOnce() -> T) -> Result<T, String> {
         let mut stage = self.0.stage.lock().unwrap();
