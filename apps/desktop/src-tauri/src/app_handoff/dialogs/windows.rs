@@ -1,9 +1,11 @@
 use super::{
-    windows_template::{template, WARNING_ICON},
-    Answer, NativePrompt,
+    parse_native_answer,
+    windows_template::{template, REMEMBER, WARNING_ICON},
+    Answer, NativeAnswer, NativePrompt, Platform,
 };
 use crate::app_handoff::dialog_foreground;
 use std::{
+    cell::Cell,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
     thread,
@@ -60,10 +62,10 @@ fn show_modal(
     prompt: NativePrompt,
     hwnd: Arc<Mutex<usize>>,
     invalidated: watch::Receiver<bool>,
-) -> Result<bool, String> {
+) -> Result<NativeAnswer, String> {
     let _modal = MODAL.lock().unwrap();
     if *invalidated.borrow() {
-        return Ok(false);
+        return Ok(NativeAnswer::default());
     }
     let parent = owner
         .hwnd()
@@ -71,9 +73,13 @@ fn show_modal(
         .0
         .cast();
     if *invalidated.borrow() {
-        return Ok(false);
+        return Ok(NativeAnswer::default());
     }
-    let dialog = Dialog { hwnd, invalidated };
+    let dialog = Dialog {
+        hwnd,
+        invalidated,
+        checkbox: Cell::new(None),
+    };
     let template = template(&prompt);
     // The template is DWORD-aligned. The modal call owns the HWND on this thread and borrows
     // the template and dialog state through WM_NCDESTROY.
@@ -91,13 +97,18 @@ fn show_modal(
     if result == -1 {
         Err("Windows could not open the app handoff confirmation.".into())
     } else {
-        Ok(result == IDOK as isize)
+        Ok(parse_native_answer(
+            Platform::Windows,
+            result,
+            dialog.checkbox.get(),
+        ))
     }
 }
 
 struct Dialog {
     hwnd: Arc<Mutex<usize>>,
     invalidated: watch::Receiver<bool>,
+    checkbox: Cell<Option<isize>>,
 }
 
 fn set_warning_icon(hwnd: HWND, dpi: u32) {
@@ -133,7 +144,13 @@ unsafe extern "system" fn dialog_proc(
                 unsafe { EndDialog(hwnd, IDCANCEL as isize) };
             } else {
                 set_warning_icon(hwnd, unsafe { GetDpiForWindow(hwnd) });
-                unsafe { SetFocus(GetDlgItem(hwnd, IDCANCEL)) };
+                unsafe {
+                    let checkbox = GetDlgItem(hwnd, REMEMBER.into());
+                    if !checkbox.is_null() {
+                        SendMessageW(checkbox, BM_SETCHECK, 0, 0);
+                    }
+                    SetFocus(GetDlgItem(hwnd, IDCANCEL));
+                }
                 // Focus the dialog after DialogBox has made it visible.
                 unsafe { PostMessageW(hwnd, ACTIVATE_DIALOG, 0, 0) };
             }
@@ -154,6 +171,16 @@ unsafe extern "system" fn dialog_proc(
         WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => {
             let id = (wparam & 0xffff) as i32;
             if matches!(id, IDOK | IDCANCEL) {
+                let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+                if data != 0 {
+                    let dialog = unsafe { &*(data as *const Dialog) };
+                    let checkbox = unsafe { GetDlgItem(hwnd, REMEMBER.into()) };
+                    if !checkbox.is_null() {
+                        dialog
+                            .checkbox
+                            .set(Some(unsafe { SendMessageW(checkbox, BM_GETCHECK, 0, 0) }));
+                    }
+                }
                 unsafe { EndDialog(hwnd, id as isize) };
                 return 1;
             }

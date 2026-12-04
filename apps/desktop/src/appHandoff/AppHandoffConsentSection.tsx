@@ -75,7 +75,7 @@ export function AppHandoffConsentSection({ consents, pluginNames, catalogKey, di
           <div className="plugin-manager-details">
             <div className="plugin-manager-name">{row.appName}</div>
             <p>{pluginName ? `${pluginName} (${row.pluginId})` : row.pluginId} · {conflict ? "All operations" : operation} · {
-              { allowed: "Allowed", inactive: "Inactive", revoked: "Revoked", conflict: "Conflicting consents" }[row.status]
+              { allowed: "Allowed for menu and assistant runs", refused: "Refused for menu and assistant runs", inactive: "Inactive", revoked: "Revoked", conflict: "Conflicting consents" }[row.status]
             }</p>
             <p className="plugin-manager-id">{row.appPath}</p>
           </div>

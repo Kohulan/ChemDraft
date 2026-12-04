@@ -113,7 +113,7 @@ pub(super) struct Arm {
     claimed: OnceLock<()>,
     expires: Instant,
     assistant_request: Option<String>,
-    assistant_approved: OnceLock<()>,
+    consent_approved: OnceLock<()>,
     candidate_outputs: Mutex<Option<CandidateOutputs>>,
     stage: Mutex<Stage>,
     build: OnceLock<BuildChoice>,
@@ -335,7 +335,7 @@ impl State {
                 original.0.expires,
                 original.0.assistant_request.clone(),
             );
-            arm.assistant_approved.set(()).unwrap();
+            arm.consent_approved.set(()).unwrap();
             Arc::new(arm)
         } else {
             Arc::new(Arm::new(
@@ -475,7 +475,7 @@ impl Arm {
             claimed: OnceLock::new(),
             expires,
             assistant_request,
-            assistant_approved: OnceLock::new(),
+            consent_approved: OnceLock::new(),
             candidate_outputs: Mutex::new(None),
             stage: Mutex::default(),
             build: OnceLock::new(),
@@ -612,18 +612,16 @@ impl Submission {
         Ok(opened)
     }
 
-    pub(super) fn approve_assistant(&self) -> Result<(), String> {
-        if self.0.is_assistant() {
-            let stage = self.0.stage.lock().unwrap();
-            if !self.0.live() || !matches!(*stage, Stage::Pending { shown: true, .. }) {
-                return Err(NO_ARMING.into());
-            }
-            self.0
-                .assistant_approved
-                .set(())
-                .map_err(|_| NO_ARMING.to_owned())?;
+    pub(super) fn record_consent(&self, remembered: bool) -> Result<(), String> {
+        let stage = self.0.stage.lock().unwrap();
+        if !self.0.live() || !matches!(*stage, Stage::Pending { shown, .. } if shown || remembered)
+        {
+            return Err(NO_ARMING.into());
         }
-        Ok(())
+        self.0
+            .consent_approved
+            .set(())
+            .map_err(|_| NO_ARMING.to_owned())
     }
 
     pub(super) fn retain_candidate_outputs(&self, outputs: CandidateOutputs) -> Result<(), String> {
@@ -719,7 +717,7 @@ impl Submission {
         match *stage {
             Stage::Pending { shown, .. }
                 if (shown || Instant::now() < self.0.expires)
-                    && (!self.0.is_assistant() || self.0.assistant_approved.get().is_some()) =>
+                    && (!self.0.is_assistant() || self.0.consent_approved.get().is_some()) =>
             {
                 let output = self.0.while_live(launch).ok_or(NO_ARMING)?;
                 *stage = Stage::Used;
@@ -749,7 +747,14 @@ impl Drop for Submission {
     fn drop(&mut self) {
         let mut stage = self.0.stage.lock().unwrap();
         if let Stage::Pending { shown, .. } = *stage {
-            *stage = if shown { Stage::Used } else { Stage::Ready };
+            // A remembered approval consumes the click even when no box was shown. A bound
+            // build choice also belongs to this submission alone.
+            let approved = self.0.consent_approved.get().is_some() || self.0.build.get().is_some();
+            *stage = if shown || approved {
+                Stage::Used
+            } else {
+                Stage::Ready
+            };
         }
     }
 }

@@ -47,7 +47,7 @@ fn native_build_summary_describes_automatic_opening_and_candidate_outputs() {
             &workspace,
             false,
             false,
-            " The result is saved in the Crystal Builder workspace.",
+            " The result is saved in ChemDraft's Crystal Builder Plugin workspace folder.",
         ),
         (
             &temp,
@@ -59,21 +59,21 @@ fn native_build_summary_describes_automatic_opening_and_candidate_outputs() {
             &workspace,
             true,
             false,
-            " The plugin can open a result from the Crystal Builder workspace after the build.",
+            " The plugin can open a result from ChemDraft's Crystal Builder Plugin workspace folder after the build.",
         ),
         (&temp, false, false, ""),
     ] {
         let prompt = dialogs::NativePrompt::build(
             "Crystal Builder",
             Path::new("Crystal Builder.app"),
-            "Plugin",
+            "Crystal Builder Plugin",
             1,
             BuildOutput::for_request(pipeline, batch, open_output),
             String::new(),
         );
         assert_eq!(
             prompt.message,
-            format!("Plugin wants to use Crystal Builder (Crystal Builder.app) to build 1 candidate from the supplied inputs.{notice}")
+            format!("Crystal Builder Plugin wants to use Crystal Builder (Crystal Builder.app) to build 1 candidate from the supplied inputs.{notice}")
         );
     }
 }

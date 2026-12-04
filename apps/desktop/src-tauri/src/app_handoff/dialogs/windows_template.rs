@@ -1,10 +1,10 @@
-use super::NativePrompt;
+use super::{NativePrompt, REMEMBER_LABEL};
 use windows_sys::Win32::{
     System::SystemServices::{SS_CENTERIMAGE, SS_ICON, SS_NOPREFIX},
     UI::WindowsAndMessaging::{
-        BS_DEFPUSHBUTTON, DS_CENTER, DS_MODALFRAME, DS_SETFONT, ES_AUTOVSCROLL, ES_MULTILINE,
-        ES_READONLY, IDCANCEL, IDOK, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
-        WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+        BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, DS_CENTER, DS_MODALFRAME, DS_SETFONT, ES_AUTOVSCROLL,
+        ES_MULTILINE, ES_READONLY, IDCANCEL, IDOK, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     },
 };
 
@@ -14,6 +14,7 @@ const BUTTON: u16 = 0x0080;
 const SUMMARY: u16 = 100;
 const DETAILS: u16 = 101;
 pub(super) const WARNING_ICON: u16 = 102;
+pub(super) const REMEMBER: u16 = 103;
 const SCROLLING_TEXT: u32 =
     WS_VSCROLL | WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32;
 
@@ -28,7 +29,8 @@ pub(super) fn template(prompt: &NativePrompt) -> Vec<u32> {
         WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32,
     );
     dword(&mut words, 0); // extended style
-    words.extend([if details { 6 } else { 4 }, 0, 0, 300, bottom + 26, 0, 0]);
+    let count = 4 + if details { 2 } else { 0 } + u16::from(prompt.remember);
+    words.extend([count, 0, 0, 300, bottom + 26, 0, 0]);
     string(&mut words, &prompt.title);
     words.push(9); // point size, then the shell's UI font
     string(&mut words, "Segoe UI");
@@ -65,6 +67,16 @@ pub(super) fn template(prompt: &NativePrompt) -> Vec<u32> {
             [12, 99, 276, 101],
             WS_BORDER | SCROLLING_TEXT,
             &prompt.details.replace('\n', "\r\n"),
+        );
+    }
+    if prompt.remember {
+        control(
+            &mut words,
+            BUTTON,
+            REMEMBER,
+            [12, bottom, 150, 16],
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            REMEMBER_LABEL,
         );
     }
     control(
@@ -128,7 +140,7 @@ mod tests {
 
     #[test]
     fn windows_template_wraps_and_scrolls_with_a_warning_icon_and_safe_default() {
-        for include_details in [false, true] {
+        for (include_details, remember) in [(false, true), (true, true), (true, false)] {
             let prompt = NativePrompt {
                 title: "Build in Crystal Builder?".into(),
                 message: "Input from ChemDraft 🧪\n".repeat(100),
@@ -137,13 +149,18 @@ mod tests {
                 } else {
                     String::new()
                 },
-                allow: "Build",
+                allow: if remember { "Build" } else { "Continue" },
+                remember,
             };
             let words: Vec<_> = template(&prompt)
                 .iter()
                 .flat_map(|word| [*word as u16, (*word >> 16) as u16])
                 .collect();
-            let count = if include_details { 6 } else { 4 };
+            let count = match (include_details, remember) {
+                (true, true) => 7,
+                (true, false) => 6,
+                (false, _) => 5,
+            };
             assert_eq!(words[4], count);
             assert_ne!(words[0] & DS_SETFONT as u16, 0);
             let mut cursor = 11;
@@ -184,6 +201,12 @@ mod tests {
                         assert_eq!(text, expected.replace('\n', "\r\n"));
                     }
                     u16::MAX => assert_eq!(text, "Details"),
+                    REMEMBER => {
+                        assert_eq!(class, BUTTON);
+                        assert_eq!(style & 0xf, BS_AUTOCHECKBOX as u32);
+                        assert_ne!(style & WS_TABSTOP, 0);
+                        assert_eq!(text, "Remember this decision");
+                    }
                     _ => {
                         assert_eq!(class, BUTTON);
                         let cancel = id == IDCANCEL as u16;
@@ -196,6 +219,9 @@ mod tests {
             let mut expected = vec![WARNING_ICON, SUMMARY];
             if include_details {
                 expected.extend([u16::MAX, DETAILS]);
+            }
+            if remember {
+                expected.push(REMEMBER);
             }
             expected.extend([IDOK as u16, IDCANCEL as u16]);
             assert_eq!(ids, expected);
