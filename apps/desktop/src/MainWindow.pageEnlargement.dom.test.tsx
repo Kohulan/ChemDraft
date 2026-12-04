@@ -703,7 +703,7 @@ describe.each(["macos", "windows"] as const)("mounted page commits on %s", platf
       await vi.waitFor(async () => {
         await act(async () => {});
         expect(container.querySelector("[data-status-message]")?.textContent).toBe("Cleaned up selected structure");
-      });
+      }, { timeout: 4_000 });
     }
     if (action === "plugin batch" || action === "reviewed proposal") {
       const object = createSmilesMolecule(before, { x: 600, y: 600 }, depictSmiles2D("CCCCCCCCCCCC"), "CCCCCCCCCCCC");

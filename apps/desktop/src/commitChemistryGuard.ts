@@ -667,6 +667,18 @@ export function loadCommitStereoEngine(load: () => Promise<StereoEngine> = loadS
   return stereoEngineLoad;
 }
 
+/** The in-flight load if a preserving commit would be refused while the stereo check starts. */
+export function pendingCommitStereoCheck(
+  normalizedDocuments: () => { before: ChemDraftDocument; after: ChemDraftDocument }
+): Promise<CommitStereoEngine | undefined> | undefined {
+  if (!stereoEngineLoad || stereoEngineFailure !== undefined) return undefined;
+  const { before, after } = normalizedDocuments();
+  if (preexistingMoleculeChemistryChanges(before, after).some(change => change.stereoUnchecked?.unavailable === "loading")) {
+    return stereoEngineLoad;
+  }
+  return undefined;
+}
+
 /** Test hook: forget the guard's engine, its failure and any load in flight. */
 export function resetCommitStereoEngineForTests(): void {
   stereoEngineGeneration++;

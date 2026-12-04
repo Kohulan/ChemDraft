@@ -30,7 +30,7 @@ import { dropElectronMark, dropElectronMarksInSelection, electronMarkDropTarget,
 import { chargeAssociationUndoLabel, electronMarkUndoLabel } from "./electronMarkUndoLabel";
 import {
   CHEMISTRY_EDIT, PLUGIN_WRITE, PRESERVE_CHEMISTRY, TEXT_EDIT, chemistryEditOf, chemistryRefusalStatus, policyChemistryRefusals,
-  flipChemistry, loadCommitStereoEngine, preserveChemistry, selectionTransformChemistry, structureEditChemistry, structureEditorChemistry, withIndependentlyMovedMarks,
+  flipChemistry, loadCommitStereoEngine, pendingCommitStereoCheck, preserveChemistry, selectionTransformChemistry, structureEditChemistry, structureEditorChemistry, withIndependentlyMovedMarks,
   type CommitChemistryPolicy, type IndependentMarkMoves
 } from "./commitChemistryGuard";
 import { nativeBenzeneHotkeyAtAtomTarget, nativeFragmentSproutTarget, nativeDieneFuseTarget, nativeOxoHotkeyTarget, nativeBranchedHotkeyTarget, type FragmentSproutKind } from "./sproutHotkeys";
@@ -5207,16 +5207,23 @@ export function MainWindow({
             perceiveStereo: ocl!.perceiveStereoCentersFromMolfile
           }, stereoGuard);
         }
-        // The commit funnel also checks stereo with OpenChemLib, which may still be loading.
-        if (prepared !== currentDocument) await loadCommitStereoEngine();
-        // Loading an engine can yield to editing. Never replace edits made since preparation
-        // started; all accepted candidates otherwise land together in exactly one history entry.
-        if (documentRef.current !== currentDocument || selectedNativeMoleculePartsRef.current !== selectedParts) {
+        // Never replace edits made while preparing the layout or waiting for the stereo check.
+        const cleanupIsCurrent = () => {
+          if (documentRef.current === currentDocument && selectedNativeMoleculePartsRef.current === selectedParts) return true;
           setStatus("Clean up canceled because the document changed");
-          return;
-        }
+          return false;
+        };
+        if (!cleanupIsCurrent()) return;
         const { document, assertMembership } = prepareCleanupRepeatUnits(currentDocument, prepared, targetObjectIds);
         assertNoNewCleanupMoleculeOverlaps(currentDocument, document, cleanupLabel);
+        const pendingStereoCheck = document === currentDocument ? undefined : pendingCommitStereoCheck(() => ({
+          before: committedNormalForm(currentDocument),
+          after: prepareDocumentCommit(document, undefined, undefined, currentDocument, PRESERVE_CHEMISTRY)
+        }));
+        if (pendingStereoCheck) {
+          await pendingStereoCheck;
+          if (!cleanupIsCurrent()) return;
+        }
         const changed = commitDocumentChangeWithPageFit(document, partialSelections.length ? "Clean Up Selection" : undefined, undefined,
           partialSelections.length ? (finalDocument) => {
             assertMembership?.(finalDocument);
@@ -5249,7 +5256,7 @@ export function MainWindow({
         reportCleanupFailure(error);
       }
     })();
-  }, [assignHoveredNativeDeleteTarget, commitDocumentChangeWithPageFit]);
+  }, [assignHoveredNativeDeleteTarget, commitDocumentChangeWithPageFit, prepareDocumentCommit]);
 
   // ── 3D spin (Phase 4) ──────────────────────────────────────────────────────
   const applySpin = useCallback((next: Spin3dState | undefined) => {

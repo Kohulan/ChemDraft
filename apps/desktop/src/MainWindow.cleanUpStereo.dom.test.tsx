@@ -394,6 +394,37 @@ describe("Clean Up 2D stereo guard in the window", () => {
     expect(await exported(objects()[0]!)).toBe("F[C@](Cl)(Br)I");
   }, 20_000);
 
+  it("cleans stereo-free ethanol and records undo while the commit stereo engine is loading", async () => {
+    const document = createEmptyDocument();
+    const drawn = scuff(molecule(document, "CCO", 220));
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+
+    resetCommitStereoEngineForTests();
+    let finishLoading!: (module: typeof ocl) => void;
+    const pending = new Promise<typeof ocl>(resolve => { finishLoading = resolve; });
+    const engine = loadCommitStereoEngine(() => pending);
+    const layout = vi.spyOn(workflow, "cleanUpNativeMolecules2dGuarded");
+    try {
+      await render(document);
+      const before = current();
+      await cleanUp();
+      await vi.waitFor(() => expect(layout).toHaveBeenCalledOnce(), { timeout: 10_000 });
+      await act(async () => { await layout.mock.results[0]!.value; });
+
+      expect(status()).toBe("Cleaned up selected structure");
+      expect(objects()[0]!.atoms).not.toEqual(drawn.atoms);
+      expect(canUndo()).toBe("true");
+      await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "edit.undo" } })));
+      expect(current()).toEqual(before);
+    } finally {
+      await act(async () => {
+        finishLoading(ocl);
+        await engine;
+      });
+    }
+  }, 20_000);
+
   it("waits for the commit stereo engine before applying a layout that preserves stereo", async () => {
     const document = createEmptyDocument();
     const smiles = "F[C@](Cl)(Br)I";
