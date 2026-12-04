@@ -36,7 +36,7 @@ import { snapPlacementDegrees } from "./placementSnap";
 import { sizeOrbitalToolForBondLength } from "./orbitalSize";
 import { nativeTemplateForToolCommand as sharedTemplateForToolCommand } from "./ringTemplates";
 import { projectedDoubleBondSides } from "./interaction/projectedDoubleBondSides";
-import { buildTableObject, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, pageConstrainedShift, type CleanupMoleculeSelection, type ConstrainedCleanupEngines } from "@chemdraft/document-workflow-core";
+import { assertNoNewCleanupMoleculeOverlaps, buildTableObject, cleanUpMoleculeSelections2d, cleanupSelectionAtomIds, pageConstrainedShift, type CleanupMoleculeSelection, type ConstrainedCleanupEngines } from "@chemdraft/document-workflow-core";
 import { planTableLayout, planTextObjectPlacement, tableVisualBoundsForArrangement, textAutoSizePageLimits, transformPointForObject, inverseTransformPointForObject, rotatedGraphicLocalBounds } from "@chemdraft/layout-engine";
 import { carryElectronMarksToRedrawnMolecule, electronMarkCarryMolecule, type ElectronMarkCarryPlacement } from "@chemdraft/layout-engine";
 import { validTableDimensions, type TableInsertDimensions } from "./dialogs/insertTableOptions";
@@ -47,7 +47,7 @@ import { loadDrawingSettings } from "./drawingSettings";
 import { marksFollowAtoms, moleculeAtomChemistryChanges, type CommitChemistryPolicy } from "./commitChemistryGuard";
 import type { storedCoordinatesMatchStereo } from "@chemdraft/ocl-adapter";
 import type { DoubleBondStereoReader } from "./interaction/doubleBondStereo";
-import { CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
+import { CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpDrawingMayCarryStereo, cleanUpStereoVerdict, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoVerdict } from "./cleanUpStereoGuard";
 import { nativeDocumentExportWarnings, nativeMoleculeExportWarnings } from "@chemdraft/document-workflow-core";
 import {
   ATOM_MAPS_NOT_KEPT_NOTICE, ATOM_MAPS_NOT_KEPT_OPEN_CODE, atomMapsDroppedMessage, atomMapsNotKeptOpenWarnings, molfileAtomMapNumbers,
@@ -17111,6 +17111,8 @@ export interface CleanUpStereoGuardOptions {
   /** Reads a structure's stereo as Copy As SMILES exports it (`loadCleanUpStereoReader`).
    *  Without it a proposed layout is kept from replacing its drawing and reported "unchecked". */
   stereoReader?: CleanUpStereoReader;
+  /** Accepted unreadable structures that also need the native identity check after normalization. */
+  verifiedByNativeGraph?: Set<string>;
   /** Receives every molecule Clean Up kept as drawn, and why: its stereo, or (polygon-and-tree
    *  layout only) a layout worse than the drawing. Recorded as the layout runs, so the status never
    *  has to run it again to explain an unchanged structure (`cleanUpSkipStatus`). */
@@ -17243,7 +17245,7 @@ export async function cleanUpNativeMolecules2dGuarded(
 ): Promise<ChemDraftDocument> {
   const accepted: { molecule: MoleculeObject; cleaned: MoleculeObject }[] = [];
   for (const proposal of proposeNativeCleanUps(document, objectIds, stereoGuard.skipped)) {
-    const verdict = await cleanUpStereoVerdict(proposal.molecule, proposal.cleaned, stereoGuard.stereoReader);
+    const verdict = await cleanUpStereoVerdict(proposal.molecule, proposal.cleaned, stereoGuard.stereoReader, stereoGuard.verifiedByNativeGraph);
     if (verdict) stereoGuard.skipped?.push({ objectId: proposal.molecule.id, ...verdict });
     else accepted.push(proposal);
   }
@@ -17256,17 +17258,44 @@ async function cleanUpUnreadableDrawing(
 ): Promise<CleanUpStereoVerdict | undefined> {
   if (!reader) return { reason: "unchecked", detail: CLEAN_UP_STEREO_READER_UNAVAILABLE };
   const drawn = await reader(molecule);
-  if (!drawn.ok) return { reason: "unchecked", detail: drawn.detail };
+  if (!drawn.ok && cleanUpDrawingMayCarryStereo(molecule)) return { reason: "unchecked", detail: drawn.detail };
+}
+
+/** Constrained cleanup serializes the native graph through a stereo-only writer that refuses
+ * query bonds. Use a temporary single-bond graph for its fitting, and give the layout engine
+ * the real type-8 query molfile. Restore the native orders before the layout can be accepted. */
+function cleanUpQueryBondSelection(
+  document: ChemDraftDocument, molecule: MoleculeObject, selection: CleanupMoleculeSelection & { objectId: string },
+  engines: ConstrainedCleanupEngines
+): ChemDraftDocument {
+  const queries = new Set(molecule.bonds.filter(bond => bond.order === "unknown").map(bond => bond.id));
+  const proxy: MoleculeObject = { ...molecule, bonds: molecule.bonds.map(bond =>
+    queries.has(bond.id) ? { ...bond, order: "single" } : bond) };
+  const withMolecule = (base: ChemDraftDocument, replaced: MoleculeObject, replacement: MoleculeObject) => adoptDerivedDocument(base, {
+    ...base, pages: base.pages.map(page => ({ ...page, objects: page.objects.map(object => object === replaced ? replacement : object) }))
+  });
+  const queryMolfile = moleculeToMolfileV2000(molecule, { fromDocFrame: true, abbreviations: "rgroup",
+    kekuleBondOrders: nativeBondOrderResolution(molecule.atoms, molecule.bonds).kekuleOrders }).contents;
+  const input = withMolecule(document, molecule, proxy);
+  const prepared = cleanUpMoleculeSelections2d(input, [selection], {
+    relayout: (_molfile, options) => engines.relayout(queryMolfile, options),
+    // The caller verifies this layout against the original native graph below.
+    assertIdentity: () => {}
+  }, { deferPageOverlapCheck: true });
+  if (prepared === input) return document;
+  const cleaned = moleculeOnPage(selectionPage(prepared), molecule.id)!;
+  return withMolecule(prepared, cleaned, { ...cleaned, bonds: cleaned.bonds.map(bond =>
+    queries.has(bond.id) ? { ...bond, order: "unknown" } : bond) });
 }
 
 /**
  * Clean Up Selection (`cleanUpMoleculeSelections2d`) behind the same stereo guard: OpenChemLib's
  * identity check refuses a changed parity outright, but where OpenChemLib and Copy As SMILES read a
- * drawing differently only the export reading can tell. A selection whose structure's exported
- * stereo would change, or cannot be read, is dropped and its structure kept as drawn; the others
- * are laid out again without it, so nothing of the dropped one (its anchored marks included) moves.
+ * drawing differently only the export reading can tell. A selection whose layout fails the guard
+ * is dropped and its structure kept as drawn, including its anchored marks. The other selections
+ * are laid out again without it.
  * That second layout is read again before it is returned, like the first, and so on until a layout
- * has no refusal left: no selection is ever committed without a reading of the layout committed.
+ * has no refusal left.
  */
 export async function cleanUpMoleculeSelections2dGuarded(
   document: ChemDraftDocument,
@@ -17278,6 +17307,7 @@ export async function cleanUpMoleculeSelections2dGuarded(
   const local = cleanupPageDocument(document);
   const page = selectionPage(local);
   const refused = new Set<string>();
+  const querySelections = new Set<string>();
   const reader = stereoGuard.stereoReader;
   for (const selection of selections) {
     const molecule = moleculeOnPage(page, selection.objectId);
@@ -17286,25 +17316,42 @@ export async function cleanUpMoleculeSelections2dGuarded(
     if (selected.size === molecule.atoms.length ||
       !molecule.bonds.some(bond => selected.has(bond.fromAtomId) && selected.has(bond.toAtomId))) continue;
     const verdict = await cleanUpUnreadableDrawing(molecule, reader);
-    if (!verdict) continue;
+    if (!verdict) {
+      // Query bonds are unreadable by the export reader and only get here without stereo.
+      if (molecule.bonds.some(bond => bond.order === "unknown") && !cleanUpDrawingMayCarryStereo(molecule)) {
+        querySelections.add(molecule.id);
+      }
+      continue;
+    }
     stereoGuard.skipped?.push({ objectId: molecule.id, ...verdict });
     refused.add(molecule.id);
   }
   let remaining = selections.filter(selection => !refused.has(selection.objectId));
   // Each pass refuses at least one more structure or returns, so this ends.
   while (remaining.length > 0) {
-    const prepared = cleanUpMoleculeSelections2d(local, remaining, engines, options);
+    let prepared = cleanUpMoleculeSelections2d(local, remaining.filter(selection => !querySelections.has(selection.objectId)),
+      engines, querySelections.size ? { deferPageOverlapCheck: true } : options);
+    for (const selection of remaining) {
+      if (!querySelections.has(selection.objectId)) continue;
+      const molecule = moleculeOnPage(selectionPage(prepared), selection.objectId)!;
+      prepared = cleanUpQueryBondSelection(prepared, molecule, selection, engines);
+    }
+    if (querySelections.size && !options.deferPageOverlapCheck) assertNoNewCleanupMoleculeOverlaps(local, prepared);
     const preparedPage = selectionPage(prepared);
     const refusedBefore = refused.size;
+    const verifiedByNativeGraph = new Set<string>();
     for (const objectId of new Set(remaining.map(selection => selection.objectId))) {
       const before = moleculeOnPage(page, objectId), after = moleculeOnPage(preparedPage, objectId);
       if (!before || !after || before === after) continue;
-      const verdict = await cleanUpStereoVerdict(before, after, reader);
+      const verdict = await cleanUpStereoVerdict(before, after, reader, verifiedByNativeGraph);
       if (!verdict) continue;
       stereoGuard.skipped?.push({ objectId, ...verdict });
       refused.add(objectId);
     }
-    if (refused.size === refusedBefore) return replaceCleanupPage(document, local, prepared);
+    if (refused.size === refusedBefore) {
+      for (const objectId of verifiedByNativeGraph) stereoGuard.verifiedByNativeGraph?.add(objectId);
+      return replaceCleanupPage(document, local, prepared);
+    }
     remaining = remaining.filter(selection => !refused.has(selection.objectId));
   }
   return document;
@@ -17619,7 +17666,7 @@ export async function prepareGuardedCleanUpEngineRelayout(
   const warnings: string[] = [];
   const next = await prepareNativeMoleculeEngineRelayout(local, objectId, relayout, loadAlternates, { ...options, warnings });
   const after = next === local ? undefined : moleculeOnPage(selectionPage(next), objectId);
-  const verdict = after ? await cleanUpStereoVerdict(molecule, after, reader) : undefined;
+  const verdict = after ? await cleanUpStereoVerdict(molecule, after, reader, stereoGuard.verifiedByNativeGraph) : undefined;
   if (verdict) return keepDrawn(verdict);
   options.warnings?.push(...warnings);
   return replaceCleanupPage(document, local, next);

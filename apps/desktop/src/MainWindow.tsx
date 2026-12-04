@@ -9,7 +9,7 @@ import {
   toggledPendingTypedScript, typedScriptInsertion, type PendingTypedScript, type TextEditFormattingTimeline
 } from "./typedTextScript";
 import { CONTEXT_STEREO_DEADLINE_MS, resolveContextStereo, stereoReadoutRequest } from "./stereoReadout";
-import { cleanUpSkipStatus, loadCleanUpStereoReader, waitForCleanUpStereoEngine, type CleanUpSkip, type CleanUpStereoReader } from "./cleanUpStereoGuard";
+import { cleanUpNativeIdentityRefusal, cleanUpSkipStatus, loadCleanUpStereoReader, waitForCleanUpStereoEngine, type CleanUpSkip, type CleanUpStereoReader } from "./cleanUpStereoGuard";
 import { RequestWriteError } from "@chemdraft/plugin-host";
 import { createRequestHistory } from "./plugins/requestWrites/requestHistory";
 import "./electronMarkInteraction";
@@ -5176,7 +5176,8 @@ export function MainWindow({
         const { reader, loadError } = await waitForCleanUpStereoEngine(cleanUpStereoReader(), "RDKit");
         const stereoGuard = {
           stereoReader: reader,
-          skipped: [] as CleanUpSkip[]
+          skipped: [] as CleanUpSkip[],
+          verifiedByNativeGraph: new Set<string>()
         };
         const warnings: string[] = [];
         let alternatePromise: Promise<readonly NativeMoleculeRelayoutEngine[]> | undefined;
@@ -5197,7 +5198,7 @@ export function MainWindow({
           // repeated cleanups converge instead of freezing whatever scale the drawing drifted to.
           // The perceiver drives the engine's own R/S read-back (it redraws wedges to match);
           // the Clean Up stereo guard then compares the exported stereo before and after and
-          // keeps a molecule whose stereo would change, or cannot be read, exactly as drawn.
+          // keeps a molecule whose stereo would change or cannot be checked exactly as drawn.
           const target = targetOnSelectedPage(objectId);
           const targetBondLengthPx = target?.type === "molecule"
             ? nativeDrawingStyleFromObjectStyle(target.style).bondLengthPx
@@ -5226,7 +5227,7 @@ export function MainWindow({
           if (!cleanupIsCurrent()) return;
         }
         const changed = commitDocumentChangeWithPageFit(document, partialSelections.length ? "Clean Up Selection" : undefined, undefined,
-          partialSelections.length ? (finalDocument) => {
+          partialSelections.length || stereoGuard.verifiedByNativeGraph.size ? (finalDocument) => {
             assertMembership?.(finalDocument);
             // Normalization can reassociate electron marks, including to a structure outside
             // the selection. Validate every native molecule in the exact document that will
@@ -5238,6 +5239,12 @@ export function MainWindow({
                 if (before.type !== "molecule" || !isNativeMoleculeGraph(before)) continue;
                 const after = finalObjects.get(before.id);
                 if (after === before) continue;
+                if (page.id === selectedPage?.id && stereoGuard.verifiedByNativeGraph.has(before.id)) {
+                  const detail = cleanUpNativeIdentityRefusal(before, after?.type === "molecule" ? after : undefined);
+                  if (detail) throw new Error(`${cleanupLabel}: final commit normalization refused because ${detail}. The drawing was kept unchanged.`);
+                  continue;
+                }
+                if (!partialSelections.length) continue;
                 try {
                   if (after?.type !== "molecule" || before.atoms.some((atom, i) => {
                     const next = after.atoms[i];

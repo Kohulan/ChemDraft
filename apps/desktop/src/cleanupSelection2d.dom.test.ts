@@ -10,6 +10,7 @@ import { MainWindow } from "./MainWindow";
 import { cleanUpNativeMolecules2d, copyAsMolfile, insertNativeBracket } from "./documentWorkflow";
 import * as workflow from "./documentWorkflow";
 import { toggleBracketRepeatUnit } from "./bracketCommands";
+import { loadCleanUpStereoReader } from "./cleanUpStereoGuard";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
@@ -143,6 +144,41 @@ describe("Clean Up Selection command", () => {
     await command("structure.cleanup2d");
     await vi.waitFor(() => expect(status()).toBe("Selected structure already clean"));
   }, 20_000);
+
+  it.each(["five-valent carbon", "unknown-order bond"] as const)("cleans selected atoms in an unreadable structure containing %s", async kind => {
+    const { document, molecule } = straightChain();
+    if (kind === "five-valent carbon") {
+      for (const [i, [x, y]] of [[100, 85], [45, 140], [100, 195], [135, 175]].entries()) {
+        molecule.atoms.push({ id: `branch${i}`, element: "C", x: x!, y: y!, formalCharge: 0 });
+        molecule.bonds.push({ id: `branch-bond${i}`, fromAtomId: "a1", toAtomId: `branch${i}`, order: "single" });
+      }
+    } else {
+      molecule.bonds[3]!.order = "unknown";
+    }
+    // Select the stretched terminal bond and leave the rest of the structure fixed.
+    molecule.atoms[4]!.x += 35;
+    molecule.atoms[4]!.y += 45;
+    await render(document);
+    const original = objects()[0]!;
+    const { bond, wrapper } = await selectBond(original, original.bonds[3]!, 711);
+    expect(wrapper().dataset.selectedNativeBondId).toBe(bond.id);
+    const before = structuredClone(current());
+    const reader = (await loadCleanUpStereoReader())!;
+    expect(await reader(original)).toMatchObject({ ok: false });
+
+    await command("structure.cleanup2d");
+
+    expect(status()).toBe("Cleaned up selected structure");
+    const cleaned = objects()[0]!;
+    expect(cleaned.atoms[4]).not.toEqual(original.atoms[4]);
+    expect(cleaned.atoms.filter((_, i) => i !== 3 && i !== 4)).toEqual(original.atoms.filter((_, i) => i !== 3 && i !== 4));
+    expect(cleaned.atoms.map(({ x, y, ...atom }) => atom)).toEqual(original.atoms.map(({ x, y, ...atom }) => atom));
+    expect(cleaned.bonds).toEqual(original.bonds);
+    await command("edit.undo");
+    expect(status()).toBe("Undid Clean Up Selection");
+    expect(current()).toEqual(before);
+    expect(container.querySelector("main")?.getAttribute("data-can-undo")).toBe("false");
+  });
 
   it("undoes and redoes reflected ring coordinates and double-bond sides together", async () => {
     const smiles = "CC1=CC=CC=C1";

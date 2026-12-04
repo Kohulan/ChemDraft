@@ -16,9 +16,9 @@ import {
  * structure keeps its drawing and the status names what would have changed: "it would reverse the
  * E/Z geometry of its N2=C3 double bond", "it would invert the stereocenter at C2". Comparing atom
  * by atom catches what the canonical SMILES cannot: a meso compound whose two centers both invert
- * reads the same SMILES. A structure whose stereo cannot be read that way (RDKit did not load, a
- * query bond, a structure RDKit cannot parse) is kept as drawn too, and the status says why. Atoms
- * are named as the canvas's "Show atom numbers" numbers them: element (or label) and 1-based index.
+ * reads the same SMILES. If RDKit cannot read a drawing, only structures with no drawn stereo
+ * evidence may use a layout verified directly against the native atoms and bonds. If RDKit does
+ * not load, the status says why. Atoms are named as "Show atom numbers" names them.
  */
 
 /** Why Clean Up kept a molecule as drawn: its stereo would change, its stereo could not be read,
@@ -203,19 +203,88 @@ export interface CleanUpStereoVerdict {
   detail: string;
 }
 
+/** Stereo evidence in the drawn model, including annotations retained from imports. */
+export function cleanUpDrawingMayCarryStereo(molecule: MoleculeObject): boolean {
+  if (molecule.chemistry?.stereochemistry.length) return true;
+  const metadata = molecule.compatibility?.unknown;
+  if (["cdxmlAtomStereochemistryByAtomId", "atomStereochemistryByAtomId", "stereochemistryByAtomId",
+    "enhancedStereoByAtomId", "atomEnhancedStereoByAtomId", "cdxmlEnhancedStereoByAtomId"]
+    .some(key => {
+      const entries = metadata?.[key];
+      return entries && typeof entries === "object" && Object.keys(entries).length > 0;
+    })) return true;
+
+  // Imported molfiles can retain atom parity or enhanced stereo in their stored source.
+  if (molecule.structureFormat === "molfile-v2000") {
+    const lines = molecule.structure.split(/\r?\n/);
+    const count = Number(lines[3]?.slice(0, 3));
+    if (lines.slice(4, 4 + count).some(line => /[1-9]/.test(line.slice(39, 42)))) return true;
+  }
+  if (molecule.structureFormat === "molfile-v3000" && (
+    /\bMDLV30\/STE(?:ABS|REL\d*|RAC\d*)\b/i.test(molecule.structure) ||
+    /\bCFG=[1-9]/.test(molecule.structure.split(/BEGIN ATOM|END ATOM/)[1] ?? "")
+  )) return true;
+
+  if (molecule.bonds.some(bond => {
+    const style = bond.display?.bondStyle;
+    return style === "wedge" || style === "hashed" || style === "wavy";
+  })) return true;
+  const geometryBonds = molecule.bonds.filter(bond => bond.order === "double" && bond.stereo !== "either");
+  if (geometryBonds.length === 0) return false;
+  const neighbors = new Map(molecule.atoms.map(atom => [atom.id, new Set<string>()]));
+  for (const { fromAtomId, toAtomId } of molecule.bonds) {
+    neighbors.get(fromAtomId)?.add(toAtomId);
+    neighbors.get(toAtomId)?.add(fromAtomId);
+  }
+  return geometryBonds.some(bond =>
+    (neighbors.get(bond.fromAtomId)?.size ?? 0) > 1 && (neighbors.get(bond.toAtomId)?.size ?? 0) > 1);
+}
+
+/** Verify the native chemistry of an unreadable drawing without inferring bond orders or valence. */
+export function cleanUpNativeIdentityRefusal(before: MoleculeObject, after: MoleculeObject | undefined): string | undefined {
+  if (!after || before.atoms.length !== after.atoms.length || before.bonds.length !== after.bonds.length) {
+    return "it would change the number of atoms or bonds in the unreadable drawing";
+  }
+  for (const [i, atom] of before.atoms.entries()) {
+    const next = after.atoms[i]!;
+    if (atom.id !== next.id || atom.element !== next.element || atom.formalCharge !== next.formalCharge ||
+      atom.isotope !== next.isotope || (atom.markRadicals ?? 0) !== (next.markRadicals ?? 0) ||
+      atom.hydrogenCount !== next.hydrogenCount || atom.labelLiteral !== next.labelLiteral ||
+      atom.schemeAbbreviation !== next.schemeAbbreviation || atom.labelBondSide?.side !== next.labelBondSide?.side ||
+      atom.labelBondSide?.atomId !== next.labelBondSide?.atomId) {
+      return `it would change atom ${atom.element}${i + 1} (${atom.id}) in the unreadable drawing`;
+    }
+  }
+  for (const [i, bond] of before.bonds.entries()) {
+    const next = after.bonds[i]!;
+    if (bond.id !== next.id || bond.fromAtomId !== next.fromAtomId || bond.toAtomId !== next.toAtomId ||
+      bond.order !== next.order || bond.stereo !== next.stereo || bond.display?.bondStyle !== next.display?.bondStyle) {
+      return `it would change bond ${bond.id} in the unreadable drawing`;
+    }
+  }
+  if (cleanUpDrawingMayCarryStereo(after)) return "it would introduce stereo into the unreadable drawing";
+}
+
 /**
  * Whether `after` (Clean Up's layout) may replace `before` (the drawing). Undefined when Copy As
  * SMILES writes the same isomeric SMILES for both and RDKit reads the same chiral tag at every atom
  * and the same cis/trans at every double bond. Otherwise "changed" with a detail naming each stereo
- * element that would change, or "unchecked" when either drawing cannot be read (or there is no
- * reader): the caller keeps the drawing either way.
+ * element that would change. An unreadable layout needs identical native chemistry and no drawn
+ * stereo. With no reader the caller keeps the drawing.
  */
 export async function cleanUpStereoVerdict(
-  before: MoleculeObject, after: MoleculeObject, reader: CleanUpStereoReader | undefined
+  before: MoleculeObject, after: MoleculeObject, reader: CleanUpStereoReader | undefined,
+  verifiedByNativeGraph?: Set<string>
 ): Promise<CleanUpStereoVerdict | undefined> {
   if (!reader) return { reason: "unchecked", detail: CLEAN_UP_STEREO_READER_UNAVAILABLE };
   const drawn = await reader(before);
-  if (!drawn.ok) return { reason: "unchecked", detail: drawn.detail };
+  if (!drawn.ok) {
+    if (cleanUpDrawingMayCarryStereo(before)) return { reason: "unchecked", detail: drawn.detail };
+    const detail = cleanUpNativeIdentityRefusal(before, after);
+    if (detail) return { reason: "changed", detail };
+    verifiedByNativeGraph?.add(before.id);
+    return undefined;
+  }
   const laidOut = await reader(after);
   if (!laidOut.ok) return { reason: "unchecked", detail: laidOut.detail };
   const was = drawn.reading, now = laidOut.reading;

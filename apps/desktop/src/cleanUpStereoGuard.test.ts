@@ -2,7 +2,7 @@
 // polygon-and-tree layout can hand back another stereoisomer, and the engine re-layout can give a
 // double bond an E/Z the drawing never had. The guard reads each changed structure as Copy As
 // SMILES exports it (RDKit's isomeric SMILES of the export molfile), before and after, and keeps
-// the drawing when the two differ or cannot be read, naming the double bond or stereocenter. Each
+// the drawing when its stereo differs or cannot be checked, naming the double bond or stereocenter. Each
 // molecule is pasted as SMILES the way the desktop paste does it, cleaned up, and run through
 // MainWindow's commit funnel; what the app writes for it (the exported SMILES and the formula) is
 // compared before and after. Harness adapted from the 2026-11-25 silent-chemistry sweep.
@@ -280,13 +280,14 @@ describe("Clean Up 2D stereo guard", () => {
     }
   });
 
-  it("reports the export limit for a structure with more than 999 atoms", async () => {
+  it("reports the export limit for a stereo-marked structure with more than 999 atoms", async () => {
     const { m } = await drawn("CC");
     const chain = {
       ...m,
       atoms: Array.from({ length: 1001 }, (_, i) => ({ ...m.atoms[0]!, id: `c${i}`, x: i * 20 })),
       bonds: Array.from({ length: 1000 }, (_, i) => ({
-        ...m.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}`
+        ...m.bonds[0]!, id: `b${i}`, fromAtomId: `c${i}`, toAtomId: `c${i + 1}`,
+        ...(i === 0 ? { display: { bondStyle: "wedge" as const } } : {})
       }))
     };
     const verdict = await cleanUpStereoVerdict(chain, chain, reader);
@@ -297,7 +298,8 @@ describe("Clean Up 2D stereo guard", () => {
 
   it("reports the export valence diagnostic for a neutral four-bond nitrogen", async () => {
     const { m } = await drawn("C[N+](C)(C)C");
-    const invalid = { ...m, atoms: m.atoms.map(atom => atom.element === "N" ? { ...atom, formalCharge: 0 } : atom) };
+    const invalid = { ...m, atoms: m.atoms.map(atom => atom.element === "N" ? { ...atom, formalCharge: 0 } : atom),
+      bonds: m.bonds.map((bond, i) => i === 0 ? { ...bond, display: { bondStyle: "wedge" as const } } : bond) };
     const verdict = await cleanUpStereoVerdict(invalid, invalid, reader);
     expect(verdict?.reason).toBe("unchecked");
     expect(cleanUpSkipStatus([{ objectId: invalid.id, ...verdict! }], [invalid]))
@@ -557,6 +559,27 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     return { d: next, m: byId(next, id), bondId };
   }
 
+  it("refuses a fallback layout that would change a query bond or an atom's chemistry", async () => {
+    const pasted = await drawn("CC(=O)O");
+    const { m, bondId } = queried(pasted.d, pasted.m.id);
+    const bondChange = withOrder(m, bondId, "single");
+    expect(await cleanUpStereoVerdict(m, bondChange, reader)).toEqual({
+      reason: "changed", detail: `it would change bond ${bondId} in the unreadable drawing`
+    });
+    const atom = m.atoms[0]!;
+    const atomChange = { ...m, atoms: [{ ...atom, isotope: 13 }, ...m.atoms.slice(1)] };
+    expect(await cleanUpStereoVerdict(m, atomChange, reader)).toEqual({
+      reason: "changed", detail: `it would change atom ${atom.element}1 (${atom.id}) in the unreadable drawing`
+    });
+  });
+
+  it.each(["atomStereochemistryByAtomId", "enhancedStereoByAtomId"])("refuses an unreadable drawing with %s", async key => {
+    const pasted = await drawn("CC(=O)O");
+    const { m } = queried(pasted.d, pasted.m.id);
+    const annotated = { ...m, compatibility: { warnings: [], unknown: { [key]: { [m.atoms[0]!.id]: key === "enhancedStereoByAtomId" ? "OR1" : "R" } } } };
+    expect(await cleanUpStereoVerdict(annotated, m, reader)).toEqual({ reason: "unchecked", detail: queryUnchecked(m) });
+  });
+
   it("keeps cinnamic acid as drawn when an unrelated bond is a query bond", async () => {
     const pasted = await drawn("O=C(O)/C=C/c1ccccc1");
     const { d, m, bondId } = queried(pasted.d, pasted.m.id);
@@ -599,7 +622,7 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     }
   }, 60000);
 
-  it("keeps both query-bond molecules in a mixed selection, including the one without stereo", async () => {
+  it("cleans the stereo-free query-bond molecule and keeps the stereo-bearing one in a mixed selection", async () => {
     const first = await drawn("O=C(O)/C=C/c1ccccc1");
     const second = await drawn("CCCC(=O)O", first.d, { x: 600, y: 300 });
     const a = queried(second.d, first.m.id);
@@ -607,10 +630,26 @@ describe("Clean Up 2D stereo guard with a query bond", () => {
     const d = b.d;
     const { read, counted } = countingReader();
     const { document, skipped } = await guardedCleanUp(d, [a.m.id, b.m.id], counted);
-    expect(skipped).toEqual([a.m, b.m].map(m => ({ objectId: m.id, reason: "unchecked", detail: queryUnchecked(m) })));
-    expect(document).toBe(d);
+    expect(skipped).toEqual([{ objectId: a.m.id, reason: "unchecked", detail: queryUnchecked(a.m) }]);
+    expect(byId(document, a.m.id)).toEqual(a.m);
+    expect(coordinates(byId(document, b.m.id))).not.toBe(coordinates(b.m));
+    expect(byId(committed(d, document), b.m.id).bonds).toEqual(b.m.bonds);
     expect(read.map(m => m.id)).toEqual([a.m.id, b.m.id]);
   }, 60000);
+
+  it("still honors the commit guard for an internal query bond beside an open double bond", async () => {
+    const pasted = await drawn("CCCCC=CC");
+    const d = withMolecule(scuffed(pasted.d, pasted.m.id), pasted.m.id, m => ({ ...m, bonds: m.bonds.map((bond, i) =>
+      bond.order === "double" ? { ...bond, stereo: "either" as const } : i === 1 ? { ...bond, order: "unknown" as const } : bond) }));
+    const { document: next, skipped } = await guardedCleanUp(d, [pasted.m.id]);
+    expect(skipped).toEqual([]);
+    expect(coordinates(byId(next, pasted.m.id))).not.toBe(coordinates(byId(d, pasted.m.id)));
+    const after = preparedForCommit(d, next);
+    expect(policyChemistryRefusals(PRESERVE_CHEMISTRY, { before: d, next, after,
+      normalize: w.committedNormalForm, markAtoms: w.committedElectronMarkAtoms }, "Clean Up")).toEqual([
+      expect.stringMatching(/the stereo perception molfile could not be written.*unknown bond order/)
+    ]);
+  });
 });
 
 /**

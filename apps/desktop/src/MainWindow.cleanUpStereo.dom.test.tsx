@@ -243,6 +243,81 @@ describe("Clean Up 2D stereo guard in the window", () => {
     });
     expect(objects()[0]!.atoms).not.toEqual(before[0]!.atoms);
   });
+
+  it.each(["five-valent carbon", "unknown-order bond"] as const)("cleans an unreadable %s in one undo entry", async kind => {
+    const document = createEmptyDocument();
+    const drawn = kind === "five-valent carbon" ? molecule(document, "CC(C)(C)C", 220) : molecule(document, "CCCCC", 220);
+    if (kind === "five-valent carbon") {
+      const center = drawn.atoms.find(atom => drawn.bonds.filter(bond =>
+        bond.fromAtomId === atom.id || bond.toAtomId === atom.id).length === 4)!;
+      drawn.atoms.push({ id: "fifth", element: "C", formalCharge: 0, x: center.x + 85, y: center.y + 25 });
+      drawn.bonds.push({ id: "fifth-bond", fromAtomId: center.id, toAtomId: "fifth", order: "single" });
+    } else {
+      drawn.bonds[0]!.order = "unknown";
+      drawn.atoms[0]!.x -= 40;
+    }
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+    await render(document);
+    const before = structuredClone(current());
+    const original = before.pages[0]!.objects[0] as MoleculeObject;
+    const reader = (await loadCleanUpStereoReader())!;
+    expect(await reader(original)).toMatchObject({ ok: false });
+
+    await cleanUp();
+    await vi.waitFor(() => expect(status()).toBe("Cleaned up selected structure"));
+
+    const cleaned = objects()[0]!;
+    expect(cleaned.atoms.map(({ x, y }) => [x, y])).not.toEqual(original.atoms.map(({ x, y }) => [x, y]));
+    expect(cleaned.atoms.map(({ x, y, ...atom }) => atom)).toEqual(original.atoms.map(({ x, y, ...atom }) => atom));
+    expect(cleaned.bonds).toEqual(original.bonds);
+    expect(canUndo()).toBe("true");
+    await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "edit.undo" } })));
+    expect(current()).toEqual(before);
+    expect(canUndo()).toBe("false");
+  });
+
+  it("keeps an unreadable wedge-marked molecule with the existing refusal", async () => {
+    const document = createEmptyDocument();
+    const drawn = placedByElement(molecule(document, "F[C@](Cl)(Br)I", 220), "center", CLEANABLE_CENTER, "C", { Cl: "wedge" });
+    drawn.bonds.find(bond => !bond.display)!.order = "unknown";
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+    await render(document);
+    const before = structuredClone(current());
+
+    await cleanUp();
+
+    expect(status()).toBe(`Clean Up skipped the 5-atom structure: ${queryUnchecked(drawn)}.`);
+    expect(current()).toEqual(before);
+    expect(canUndo()).toBe("false");
+  });
+
+  it("refuses chemistry changes during final normalization of an unreadable layout", async () => {
+    const document = createEmptyDocument();
+    const drawn = molecule(document, "CCCCC", 220);
+    drawn.bonds[0]!.order = "unknown";
+    drawn.atoms[0]!.x -= 40;
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+    await render(document);
+    const before = structuredClone(current());
+    const original = objects()[0]!;
+    const normalize = workflow.normalizeCommittedDocument;
+    vi.spyOn(workflow, "normalizeCommittedDocument").mockImplementation(next => {
+      const normalized = normalize(next);
+      return { ...normalized, pages: normalized.pages.map(page => ({ ...page, objects: page.objects.map(object =>
+        object.type === "molecule" && object.id === original.id ? { ...object,
+          bonds: object.bonds.map((bond, i) => i === 0 ? { ...bond, order: "single" as const } : bond) } : object) })) };
+    });
+
+    await cleanUp();
+
+    expect(status()).toContain(`it would change bond ${original.bonds[0]!.id} in the unreadable drawing`);
+    expect(current()).toEqual(before);
+    expect(canUndo()).toBe("false");
+  });
+
   it("keeps an alkene with a query bond as drawn on both the first and a repeated Clean Up", async () => {
     // A query bond makes the alkene's stereo unreadable: the export cannot write the bond, so the
     // guard cannot read the structure. Neither the Clean Up that loads the reader nor a repeated
