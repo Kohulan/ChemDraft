@@ -5207,6 +5207,8 @@ export function MainWindow({
             perceiveStereo: ocl!.perceiveStereoCentersFromMolfile
           }, stereoGuard);
         }
+        // The commit funnel also checks stereo with OpenChemLib, which may still be loading.
+        if (prepared !== currentDocument) await loadCommitStereoEngine();
         // Loading an engine can yield to editing. Never replace edits made since preparation
         // started; all accepted candidates otherwise land together in exactly one history entry.
         if (documentRef.current !== currentDocument || selectedNativeMoleculePartsRef.current !== selectedParts) {

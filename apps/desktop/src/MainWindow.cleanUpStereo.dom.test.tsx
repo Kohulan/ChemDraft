@@ -11,7 +11,8 @@ import * as ocl from "@chemdraft/ocl-adapter";
 import { generateSmiles2DMolfile } from "@chemdraft/rdkit-adapter";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { MainWindow } from "./MainWindow";
-import { cleanUpNativeMolecules2dGuarded, moleculeHasFusedRingSystem } from "./documentWorkflow";
+import { loadCommitStereoEngine, resetCommitStereoEngineForTests } from "./commitChemistryGuard";
+import * as workflow from "./documentWorkflow";
 import { cleanUpSkipStatus, loadCleanUpStereoReader, type CleanUpSkip } from "./cleanUpStereoGuard";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
 import { MemoryStorage } from "./testSupport/memoryStorage";
@@ -50,7 +51,7 @@ async function breakingMolecule(document: ChemDraftDocument): Promise<{ molecule
     const probe = createEmptyDocument();
     probe.pages[0]!.objects.push(candidate);
     const skipped: CleanUpSkip[] = [];
-    if (await cleanUpNativeMolecules2dGuarded(probe, [candidate.id], { stereoReader, skipped }) === probe && skipped.length === 1 &&
+    if (await workflow.cleanUpNativeMolecules2dGuarded(probe, [candidate.id], { stereoReader, skipped }) === probe && skipped.length === 1 &&
       skipped[0]!.reason === "changed") return { molecule: candidate, status: cleanUpSkipStatus(skipped, [candidate])! };
   }
   throw new Error("No recorded flip breaks under this depiction.");
@@ -223,7 +224,7 @@ describe("Clean Up 2D stereo guard in the window", () => {
     const substituent = pasted.bonds.find(b => b.id !== bondId && (b.fromAtomId === end!.id || b.toAtomId === end!.id))!;
     const movedId = substituent.fromAtomId === end!.id ? substituent.toAtomId : substituent.fromAtomId;
     const drawn = { ...pasted, id: "in-line", atoms: pasted.atoms.map(a => a.id === movedId ? { ...a, x: 2 * end!.x - other!.x, y: 2 * end!.y - other!.y } : a) };
-    expect(moleculeHasFusedRingSystem(drawn)).toBe(true);
+    expect(workflow.moleculeHasFusedRingSystem(drawn)).toBe(true);
     return drawn;
   }
 
@@ -391,6 +392,42 @@ describe("Clean Up 2D stereo guard in the window", () => {
     expect(objects()[0]!.atoms).not.toEqual(drawn.atoms);
     expect(canUndo()).toBe("true");
     expect(await exported(objects()[0]!)).toBe("F[C@](Cl)(Br)I");
+  }, 20_000);
+
+  it("waits for the commit stereo engine before applying a layout that preserves stereo", async () => {
+    const document = createEmptyDocument();
+    const smiles = "F[C@](Cl)(Br)I";
+    const drawn = placedByElement(molecule(document, smiles, 220), "center", CLEANABLE_CENTER, "C", { F: "hashed", Cl: "wedge" });
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+
+    resetCommitStereoEngineForTests();
+    let finishLoading!: (module: typeof ocl) => void;
+    const pending = new Promise<typeof ocl>(resolve => { finishLoading = resolve; });
+    const engine = loadCommitStereoEngine(() => pending);
+    const layout = vi.spyOn(workflow, "cleanUpNativeMolecules2dGuarded");
+    try {
+      await render(document);
+      const before = current();
+      await cleanUp();
+      await vi.waitFor(() => expect(layout).toHaveBeenCalledOnce());
+      await act(async () => {
+        expect(await layout.mock.results[0]!.value).not.toBe(before);
+      });
+      expect(status()).toBe("Cleaning up selected structure…");
+      expect(current()).toBe(before);
+      expect(canUndo()).toBe("false");
+    } finally {
+      await act(async () => {
+        finishLoading(ocl);
+        await engine;
+      });
+    }
+
+    expect(status()).toBe("Cleaned up selected structure");
+    expect(objects()[0]!.atoms).not.toEqual(drawn.atoms);
+    expect(canUndo()).toBe("true");
+    expect(await exported(objects()[0]!)).toBe(smiles);
   }, 20_000);
 
   it("5. keeps trans-cyclooctene, naming its C1=C2 double bond", async () => {

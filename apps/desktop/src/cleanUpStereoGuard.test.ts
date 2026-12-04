@@ -15,7 +15,7 @@ import { generateSmiles2DMolfile, resetRdkitForTesting, setRdkitModuleLoader } f
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { installRealRdkitModuleLoader } from "@chemdraft/rdkit-adapter/testing";
 import * as w from "./documentWorkflow";
-import { PRESERVE_CHEMISTRY, policyChemistryRefusals } from "./commitChemistryGuard";
+import { PRESERVE_CHEMISTRY, loadCommitStereoEngine, policyChemistryRefusals } from "./commitChemistryGuard";
 import {
   CLEAN_UP_STEREO_READER_UNAVAILABLE, cleanUpSkipStatus, cleanUpStereoVerdict,
   cleanUpStructureNames, loadCleanUpStereoReader, type CleanUpSkip, type CleanUpStereoReader, type CleanUpStereoReading
@@ -25,6 +25,7 @@ vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 let reader: CleanUpStereoReader;
 beforeAll(async () => {
   installRealRdkitModuleLoader();
+  expect(await loadCommitStereoEngine()).toBeDefined();
   reader = (await loadCleanUpStereoReader())!;
   expect(reader).toBeDefined();
 });
@@ -37,9 +38,13 @@ const last = (d: ChemDraftDocument) => moleculesOf(d).at(-1)!;
 const byId = (d: ChemDraftDocument, id: string) => moleculesOf(d).find(m => m.id === id)!;
 const coordinates = (m: MoleculeObject) => JSON.stringify(m.atoms.map(a => [a.id, a.x, a.y]));
 
+/** MainWindow `prepareDocumentCommit`. */
+function preparedForCommit(before: ChemDraftDocument, next: ChemDraftDocument): ChemDraftDocument {
+  return w.normalizeCommittedDocument(w.carryElectronMarksWithMovedAtoms(before, next, PRESERVE_CHEMISTRY));
+}
 /** MainWindow `prepareDocumentCommit` + `commitChemistryRefusal`. */
 function committed(before: ChemDraftDocument, next: ChemDraftDocument): ChemDraftDocument {
-  const after = w.normalizeCommittedDocument(w.carryElectronMarksWithMovedAtoms(before, next, PRESERVE_CHEMISTRY));
+  const after = preparedForCommit(before, next);
   expect(policyChemistryRefusals(PRESERVE_CHEMISTRY, { before, next, after, normalize: w.committedNormalForm, markAtoms: w.committedElectronMarkAtoms })).toEqual([]);
   return after;
 }
@@ -174,9 +179,10 @@ describe("Clean Up 2D stereo guard", () => {
       const { d, m } = await drawn(smiles);
       expect(w.moleculeHasFusedRingSystem(m), smiles).toBe(false);
       const before = await written(m);
-      // The unguarded layout really does hand back another stereoisomer for this drawing.
+      // Inspect the unguarded proposal after normalization, before the commit guard can refuse it.
       const unguarded = w.cleanUpNativeMolecules2d(d, [m.id]);
-      expect(await written(last(committed(d, unguarded))), `${smiles} breaks without the guard`).not.toBe(before);
+      const proposal = preparedForCommit(d, unguarded);
+      expect(await written(last(proposal)), `${smiles} breaks without the guard`).not.toBe(before);
 
       const { document, skipped } = await guardedCleanUp(d, [m.id]);
       expect(skipped, smiles).toEqual([{ objectId: m.id, reason: "changed", detail: expect.stringMatching(/^it would (invert the stereocenter at|reverse the E\/Z geometry of its) /) }]);
