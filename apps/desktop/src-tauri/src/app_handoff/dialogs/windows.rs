@@ -2,6 +2,7 @@ use super::{
     windows_template::{template, WARNING_ICON},
     Answer, NativePrompt,
 };
+use crate::app_handoff::dialog_foreground;
 use std::{
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
@@ -25,6 +26,7 @@ use windows_sys::Win32::{
 // DialogBox disables the owner until it returns. Serialize our boxes so one cannot re-enable
 // the document while another still needs it disabled. Only dialog workers take this lock.
 static MODAL: Mutex<()> = Mutex::new(());
+const ACTIVATE_DIALOG: u32 = WM_APP + 1;
 
 pub(super) fn show(
     window: &WebviewWindow,
@@ -77,6 +79,7 @@ fn show_modal(
     // the template and dialog state through WM_NCDESTROY.
     let result = unsafe {
         SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
+        dialog_foreground::activate_owner(parent);
         DialogBoxIndirectParamW(
             GetModuleHandleW(null()),
             template.as_ptr().cast(),
@@ -131,8 +134,22 @@ unsafe extern "system" fn dialog_proc(
             } else {
                 set_warning_icon(hwnd, unsafe { GetDpiForWindow(hwnd) });
                 unsafe { SetFocus(GetDlgItem(hwnd, IDCANCEL)) };
+                // Focus the dialog after DialogBox has made it visible.
+                unsafe { PostMessageW(hwnd, ACTIVATE_DIALOG, 0, 0) };
             }
             0 // The dialog procedure chose the initial focus.
+        }
+        ACTIVATE_DIALOG => {
+            let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            if data != 0
+                && !owner.is_null()
+                && !*unsafe { &*(data as *const Dialog) }.invalidated.borrow()
+                && !dialog_foreground::try_activate(hwnd)
+            {
+                dialog_foreground::flash_owner(owner);
+            }
+            1
         }
         WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => {
             let id = (wparam & 0xffff) as i32;

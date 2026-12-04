@@ -91,6 +91,7 @@ async fn platform_pick(
     let picker = Arc::new(Mutex::new(PickerWindow::default()));
     let presented = picker.clone();
     let owner = window.clone();
+    let setup_picker = setup.is_some();
     window
         .run_on_main_thread(move || {
             let (Some(main), Ok(raw_owner)) = (MainThreadMarker::new(), owner.ns_window()) else {
@@ -140,7 +141,13 @@ async fn platform_pick(
                     let _ = answer.send(result);
                 }
             });
+            if setup_picker {
+                super::dialog_foreground::activate_owner(main, owner);
+            }
             panel.beginSheetModalForWindow_completionHandler(owner, &completed);
+            if setup_picker {
+                super::dialog_foreground::order_sheet_front(owner, &panel);
+            }
         })
         .map_err(|error| error.to_string())?;
     wait_for_pick(rx, setup, || {

@@ -27,6 +27,58 @@ fn workspace_pipeline() -> Pipeline {
 }
 
 #[test]
+fn native_build_summary_describes_automatic_opening_and_candidate_outputs() {
+    let temp = pipeline();
+    let workspace = workspace_pipeline();
+    for (pipeline, batch, open_output, notice) in [
+        (
+            &temp,
+            false,
+            true,
+            " The result opens in Crystal Builder when the build finishes.",
+        ),
+        (
+            &workspace,
+            false,
+            true,
+            " The result opens in Crystal Builder when the build finishes.",
+        ),
+        (
+            &workspace,
+            false,
+            false,
+            " The result is saved in the Crystal Builder workspace.",
+        ),
+        (
+            &temp,
+            true,
+            false,
+            " The plugin can choose a result to open after the build.",
+        ),
+        (
+            &workspace,
+            true,
+            false,
+            " The plugin can open a result from the Crystal Builder workspace after the build.",
+        ),
+        (&temp, false, false, ""),
+    ] {
+        let prompt = dialogs::NativePrompt::build(
+            "Crystal Builder",
+            Path::new("Crystal Builder.app"),
+            "Plugin",
+            1,
+            BuildOutput::for_request(pipeline, batch, open_output),
+            String::new(),
+        );
+        assert_eq!(
+            prompt.message,
+            format!("Plugin wants to use Crystal Builder (Crystal Builder.app) to build 1 candidate from the supplied inputs.{notice}")
+        );
+    }
+}
+
+#[test]
 fn workspace_placeholder_renders_a_single_argument_and_workspace_survives_cache_cleanup() {
     let dir = TestDir::new();
     let app_data = dir.0.join("Application Data");

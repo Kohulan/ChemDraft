@@ -1,4 +1,5 @@
 use super::{Answer, NativePrompt};
+use crate::app_handoff::dialog_foreground;
 use block2::RcBlock;
 use objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -60,7 +61,9 @@ pub(super) fn show(
                     let _ = answer.send(Ok(response == NSAlertFirstButtonReturn));
                 }
             });
+            dialog_foreground::activate_owner(main, owner);
             alert.beginSheetModalForWindow_completionHandler(owner, Some(&completed));
+            dialog_foreground::order_sheet_front(owner, &sheet);
         })
         .map_err(|error| error.to_string())?;
     let window = window.clone();

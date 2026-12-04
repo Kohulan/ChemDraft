@@ -194,12 +194,12 @@ fn candidate_confirmation_keeps_every_choice_in_details() {
         app,
         "Crystal Builder Plugin",
         candidates.len(),
-        " You can choose a result to open after the build.",
+        BuildOutput::for_request(&pipeline, true, false),
         details,
     );
     let commands = pipeline.describe(Platform::Mac).unwrap();
     let developer_note = "\n\nHand-installed on this development build.";
-    prompt.add_disclosure(app, PLUGIN, &commands, developer_note, false);
+    prompt.add_disclosure(app, PLUGIN, &commands, developer_note, false, false);
     assert_eq!(prompt.title, "Build in Crystal Builder?");
     assert_eq!(prompt.allow, "Build");
     assert!(prompt
@@ -326,6 +326,49 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
     state.end_assistant_request("request-one");
     assert!(proof.assert_used().is_err());
     assert!(authorize_call(&state, assistant_call(&invocation), now).is_err());
+}
+
+#[test]
+fn each_assistant_build_needs_a_native_answer_even_with_a_stored_grant() {
+    let dir = TestDir::new();
+    let store = Store::new(&dir.0);
+    let (_, grant) = allow_send_and_build(&store);
+    let pipeline = pipeline();
+    let state = State::default();
+    let now = Instant::now();
+    let build = build("small");
+    for id in ["one", "two"] {
+        let invocation = state
+            .arm_assistant(
+                PLUGIN,
+                &format!("request-{id}"),
+                &format!("build_framework-invocation-{id}"),
+                now,
+                Duration::from_secs(600),
+                || false,
+            )
+            .unwrap();
+        let request = json!({
+            "invocation": invocation,
+            "method": "runCompanion",
+            "request": {"appId": APP_ID, "pipeline": pipeline.id, "combination": "small",
+                "input": {"extension": "xyz", "text": XYZ}, "openOutput": true}
+        });
+        let proof = authorize_call(&state, request, now)
+            .unwrap()
+            .submission
+            .unwrap();
+        assert!(store.with_grant(&grant, |_| ()).unwrap().is_some());
+        proof.bind_consent(grant.consent_id()).unwrap();
+        proof.bind_build(&build).unwrap();
+        proof.show_box().unwrap();
+        assert!(proof
+            .launch_build(&build, || panic!("unapproved build launched"))
+            .is_err());
+        proof.approve_assistant().unwrap();
+        assert!(proof.launch_build(&build, || ()).is_ok());
+        state.finish_assistant(&invocation);
+    }
 }
 
 #[test]
