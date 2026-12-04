@@ -238,6 +238,9 @@ async function openFromPluginsMenu(origin: string): Promise<void> {
   expect(overlay().querySelector("select")).toBeNull();
   expect(overlay().querySelectorAll("textarea")).toHaveLength(1);
   expect(overlay().querySelector(".plugin-canvas-overlay-content")!.textContent).toContain("Setup — choose a mode");
+  expect(button("Finish setup").closest(".plugin-canvas-overlay-primary-actions")).not.toBeNull();
+  expect(button("Check again").closest(".plugin-canvas-overlay-content")).not.toBeNull();
+  expect(overlay().querySelector(".plugin-canvas-overlay-transcript")).toBeNull();
   expect(native.invoke).toHaveBeenCalledWith("external_tool_status", expect.objectContaining({ tool: "codex" }));
 }
 
@@ -287,7 +290,7 @@ function expectSetupRefusal(): void {
   const message = "Finish Setup above before sending a request.";
   expect(status().textContent).toContain(message);
   // Refusal belongs in the one status line, without a duplicate transcript notice.
-  expect(overlay().querySelector('[role="log"]')!.textContent).not.toContain(message);
+  expect(overlay().querySelector('[role="log"]')).toBeNull();
   expect(overlay().querySelector('[data-role="assistant"]')).toBeNull();
   expectNothingRan();
 }
@@ -337,7 +340,8 @@ describe.each(["tauri://localhost", "http://tauri.localhost"])("Overlay chat (%s
     await act(async () => button("Send").click());
     expect(native.workerSettlements).toHaveLength(settlements);
     expectNothingRan();
-    expect(overlay().textContent).toContain("Wait for the current request to finish, or press Stop.");
+    expect(overlay().textContent).toContain("This prompt is unavailable.");
+    expect(overlay().querySelector(".plugin-canvas-overlay-header .plugin-report-action")).toBeNull();
     expect(textarea.disabled).toBe(false);
     expect(textarea.value).toBe(prompt);
     await act(async () => api.setContent({ overlayId, sections: [] }));
@@ -376,13 +380,14 @@ describe.each(["tauri://localhost", "http://tauri.localhost"])("Overlay chat (%s
     expectNothingRan();
   });
 
-  it("refuses a second request while the plugin command is pending and keeps the next draft", async () => {
+  it.each(["finishes", "stops"])("keeps the next draft while the request %s and offers Stop without a plugin action", async outcome => {
     await openFromPluginsMenu(origin); await finishLocalSetup();
     const original = native.invoke.getMockImplementation()!;
     let finish!: () => void;
     const running = new Promise<void>(resolve => { finish = resolve; });
+    let pending = true;
     native.invoke.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
-      if (name === "external_tool_run_poll") await running;
+      if (name === "external_tool_run_poll" && pending) await running;
       return original(name, args);
     });
     const textarea = overlay().querySelector("textarea")!;
@@ -399,14 +404,30 @@ describe.each(["tauri://localhost", "http://tauri.localhost"])("Overlay chat (%s
     await type("Draw ethanol");
     await act(async () => enter());
     expect(overlay().textContent).toContain("Wait for the current request to finish, or press Stop.");
+    const stop = button("Stop");
+    expect(stop.closest(".plugin-canvas-overlay-header")).not.toBeNull();
     await act(async () => button("Send").click());
     expect(textarea.value).toBe("Draw ethanol");
-    await act(async () => {
-      finish();
-      await vi.waitFor(() => expect(overlay().querySelector('[data-role="assistant"]')).not.toBeNull());
-    });
+    if (outcome === "stops") {
+      await act(async () => stop.click());
+      expect(native.invoke).toHaveBeenCalledWith("external_tool_run_cancel", { runId: "run-test" });
+      expect(overlay().querySelector('[role="alert"]')).toBeNull();
+      expect(status().textContent).toBe("Request stopped.");
+    } else {
+      await act(async () => {
+        finish();
+        await vi.waitFor(() => expect(overlay().querySelector('[data-role="assistant"]')).not.toBeNull());
+      });
+    }
+    expect(stop.isConnected).toBe(false);
     expect(native.invoke.mock.calls.filter(([name]) => name === "external_tool_run_start")).toHaveLength(1);
     expect(textarea.value).toBe("Draw ethanol");
+    pending = false;
+    finish();
+    if (outcome === "stops") {
+      await command(() => enter());
+      expect(native.invoke.mock.calls.filter(([name]) => name === "external_tool_run_start")).toHaveLength(2);
+    }
   });
 
   it("uses the mode chosen in Setup when the owner's next action is typing and pressing Enter", async () => {
@@ -429,7 +450,7 @@ describe.each(["tauri://localhost", "http://tauri.localhost"])("Overlay chat (%s
     await submit(prompt);
     expectToolReply();
     await command(() => button("New conversation").click());
-    expect(overlay().querySelector('[role="log"]')!.textContent).toBe("");
+    expect(overlay().querySelector('[role="log"]')).toBeNull();
     expect(status().textContent).toBe("Local ready");
     expectLocalChoice();
     expect(native.invoke.mock.calls.filter(([command]) => command === "external_tool_run_start")).toHaveLength(1);

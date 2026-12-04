@@ -4,7 +4,6 @@ import type { ChemDraftDocument } from "@chemdraft/chem-core";
 import { boundedHandoffText } from "@chemdraft/plugin-api";
 import type {
   AppliedPatchReceipt,
-  PluginCommandInput,
   PluginImageSource,
   PluginManifest,
   PluginSelectionSnapshot,
@@ -150,7 +149,7 @@ export interface PluginRuntimeView {
   diagnostics: readonly PluginDiagnostic[];
   isPluginCommand: (commandId: string) => boolean;
   /** `selectionWarnings` collects the selection warnings of this invocation alone. */
-  invokePluginCommand: (commandId: string, options?: { selectionWarnings?: string[]; input?: PluginCommandInput }) => Promise<unknown>;
+  invokePluginCommand: DesktopPluginRuntime["invokeCommand"];
   closePanel: () => void;
   submitTextPrompt: (id: number, value: string) => void;
   cancelTextPrompt: (id: number) => void;
@@ -605,8 +604,7 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
     [runtime]
   );
   const invokePluginCommand = useCallback(
-    (commandId: string, options?: { selectionWarnings?: string[]; input?: PluginCommandInput }): Promise<unknown> =>
-      runtime.invokeCommand(commandId, options),
+    (...args: Parameters<DesktopPluginRuntime["invokeCommand"]>) => runtime.invokeCommand(...args),
     [runtime]
   );
   const closePanel = useCallback(() => runtime.panels.closePanel(), [runtime]);

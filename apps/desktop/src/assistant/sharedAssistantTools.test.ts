@@ -120,6 +120,92 @@ function worker(manifest: PluginManifest, handler: PluginAssistantToolHandler) {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("shared assistant tools", () => {
+  it("refuses unconfigured and mid-setup calls before arming, then allows the same session after setup", async () => {
+    const arming = { armAssistantToolHandoff: vi.fn(async () => {}), disarmAssistantToolHandoff: vi.fn(async () => {}) };
+    const s = setup(arming);
+    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.31", entry: "worker.js", setup: true,
+      permissions: [SharedAssistantToolPermission, "apps.handoff", "native.execute"],
+      contributes: { assistantTools: [tool("build_framework", 600)] } });
+    let finishSetup!: () => void;
+    const pendingSetup = new Promise<void>(resolve => { finishSetup = resolve; });
+    const handler = vi.fn(async () => result);
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: () => pendingSetup, onAssistantToolCall: handler };
+    try {
+      s.host.registerPlugin(manifest, options);
+      const { sessionId } = await s.open();
+      expect(await s.call(sessionId, "build_framework").response()).toMatchObject({
+        result: { isError: true, content: [{ text: "Crystal Builder needs setup. Finish setup in Plugins and try again." }] }
+      });
+      const settingUp = s.host.runPluginSetup(manifest, options);
+      expect(await s.call(sessionId, "build_framework").response()).toMatchObject({
+        result: { isError: true, content: [{ text: "Crystal Builder is still being set up. Finish setup in Plugins and try again." }] }
+      });
+      expect(arming.armAssistantToolHandoff).not.toHaveBeenCalled();
+      expect(handler).not.toHaveBeenCalled();
+      finishSetup();
+      await settingUp;
+      expect(await s.call(sessionId, "build_framework").response()).toEqual({ result });
+      expect(arming.armAssistantToolHandoff).toHaveBeenCalledOnce();
+      expect(handler).toHaveBeenCalledOnce();
+    } finally { finishSetup(); s.finish(); }
+  });
+
+  it("releases the call slot and disarms when cancellation arrives before native arming answers", async () => {
+    const arming = {
+      armAssistantToolHandoff: vi.fn(() => new Promise<void>(() => {})),
+      disarmAssistantToolHandoff: vi.fn(() => new Promise<void>(() => {}))
+    };
+    const s = setup(arming);
+    const handler = vi.fn(async () => result);
+    try {
+      register(s.host, crystalBuilder, [tool("build_framework")], () => ({
+        execution: "worker", onAssistantToolCall: handler
+      }), ["apps.handoff", "native.execute"]);
+      const { sessionId } = await s.open();
+      for (let i = 0; i < 5; i++) {
+        const pending = s.call(sessionId, "build_framework");
+        s.cancel(sessionId, pending.requestId);
+        expect(await pending.response()).toMatchObject({ result: {
+          isError: true, content: [{ text: expect.stringMatching(/abort|cancel/i) }]
+        } });
+      }
+      expect(arming.armAssistantToolHandoff).toHaveBeenCalledTimes(5);
+      expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledTimes(5);
+      expect(handler).not.toHaveBeenCalled();
+    } finally { s.finish(); }
+  });
+
+  it("rechecks setup after arming and returns the refusal even if native cleanup stalls", async () => {
+    let armed!: () => void;
+    const arming = {
+      armAssistantToolHandoff: vi.fn(() => new Promise<void>(resolve => { armed = resolve; })),
+      disarmAssistantToolHandoff: vi.fn(() => new Promise<void>(() => {}))
+    };
+    const s = setup(arming);
+    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.31", entry: "worker.js", setup: true,
+      permissions: [SharedAssistantToolPermission, "apps.handoff", "native.execute"],
+      contributes: { assistantTools: [tool("build_framework")] } });
+    const handler = vi.fn(async () => result);
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: async () => {}, onAssistantToolCall: handler };
+    const stopSetup = new AbortController();
+    try {
+      s.host.registerPlugin(manifest, options);
+      await s.host.runPluginSetup(manifest, options);
+      const { sessionId } = await s.open();
+      const pending = s.call(sessionId, "build_framework");
+      const resetting = s.host.runPluginSetup(manifest, { ...options, onSetup: () => new Promise<void>(() => {}) },
+        { force: true, signal: stopSetup.signal });
+      armed();
+      expect(await pending.response()).toMatchObject({
+        result: { isError: true, content: [{ text: "Crystal Builder is still being set up. Finish setup in Plugins and try again." }] }
+      });
+      expect(handler).not.toHaveBeenCalled();
+      expect(arming.disarmAssistantToolHandoff).toHaveBeenCalledOnce();
+      stopSetup.abort();
+      await resetting;
+    } finally { stopSetup.abort(); s.finish(); }
+  });
+
   it("lists eligible owners in the session and MCP catalog and refuses every colliding shared name", async () => {
     const s = setup();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

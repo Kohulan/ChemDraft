@@ -51,7 +51,7 @@ async fn platform_pick(window: &WebviewWindow, purpose: String) -> Result<Option
         Shell::{SHGetFolderPathW, CSIDL_PROGRAMS},
     };
     let owner = window.clone();
-    crate::run_on_main_thread_blocking(window, move || {
+    let pick = move || {
         let mut directory = [0u16; 260];
         let mut file = vec![0u16; 32768];
         let filter: Vec<u16> = "Applications (*.exe)\0*.exe\0\0".encode_utf16().collect();
@@ -104,7 +104,17 @@ async fn platform_pick(window: &WebviewWindow, purpose: String) -> Result<Option
             .position(|ch| *ch == 0)
             .ok_or("The app picker returned an invalid path.")?;
         Ok(Some(PathBuf::from(OsString::from_wide(&file[..end]))))
-    })?
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            if !tx.is_closed() {
+                let _ = tx.send(pick());
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    rx.await
+        .map_err(|_| "The app picker closed unexpectedly.")?
 }
 
 #[cfg(any(target_os = "macos", windows))]

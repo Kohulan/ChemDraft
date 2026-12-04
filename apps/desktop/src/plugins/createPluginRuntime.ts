@@ -71,7 +71,7 @@ import { preparePluginStructureRecognition, type RecognitionStructureValidator }
 import { isTauriHost } from "./pluginStagingFs";
 import { appHandoffRefusal, appHandoffResultStatus, createTauriAppHandoffTransport, type AppHandoffTransportStatus } from "../appHandoff/transport";
 import { nativeAppHandoffConsents, type AppHandoffConsents } from "../appHandoff/consents";
-import { armAssistantToolHandoff, disarmAssistantToolHandoff } from "../appHandoff/assistantInvocation";
+import { armAssistantToolHandoff, disarmAssistantRequestHandoffs, disarmAssistantToolHandoff } from "../appHandoff/assistantInvocation";
 import type { InstalledPluginRecord } from "./installedPluginStore";
 import { ExternalToolsController } from "../externalTools/ExternalToolsController";
 import { TauriExternalToolsEngine, UnsupportedExternalToolsEngine, type ExternalToolsEngine } from "../externalTools/externalToolsEngine";
@@ -280,7 +280,7 @@ export interface DesktopPluginRuntime {
    * the selection meanwhile, or this one reading it after its own patch changed the document, can
    * neither add to it nor take from it.
    */
-  invokeCommand(commandId: string, options?: { selectionWarnings?: string[]; input?: PluginCommandInput }): Promise<unknown>;
+  invokeCommand(commandId: string, options?: { selectionWarnings?: string[]; input?: PluginCommandInput; signal?: AbortSignal }): Promise<unknown>;
   invokeAppHandoffMenuCommand(invocation: AppHandoffMenuInvocation, selectionWarnings?: string[], feedback?: AppHandoffMenuFeedback): Promise<unknown>;
   listCanvasOverlays(): RegisteredCanvasOverlay[];
   getCanvasOverlayStatuses(): ReadonlyMap<string, string>;
@@ -393,7 +393,8 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   const assistant = new AssistantToolsController({
     host: (): PluginHost => host,
     engine, calls, createContext,
-    handoffArming: options.assistantHandoffArming ?? (isTauriHost() ? { armAssistantToolHandoff, disarmAssistantToolHandoff } : undefined),
+    handoffArming: options.assistantHandoffArming ?? (isTauriHost()
+      ? { armAssistantToolHandoff, disarmAssistantRequestHandoffs, disarmAssistantToolHandoff } : undefined),
     getActiveTabId: () => options.getActiveDocumentTab?.().id,
     getSelectionIds: () => options.getActiveDocument()?.selection.objectIds ?? [],
     captureSelection: options.captureSelection,
@@ -441,7 +442,7 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   }) : undefined;
   class DesktopPluginHost extends PluginHost {
     override async invokeCommand<Result = unknown>(commandId: string, invokeOptions?: Parameters<PluginHost["invokeCommand"]>[1]): Promise<Result> {
-      return this.withInvocationFrame(() => super.invokeCommand<Result>(commandId, invokeOptions));
+      return this.withInvocationFrame(() => super.invokeCommand<Result>(commandId, invokeOptions), invokeOptions?.signal);
     }
 
     override async invokeAppHandoffMenuCommand<Result = unknown>(invocation: AppHandoffMenuInvocation): Promise<Result> {
@@ -916,11 +917,26 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       notify();
     },
     invokeCommand(commandId, invokeOptions = {}) {
+      const { input, signal } = invokeOptions;
+      const pluginId = host.commands.get(commandId)?.pluginId;
+      const owner = pluginId && host.getPlugin(pluginId);
+      const overlayId = owner ? owner.manifest.contributes.canvasOverlays?.find(overlay => overlay.commandId === commandId)?.id : undefined;
+      const originalContent = overlayId && canvasOverlayContents.get(overlayId);
+      const cancel = () => {
+        if (!pluginId || !overlayId || host.getPlugin(pluginId) !== owner) return;
+        externalTools.cancelAllForPlugin(pluginId);
+        if (originalContent) canvasOverlayContents.set(overlayId, originalContent);
+        else canvasOverlayContents.delete(overlayId);
+        canvasOverlayStatuses.set(overlayId, signal?.reason instanceof Error ? signal.reason.message : "Request stopped.");
+        notifyCanvasOverlayContent();
+        notifyCanvasOverlayStatus();
+      };
       armedSelectionWarnings = invokeOptions.selectionWarnings;
       try {
-        return invokeOptions.input === undefined
-          ? host.invokeCommand(commandId)
-          : host.invokeCommand(commandId, { input: invokeOptions.input });
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (!signal) return input === undefined ? host.invokeCommand(commandId) : host.invokeCommand(commandId, { input });
+        return host.invokeCommand(commandId, { input, signal }).finally(() => signal.removeEventListener("abort", cancel));
       } finally {
         // Unclaimed when the command is not a plugin's or failed before its context was built.
         armedSelectionWarnings = undefined;

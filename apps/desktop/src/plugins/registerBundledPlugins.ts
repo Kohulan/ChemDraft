@@ -9,7 +9,7 @@ import {
   type PluginToolHandler,
   type PluginWorkerHandle
 } from "@chemdraft/plugin-api";
-import type { RegisterPluginOptions } from "@chemdraft/plugin-host";
+import { pluginCommandSignal, type RegisterPluginOptions } from "@chemdraft/plugin-host";
 import type { ShortcutPlatform } from "@chemdraft/shortcut-engine";
 
 import { detectDesktopShortcutPlatform } from "../keyboardShortcuts";
@@ -102,7 +102,7 @@ export function createWorkerRoutedOptions(manifest: PluginManifest, bridge: Plug
   const sharesAssistantTools = readSharedAssistantTools(manifest).length > 0;
   const commandHandlers: Record<string, PluginCommandHandler> = {};
   for (const command of manifest.contributes.commands) {
-    commandHandlers[command.id] = (context) => bridge.invokeCommand(command.id, context);
+    commandHandlers[command.id] = (context) => bridge.invokeCommand(command.id, context, pluginCommandSignal(context));
   }
   return {
     execution: "worker",

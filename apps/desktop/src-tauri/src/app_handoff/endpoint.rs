@@ -46,6 +46,7 @@ pub(super) const REBUILD_EXPIRED: &str =
 const STOPPED: &str =
     "ChemDraft stopped the companion build because the menu command that started it ended or was replaced, or its document window closed or reloaded.";
 const RETRY_TIMEOUT: &str = "The companion attempts reached their 1200-second total time limit.";
+const SETUP_PICKER_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -383,6 +384,12 @@ pub(crate) async fn app_handoff_call(
             call.setup,
             |id| Plugin::read(app, id),
             |platform, purpose| async move {
+                if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+                    return Err(
+                        "Open the ChemDraft document window, then run setup again in Plugins."
+                            .into(),
+                    );
+                }
                 picker::pick(window, platform, purpose)
                     .await?
                     .map(|path| {
@@ -475,7 +482,11 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
             };
             let chosen = async {
                 read_current()?;
-                pick(platform, request.purpose).await
+                tokio::time::timeout(SETUP_PICKER_TIMEOUT, pick(platform, request.purpose))
+                    .await
+                    .map_err(|_| {
+                        "The app picker timed out. In Plugins, run setup again.".to_owned()
+                    })?
             }
             .await;
             wire::encode(state.setups.finish_choice(&invocation, &token, || {

@@ -34,6 +34,8 @@ import {
   type PluginSetupHandler, type PluginSetupResult, type PluginSetupStore
 } from "./pluginSetup";
 export type { PluginSetupAppChooser, PluginSetupAppChooserFactory, PluginSetupReceipt, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
+import { untilAborted } from "./abort";
+export { untilAborted } from "./abort";
 import {
   appHandoffProvenanceError, type AppHandoffMenuInvocation, type AssistantAppHandoffInvocation, type PluginAppHandoffMethod, type PluginAppHandoffProvenanceProvider,
   type PluginAppHandoffTransport
@@ -760,6 +762,7 @@ export interface CommandInvocationContext {
   permissions?: ReadonlySet<PluginPermission>;
   /** Host-supplied selection captured at Send, instead of reading the live selection. */
   writeSelection?: HostWriteSelection;
+  signal?: AbortSignal;
 }
 
 /** A Send-time selection override. `pageId` is the page the ids were selected on; without it, an id
@@ -1172,6 +1175,12 @@ export interface PluginHostOptions {
 /** The worker bridge checks the exact context created by the host for this request tool call. */
 const toolRequests = new WeakMap<PluginCommandContext, string>();
 const sharedToolHandoffs = new WeakSet<PluginCommandContext>();
+const cancellableCommands = new WeakMap<PluginCommandContext, AbortSignal>();
+
+/** Host-only signal for cancelling a worker command. It is not part of the worker context. */
+export function pluginCommandSignal(context: PluginCommandContext): AbortSignal | undefined {
+  return cancellableCommands.get(context);
+}
 
 /** Worker relay hint. The native token stays in the host's capability closure. */
 export function isSharedAssistantHandoffContext(context: PluginCommandContext): boolean {
@@ -1456,7 +1465,7 @@ export class PluginHost {
 
   async invokeCommand<Result = unknown>(
     commandId: string,
-    options: { writeSelection?: HostWriteSelection; input?: PluginCommandInput } = {}
+    options: { writeSelection?: HostWriteSelection; input?: PluginCommandInput; signal?: AbortSignal } = {}
   ): Promise<Result> {
     const definition = this.commands.get(commandId);
     if (!definition) {
@@ -1469,12 +1478,14 @@ export class PluginHost {
     }
 
     const plugin = this.requireRegisteredPlugin(definition.pluginId);
-    return await this.commands.invoke<Result>(commandId, {
+    const run = () => this.commands.invoke<Result>(commandId, {
       pluginId: definition.pluginId,
       permissions: plugin.permissions,
       input,
-      writeSelection: options.writeSelection
+      writeSelection: options.writeSelection,
+      signal: options.signal
     });
+    return options.signal ? untilAborted(options.signal, run) : run();
   }
 
   /** The native receiver has authenticated this invocation before dispatch. */
@@ -1590,6 +1601,12 @@ export class PluginHost {
     return !!this.toolAndDocumentHandlers.get(pluginId)?.onAssistantToolCall;
   }
 
+  /** Check before external preparation as well as at dispatch. Setup may start between them. */
+  assertPluginToolReady(pluginId: string): void {
+    const refusal = this.setup.toolRefusal(this.requireRegisteredPlugin(pluginId).manifest);
+    if (refusal) throw new RequestWriteError("busy", refusal);
+  }
+
   getToolHandler(pluginId: string): PluginToolHandler | undefined {
     return this.toolAndDocumentHandlers.get(pluginId)?.onToolCall;
   }
@@ -1613,6 +1630,7 @@ export class PluginHost {
     if (!handler) throw new PluginHostError("This plugin registered no assistant tool handler.");
     const token = Symbol(call.name);
     const documentKey = this.getActiveDocumentKey?.();
+    this.assertPluginToolReady(pluginId);
     const finishUse = this.setup.beginUse(pluginId);
     this.#activeCommandInvocations.set(token, {
       pluginId, commandId: call.name, commandTitle: call.name, documentKey,
@@ -1647,6 +1665,7 @@ export class PluginHost {
     if (!handler) throw new PluginHostError("This plugin registered no assistant tool handler.");
     signal.throwIfAborted();
     binding.check();
+    this.assertPluginToolReady(pluginId);
     const token = Symbol(call.name);
     if (PluginAppHandoffPermissions.every(permission => permissions.includes(permission)) && !handoffInvocationId) {
       throw new PluginHostError("Shared assistant tool app handoff was not armed.");
@@ -1683,9 +1702,11 @@ export class PluginHost {
     if (request.owner !== owner || call.requestId !== requestId) {
       throw new RequestWriteError("permission", "The tool call is not bound to the initiating invocation.");
     }
+    signal.throwIfAborted();
+    const refusal = this.setup.toolRefusal(this.requireRegisteredPlugin(pluginId).manifest);
+    if (refusal) return pluginRequestFailure("busy", refusal);
     const handler = execution?.handler ?? this.getToolHandler(pluginId);
     if (!handler) throw new RequestWriteError("missingHandler", "This plugin registered no tool handler.");
-    signal.throwIfAborted();
     const token = Symbol(call.name);
     const invocation: ActiveCommandInvocation = {
       pluginId, commandId: call.name, commandTitle: call.name, tool: true, readOnly, requestId, execution,
@@ -2037,9 +2058,11 @@ export class PluginHost {
         }
       }
       const fn = this.assistant[method] as unknown as (plugin: { id: string; name: string }, ...args: Parameters<PluginAssistantAPI[K]>) => ReturnType<PluginAssistantAPI[K]>;
-      // Legacy-only plugins retain their independent request lifetime.
-      const requestOwner = method === "beginRequest" && requestTools && contextInvocation
-        ? contextInvocation.writeStop.signal : undefined;
+      // Legacy requests can outlive the command that started them. An explicit host Stop still
+      // cancels a legacy request created by that command.
+      const requestOwner = method === "beginRequest" && contextInvocation
+        ? requestTools ? contextInvocation.writeStop.signal : contextInvocation.cancelSignal
+        : undefined;
       return fn.call(this.assistant, { id: pluginId, name: plugin.manifest.name, ...(requestOwner && { requestOwner }) }, ...args);
     };
     const assistant: PluginAssistantAPI | undefined = AssistantCapabilityPermissions.every(p => this.hasPermission(pluginId, p)) ? {
@@ -3040,6 +3063,7 @@ export class PluginHost {
             enabled: command.enabled && Boolean(handler)
           },
           (invocationContext) => this.withPluginUse(manifest.id, async () => {
+            invocationContext.signal?.throwIfAborted();
             if (!handler) {
               throw new CommandRegistryError(`Command "${command.id}" has no registered handler.`);
             }
@@ -3069,6 +3093,7 @@ export class PluginHost {
             const overrideIds = override?.objectIds.slice();
             const readDocument = sendDocument ?? this.getActiveDocument?.();
             const document = readDocument && "then" in readDocument ? await readDocument : readDocument;
+            invocationContext.signal?.throwIfAborted();
             if (registration && this.plugins.get(manifest.id) !== registration) {
               throw new PluginHostError("The app handoff plugin changed before its command could start.");
             }
@@ -3109,6 +3134,7 @@ export class PluginHost {
               explicitWriteScope: override && pins.pages,
               sendPins,
               ordinaryStop,
+              cancelSignal: invocationContext.signal,
               writeScope: new Set(selectedIds),
               writeScopePages: pins.pages,
               repeatUnitCleanup: beginScopedRepeatUnitCleanup(document),
@@ -3116,14 +3142,18 @@ export class PluginHost {
               writeStop: new AbortController(),
               recognizedImages: []
             });
+            const cancel = () => this.finishCommandInvocation(invocationToken);
+            invocationContext.signal?.addEventListener("abort", cancel, { once: true });
             try {
               const pending = createContext(manifest.id, invocationToken, input);
               const context = "then" in pending ? await pending : pending;
               if (!this.#activeCommandInvocations.has(invocationToken)) {
                 throw new PluginHostError("The plugin invocation ended before it could start.");
               }
+              if (invocationContext.signal) cancellableCommands.set(context, this.#activeCommandInvocations.get(invocationToken)!.writeStop.signal);
               return await handler(context);
             } finally {
+              invocationContext.signal?.removeEventListener("abort", cancel);
               this.finishCommandInvocation(invocationToken);
             }
           })
@@ -3749,6 +3779,7 @@ interface ActiveCommandInvocation {
   /** Host-only pins of `sendSelection`, captured from the same Send snapshot. */
   sendPins?: PluginWriteScopePages;
   ordinaryStop?: AbortController;
+  cancelSignal?: AbortSignal;
   /** Reports each successful write with the pins of the objects it inserted (see insertionPins). */
   onAppliedPatch?: (receipt: AppliedPatchReceipt, insertions: ReadonlyMap<string, PagePin>) => void;
   /** Granted ids. With `writeScopePages`, an id grants only the object its pin names. */
