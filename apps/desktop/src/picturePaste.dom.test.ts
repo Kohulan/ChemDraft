@@ -150,18 +150,19 @@ describe("picture paste and canvas", { timeout: 30_000 }, () => {
           window.dispatchEvent(event);
           expect(event.defaultPrevented).toBe(true);
         });
-        await waitForPaste(() => expect(snapshot().pages[0]!.objects).toHaveLength(1));
       }
-      const objects = snapshot().pages[0]!.objects;
-      expect(objects).toHaveLength(1);
-      expect(objects[0]).toMatchObject({ type: "table", rows: [
-        { cells: [{ text: "Material" }, { text: "MW (g/mol)" }, { text: "Density (g/mL)" }] },
-        { cells: [{ text: "allyl alcohol" }, { text: "58.08" }, { text: "0.854" }] },
-        { cells: [{ text: "Ti(OiPr)4" }, { text: "284.22" }, { text: "0.96" }] },
-        { cells: [{ text: "TBHPa" }, { text: "90.12" }, { text: "—" }] }
-      ] });
-      expect(snapshot().selection.objectIds).toEqual([objects[0]!.id]);
-      expect(container.querySelector('[role="status"]')?.textContent).toContain("Pasted table");
+      await waitForPaste(() => {
+        const objects = snapshot().pages[0]!.objects;
+        expect(objects).toHaveLength(1);
+        expect(objects[0]).toMatchObject({ type: "table", rows: [
+          { cells: [{ text: "Material" }, { text: "MW (g/mol)" }, { text: "Density (g/mL)" }] },
+          { cells: [{ text: "allyl alcohol" }, { text: "58.08" }, { text: "0.854" }] },
+          { cells: [{ text: "Ti(OiPr)4" }, { text: "284.22" }, { text: "0.96" }] },
+          { cells: [{ text: "TBHPa" }, { text: "90.12" }, { text: "—" }] }
+        ] });
+        expect(snapshot().selection.objectIds).toEqual([objects[0]!.id]);
+        expect(container.querySelector('[role="status"]')?.textContent).toContain("Pasted table");
+      });
       await command("edit.undo");
       expect(snapshot().pages[0]!.objects).toHaveLength(0);
       expect(canUndo()).toBe(false);
