@@ -608,12 +608,13 @@ pub(super) fn companion_open_command(
     app: &Path,
     executable: &Path,
     file: &Path,
+    workspace_output: bool,
     running: impl FnOnce() -> bool,
 ) -> (PathBuf, Vec<OsString>) {
-    let route = if running() {
-        OpenRoute::Document
-    } else {
+    let route = if platform == Platform::Mac && workspace_output && !running() {
         OpenRoute::StartupArgument
+    } else {
+        OpenRoute::Document
     };
     open_command(platform, app, executable, file, route)
 }

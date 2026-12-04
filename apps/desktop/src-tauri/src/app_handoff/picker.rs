@@ -2,17 +2,27 @@ use super::{command_line::Platform, identity};
 use std::path::PathBuf;
 #[cfg(any(target_os = "macos", windows, test))]
 use std::time::Duration;
+use std::time::Instant;
 use tauri::WebviewWindow;
 use tokio::sync::oneshot;
 
-#[cfg(any(target_os = "macos", windows))]
-const SETUP_PICKER_TIMEOUT: Duration = Duration::from_secs(240);
-type Picked = Result<Option<PathBuf>, String>;
+#[cfg(windows)]
+#[path = "picker/windows.rs"]
+mod windows_picker;
+#[cfg(windows)]
+use windows_picker::platform_pick;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
+const SETUP_PICKER_TIMEOUT: Duration = Duration::from_secs(240);
+#[cfg(any(target_os = "macos", windows, test))]
+const DISMISS_GRACE: Duration = Duration::from_secs(2);
+type Picked = Result<Option<PathBuf>, String>;
+pub(super) type SetupLifetime = (oneshot::Receiver<()>, Instant);
+
+#[cfg(target_os = "macos")]
 type Answer = oneshot::Sender<Picked>;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct PickerWindow {
     handle: Option<usize>,
@@ -23,9 +33,9 @@ pub(super) async fn pick(
     window: &WebviewWindow,
     platform: Platform,
     purpose: String,
-    cancelled: Option<oneshot::Receiver<()>>,
+    setup: Option<SetupLifetime>,
 ) -> Picked {
-    let picked = platform_pick(window, purpose, cancelled).await?;
+    let picked = platform_pick(window, purpose, setup).await?;
     if picked
         .as_ref()
         .is_some_and(|path| !identity::valid_pick(platform, path))
@@ -41,21 +51,20 @@ pub(super) async fn pick(
 #[cfg(any(target_os = "macos", windows, test))]
 pub(super) async fn wait_for_pick(
     mut answer: oneshot::Receiver<Picked>,
-    cancelled: Option<oneshot::Receiver<()>>,
-    timeout: Duration,
+    setup: Option<SetupLifetime>,
     dismiss: impl FnOnce(),
 ) -> Picked {
-    if let Some(mut cancelled) = cancelled {
+    if let Some((mut cancelled, deadline)) = setup {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let error = tokio::select! {
             biased;
             _ = &mut cancelled => "This app chooser does not belong to an active plugin setup.",
-            _ = tokio::time::sleep(timeout) => "The app picker timed out. In Plugins, run setup again.",
+            _ = tokio::time::sleep(remaining.min(SETUP_PICKER_TIMEOUT)) => "The app picker timed out. In Plugins, run setup again.",
             result = &mut answer => return result.map_err(|_| "The app picker closed unexpectedly.")?,
         };
-        // Wait for the platform to close before replying. Even if the user selected
-        // something at the deadline, the timeout branch can never return that choice to save.
+        // Give the platform time to close. A choice racing with dismissal is discarded.
         dismiss();
-        let _ = answer.await;
+        let _ = tokio::time::timeout(DISMISS_GRACE, &mut answer).await;
         return Err(error.into());
     }
     answer
@@ -67,7 +76,7 @@ pub(super) async fn wait_for_pick(
 async fn platform_pick(
     window: &WebviewWindow,
     purpose: String,
-    cancelled: Option<oneshot::Receiver<()>>,
+    setup: Option<SetupLifetime>,
 ) -> Picked {
     use block2::RcBlock;
     use objc2::{rc::Retained, MainThreadMarker};
@@ -134,7 +143,7 @@ async fn platform_pick(
             panel.beginSheetModalForWindow_completionHandler(owner, &completed);
         })
         .map_err(|error| error.to_string())?;
-    wait_for_pick(rx, cancelled, SETUP_PICKER_TIMEOUT, || {
+    wait_for_pick(rx, setup, || {
         picker.lock().unwrap().dismissed = true;
         let owner = window.clone();
         let _ = window.run_on_main_thread(move || {
@@ -156,140 +165,6 @@ async fn platform_pick(
     .await
 }
 
-#[cfg(windows)]
-async fn platform_pick(
-    window: &WebviewWindow,
-    purpose: String,
-    cancelled: Option<oneshot::Receiver<()>>,
-) -> Picked {
-    use std::{
-        ffi::OsString,
-        os::windows::ffi::OsStringExt,
-        ptr,
-        sync::{Arc, Mutex},
-    };
-    use windows_sys::Win32::UI::{
-        Controls::Dialogs::*,
-        Shell::{SHGetFolderPathW, CSIDL_PROGRAMS},
-        WindowsAndMessaging::{PostMessageW, WM_CLOSE},
-    };
-    let picker = Arc::new(Mutex::new(PickerWindow::default()));
-    let presented = picker.clone();
-    let owner = window.clone();
-    let pick = move || {
-        if presented.lock().unwrap().dismissed {
-            return Ok(None);
-        }
-        let mut directory = [0u16; 260];
-        let mut file = vec![0u16; 32768];
-        let filter: Vec<u16> = "Applications (*.exe)\0*.exe\0\0".encode_utf16().collect();
-        let title: Vec<u16> = picker_title(&purpose)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let hwnd = owner
-            .hwnd()
-            .map_err(|_| "The native app picker has no document owner.")?
-            .0;
-        // OFN_NODEREFERENCELINKS preserves the picked .lnk, which the host rejects after the picker.
-        unsafe {
-            let directory_ok = SHGetFolderPathW(
-                hwnd.cast(),
-                CSIDL_PROGRAMS as i32,
-                ptr::null_mut(),
-                0,
-                directory.as_mut_ptr(),
-            ) >= 0;
-            let mut dialog = OPENFILENAMEW {
-                lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-                hwndOwner: hwnd.cast(),
-                lpstrFilter: filter.as_ptr(),
-                lpstrFile: file.as_mut_ptr(),
-                nMaxFile: file.len() as u32,
-                lpstrInitialDir: if directory_ok {
-                    directory.as_ptr()
-                } else {
-                    ptr::null()
-                },
-                lpstrTitle: title.as_ptr(),
-                Flags: OFN_EXPLORER
-                    | OFN_FILEMUSTEXIST
-                    | OFN_PATHMUSTEXIST
-                    | OFN_NOCHANGEDIR
-                    | OFN_NODEREFERENCELINKS
-                    | OFN_ENABLEHOOK,
-                lCustData: Arc::as_ptr(&presented) as isize,
-                lpfnHook: Some(picker_hook),
-                ..Default::default()
-            };
-            if GetOpenFileNameW(&mut dialog) == 0 {
-                return if CommDlgExtendedError() == 0 {
-                    Ok(None)
-                } else {
-                    Err("The native app picker could not open.".into())
-                };
-            }
-        }
-        let end = file
-            .iter()
-            .position(|ch| *ch == 0)
-            .ok_or("The app picker returned an invalid path.")?;
-        Ok(Some(PathBuf::from(OsString::from_wide(&file[..end]))))
-    };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    window
-        .run_on_main_thread(move || {
-            if !tx.is_closed() {
-                let _ = tx.send(pick());
-            }
-        })
-        .map_err(|error| error.to_string())?;
-    wait_for_pick(rx, cancelled, SETUP_PICKER_TIMEOUT, || {
-        let mut state = picker.lock().unwrap();
-        state.dismissed = true;
-        if let Some(hwnd) = state.handle {
-            // The common dialog pumps messages while the main thread is in GetOpenFileNameW.
-            unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0) };
-        }
-    })
-    .await
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn picker_hook(
-    hook: windows_sys::Win32::Foundation::HWND,
-    message: u32,
-    _wparam: usize,
-    lparam: isize,
-) -> usize {
-    use std::sync::Mutex;
-    use windows_sys::Win32::UI::{Controls::Dialogs::OPENFILENAMEW, WindowsAndMessaging::*};
-    match message {
-        WM_INITDIALOG => {
-            // Explorer-style hooks run in a child dialog. lParam is the original
-            // OPENFILENAMEW, and lCustData stays alive until GetOpenFileNameW returns.
-            let data = unsafe { (*(lparam as *const OPENFILENAMEW)).lCustData };
-            unsafe { SetWindowLongPtrW(hook, GWLP_USERDATA, data) };
-            let picker = unsafe { &*(data as *const Mutex<PickerWindow>) };
-            let mut state = picker.lock().unwrap();
-            let dialog = unsafe { GetParent(hook) };
-            state.handle = Some(dialog as usize);
-            if state.dismissed {
-                unsafe { PostMessageW(dialog, WM_CLOSE, 0, 0) };
-            }
-        }
-        WM_DESTROY => {
-            let data = unsafe { GetWindowLongPtrW(hook, GWLP_USERDATA) };
-            if data != 0 {
-                let picker = unsafe { &*(data as *const Mutex<PickerWindow>) };
-                picker.lock().unwrap().handle = None;
-            }
-        }
-        _ => {}
-    }
-    0
-}
-
 #[cfg(any(target_os = "macos", windows))]
 fn picker_title(purpose: &str) -> String {
     if purpose.is_empty() {
@@ -303,7 +178,7 @@ fn picker_title(purpose: &str) -> String {
 async fn platform_pick(
     _window: &WebviewWindow,
     _purpose: String,
-    _cancelled: Option<oneshot::Receiver<()>>,
+    _setup: Option<SetupLifetime>,
 ) -> Picked {
     Err("The handoff app picker is available on macOS and Windows.".into())
 }
@@ -318,11 +193,32 @@ mod tests {
         let (answer, reply) = oneshot::channel();
         let choice = PathBuf::from("Chosen app");
         answer.send(Ok(Some(choice.clone()))).unwrap();
-        let picked = wait_for_pick(reply, Some(cancelled), Duration::from_secs(60), || {
-            panic!("picker dismissed after a choice");
-        })
+        let picked = wait_for_pick(
+            reply,
+            Some((cancelled, Instant::now() + Duration::from_secs(60))),
+            || {
+                panic!("picker dismissed after a choice");
+            },
+        )
         .await
         .unwrap();
         assert_eq!(picked, Some(choice));
+    }
+
+    #[tokio::test]
+    async fn a_picker_that_never_acknowledges_dismissal_still_times_out() {
+        let (_setup, cancelled) = oneshot::channel();
+        let (_answer, reply) = oneshot::channel();
+        let dismissed = std::cell::Cell::new(false);
+        let picked = tokio::time::timeout(
+            DISMISS_GRACE + Duration::from_secs(5),
+            wait_for_pick(reply, Some((cancelled, Instant::now())), || {
+                dismissed.set(true)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(dismissed.get());
+        assert!(picked.unwrap_err().contains("The app picker timed out"));
     }
 }

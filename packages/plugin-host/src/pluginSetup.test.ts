@@ -82,6 +82,37 @@ describe("PluginHost setup", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("times out the whole setup and can retry even if the chooser and its cleanup never answer", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
+    const choosing = deferred();
+    const pending = deferred();
+    const close = vi.fn(() => pending.promise);
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({
+        async chooseApp() { choosing.resolve(); await pending.promise; return { status: "cancelled" }; },
+        close
+      })
+    });
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps }) => {
+      await apps!.chooseApp({ purpose: "Choose a companion app" });
+    } };
+    host.registerPlugin(manifest, options);
+    vi.useFakeTimers();
+    try {
+      const result = host.runPluginSetup(manifest, options);
+      const timedOut = expect(result).rejects.toThrow("Plugin setup timed out. In Plugins, run setup again.");
+      await choosing.promise;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await timedOut;
+      expect(close).toHaveBeenCalledOnce();
+      await expect(host.runPluginSetup(manifest, { ...options, onSetup: () => {} })).resolves.toBe("complete");
+    } finally {
+      pending.resolve();
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["returns", "aborts"] as const)("closes a pending native chooser when setup %s", async end => {
     const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
     const choosing = deferred();
@@ -214,10 +245,10 @@ describe("PluginHost setup", () => {
     } };
     host.registerPlugin(manifest, options);
     try {
-      const timedOut = expect(host.runPluginSetup(manifest, options)).rejects.toThrow("timed out");
+      const timedOut = expect(host.runPluginSetup(manifest, options)).rejects.toThrow("The app picker timed out.");
       await vi.advanceTimersByTimeAsync(0);
       expect(chooseApp).toHaveBeenCalledOnce();
-      await vi.advanceTimersByTimeAsync(300_000);
+      await vi.advanceTimersByTimeAsync(240_000);
       expect(host.isPluginSetupRunning(id)).toBe(true);
       expect(close).not.toHaveBeenCalled();
       timeout.resolve();

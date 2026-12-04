@@ -155,6 +155,7 @@ API 0.1.29 adds an optional [bounded companion retry](#bounded-companion-retry) 
 API 0.1.30 adds [companion parameters, named inputs, candidate batches, and shared-tool handoff](#0130).
 API 0.1.31 adds [installed plugin setup](#plugin-setup).
 API 0.1.32 adds [persistent companion workspaces and JSON output selection](#companion-workspaces).
+The 0.1.32 patch adds an opt-in workspace-relative `filed` path to `openCompanionOutput`.
 API 0.1.26 adds [request-bound plugin tools](#request-bound-plugin-tools), depiction, and document-change notifications.
 API 0.1.27 adds optional machine-readable [refusal fields](#refusal-reasons-and-details), `reason` and
 `details`, beside a refused call's code and message.
@@ -184,10 +185,10 @@ it declares.
 
 | API version | Additive capability | Permission |
 | --- | --- | --- |
-| 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
-| 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
-| 0.1.32 | Companion workspaces and JSON output selection | `apps.handoff` and `native.execute` |
+| 0.1.32 | Companion workspaces, JSON output selection, and an opt-in relative `filed` path | `apps.handoff` and `native.execute` |
 | 0.1.31 | Optional installed plugin setup hook | `plugin.storage` for settings, plus `apps.handoff` and `native.execute` for the app chooser |
+| 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
+| 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
 | 0.1.28 | App handoff and companion pipelines, warnings and success status; host identity; selection connection points and atom IDs; handoff chemistry graphs, graph input to `embed3d`, and connection point writes | `apps.handoff` and `native.execute` for handoff; `selection.read` and `chemistry.compute` for handoff chemistry; `document.write` for connection point writes |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
 | 0.1.26 | Request lifecycle, pinned document reads and patches, session-local tools, chemistry and depiction, and document-change notifications | Existing permissions, listed below |
@@ -328,9 +329,11 @@ candidate builds so each result remains available until the user chooses one.
 Set `open` on the pipeline to select a file reported by a step after preflight. The named step or
 an earlier step must receive `{workspaceDir}`. The step prints one JSON object within the 1 MiB
 stdout limit. Its `jsonField` is a top-level key containing an absolute file path. The host checks
-that the file exists, resolves inside this pipeline's workspace, and matches the declared
-`extension` from the handoff allowlist. Paths through symlinks or Windows junctions are refused.
-Local paths are redacted in reports returned to the plugin.
+that the file exists, resolves inside this pipeline's workspace, matches the declared `extension`
+from the handoff allowlist, and was written during that run or candidate. Paths through symlinks or
+Windows junctions are refused. ChemDraft records the file's identity, modification time, and size
+when the named step ends, and checks them again before opening. Absolute local paths are redacted
+in reports returned to the plugin.
 
 ```json
 {
@@ -351,9 +354,17 @@ Local paths are redacted in reports returned to the plugin.
 ```
 
 For a single build, pass `openOutput: true` to open the verified result. For a batch, use
-`apps.openCompanionOutput({ candidate: index })` in the same invocation. `{outputFile:ext}` and
-`{previousOutput}` still control temporary pipeline files. Pipelines that omit `open` continue
-to select their last declared temporary output.
+`apps.openCompanionOutput({ candidate: index })` in the same invocation. In the 0.1.32 patch, pass
+`includeFiled: true` to receive `filed` on a successful workspace open, for example
+`"Filed results/framework.cif"`. The path is relative to the workspace, uses `/` on both platforms,
+and can be shown in a saved-file message. Requests without `includeFiled` keep the original result
+shape, including for plugins using earlier SDKs. Temporary outputs have no `filed` path.
+
+On macOS, a pipeline that declares `open` passes the verified file as a startup argument on cold
+launch and sends an open-document event if the app is already running. Pipelines that omit `open`
+select their last declared temporary output and use the macOS open-document event for both launches.
+On Windows, ChemDraft passes the file path directly to the verified executable.
+`{outputFile:ext}` and `{previousOutput}` control temporary pipeline files.
 
 ### 0.1.30
 
@@ -1543,8 +1554,9 @@ The setup context exposes the same per-plugin `storage` as commands when the man
 opaque app ID in setup and read it from storage in later commands and shared assistant tools. They
 can use that ID with the same native app-choice store and the usual operation consent. The macOS
 and Windows picker is owned by the document window. Await each chooser call within `onSetup`.
-The host ends the chooser grant when setup returns. A cancelled picker or a thrown error leaves
-setup incomplete and the package installed.
+The host ends the chooser grant when setup returns or reaches its five-minute deadline. Each chooser
+has at most four minutes. A cancelled picker, timeout, or thrown error leaves setup incomplete and
+the package installed.
 
 ```ts
 runPluginWorker({

@@ -237,11 +237,13 @@ describe("Assistant overlay request lifetime", () => {
     const overlayId = "overlay.assistant.chat";
     const running = deferred<void>();
     const stopSettled = deferred<void>();
+    const stopSignIn = vi.fn();
     const content = { overlayId, sections: [{ kind: "text" as const, body: "Stop command updated the overlay" }] };
     const request = vi.fn(async ({ overlays }: PluginCommandContext) => {
       await overlays!.setContent({ overlayId, sections: [{ kind: "actions", id: "running", buttons: [
         { id: "duplicate", label: "Run again", commandId },
-        { id: "stop", label: "Plugin Stop", commandId: stopId }
+        { id: "stop", label: "Plugin Stop", commandId: stopId },
+        { id: "stop-sign-in", label: "Stop waiting for sign-in", commandId: stopId, payload: { provider: "codex" } }
       ] }] });
       await running.promise;
     });
@@ -261,7 +263,10 @@ describe("Assistant overlay request lifetime", () => {
             canvasOverlays: [{ id: overlayId, title: "Assistant", commandId, icon: "data:image/png;base64,YQ==",
               prompt: { kind: "prompt", id: "prompt", label: "Ask", commandId } }]
           }
-        }, { commandHandlers: { [commandId]: request, [stopId]: stop } });
+        }, { commandHandlers: { [commandId]: request, [stopId]: ctx => {
+          if (ctx.input?.payload !== undefined) stopSignIn(ctx.input.payload);
+          else return stop(ctx);
+        } } });
       });
       await act(async () => overlay().querySelector<HTMLButtonElement>(".plugin-canvas-overlay-icon")!.click());
       await act(async () => invokeMenu());
@@ -269,6 +274,10 @@ describe("Assistant overlay request lifetime", () => {
       const hostStop = button("Stop");
       expect(hostStop.closest(".plugin-canvas-overlay-header")).not.toBeNull();
       expect(overlay().textContent).not.toContain("Plugin Stop");
+      await act(async () => button("Stop waiting for sign-in").click());
+      expect(stopSignIn).toHaveBeenCalledWith({ provider: "codex" });
+      expect(stop).not.toHaveBeenCalled();
+      expect(button("Stop")).toBe(hostStop);
 
       await act(async () => button("Run again").click());
       expect(container.querySelector("[data-status-message]")!.textContent).toBe("Wait for the current request to finish, or press Stop.");
@@ -293,7 +302,14 @@ describe("Assistant overlay request lifetime", () => {
         expect(status().textContent).not.toBe("Request stopped.");
       }
       expect(hostStop.isConnected).toBe(false);
-      expect(overlay().textContent).not.toContain("Plugin Stop");
+      if (outcome === "request deadline") {
+        expect(button("Plugin Stop")).toBeDefined();
+        const signIn = button("Stop waiting for sign-in");
+        await act(async () => signIn.click());
+        expect(stopSignIn).toHaveBeenCalledTimes(2);
+      } else {
+        expect(overlay().textContent).not.toContain("Plugin Stop");
+      }
       expect(stop).toHaveBeenCalledTimes(outcome === "request deadline" ? 0 : 1);
       await act(async () => invokeMenu());
       expect(request).toHaveBeenCalledTimes(2);

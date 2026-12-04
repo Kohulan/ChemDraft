@@ -3,7 +3,94 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    identity: (u64, u64),
+    modified: SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = temp_files::open_plain_file(path)?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
+        let identity = (metadata.dev(), metadata.ino());
+        #[cfg(windows)]
+        let identity = windows_file_identity(&file)?;
+        Ok(Self {
+            identity,
+            modified: metadata.modified()?,
+            size: metadata.len(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The handle stays live for the call, and info is a writable output structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+pub(super) struct Output {
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+impl Output {
+    pub(super) fn capture(
+        directory: &Path,
+        reported: &Path,
+        extension: Extension,
+        started: SystemTime,
+    ) -> Result<Self, &'static str> {
+        let path = output(directory, reported, extension)?;
+        let stamp = FileStamp::read(&path).map_err(|_| "could not be verified")?;
+        if stamp.modified < started {
+            return Err("points to a file last written before this companion run started");
+        }
+        Ok(Self { path, stamp })
+    }
+
+    pub(super) fn verify(&self, directory: &Path, extension: Extension) -> Option<&Path> {
+        let path = output(directory, &self.path, extension).ok()?;
+        (path == self.path && FileStamp::read(&path).is_ok_and(|stamp| stamp == self.stamp))
+            .then_some(&self.path)
+    }
+
+    pub(super) fn relative_path(&self, directory: &Path) -> Option<String> {
+        let relative = self.path.strip_prefix(directory).ok()?;
+        // The wire path uses forward slashes on both platforms.
+        Some(
+            relative
+                .components()
+                .map(|part| part.as_os_str().to_str())
+                .collect::<Option<Vec<_>>>()?
+                .join("/"),
+        )
+    }
+}
 
 pub(super) fn prepare(app_data: &Path, plugin_id: &str, companion_id: &str) -> io::Result<PathBuf> {
     if !super::plugin_id_valid(plugin_id) || !super::wire::id(companion_id) {

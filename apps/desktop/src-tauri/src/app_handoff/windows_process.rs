@@ -3,64 +3,6 @@ use std::path::Path;
 #[cfg(windows)]
 pub(super) struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
 
-pub(super) fn is_running(executable: &Path) -> bool {
-    use std::{
-        ffi::OsString,
-        os::windows::{
-            ffi::OsStringExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        path::PathBuf,
-    };
-    use windows_sys::Win32::{
-        Foundation::INVALID_HANDLE_VALUE,
-        System::{
-            Diagnostics::ToolHelp::*,
-            Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
-        },
-    };
-
-    // Both the snapshot and process handles are owned and closed by their guards.
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if raw == INVALID_HANDLE_VALUE {
-        return false;
-    }
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
-    let mut buffer = vec![0u16; 32_768];
-    while found != 0 {
-        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
-        if !raw.is_null() {
-            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-            let mut length = buffer.len() as u32;
-            // The API writes at most length UTF-16 units to the initialized buffer.
-            if unsafe {
-                QueryFullProcessImageNameW(
-                    handle.as_raw_handle(),
-                    0,
-                    buffer.as_mut_ptr(),
-                    &mut length,
-                )
-            } != 0
-            {
-                let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
-                if relative_path(executable, &path).is_some_and(|tail| tail.as_os_str().is_empty())
-                {
-                    return true;
-                }
-            }
-        }
-        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
-    }
-    false
-}
-
 /// Compare Win32 paths with or without the verbatim prefix, without opening either path.
 pub(super) fn relative_path<'a>(directory: &Path, path: &'a Path) -> Option<&'a Path> {
     use std::{

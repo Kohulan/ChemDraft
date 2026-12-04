@@ -72,6 +72,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  *   plus shared assistant tools with the `assistant.tools.share` permission.
  * 0.1.31 adds opt-in worker setup with scoped plugin storage and the native app chooser.
  * 0.1.32 adds persistent companion workspaces and manifest-declared JSON output paths.
+ * 0.1.32 patch: `openCompanionOutput` can return the workspace-relative `filed` path on request.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -232,9 +233,16 @@ export const PluginHandoffRunCompanionResultSchema = z.union([
   legacyCompanionResult
 ]);
 
-export const PluginHandoffOpenCompanionOutputRequestSchema = z.object({ candidate: candidateIndex }).strict();
+export const PluginHandoffOpenCompanionOutputRequestSchema = z.object({
+  candidate: candidateIndex,
+  /** Include the verified workspace-relative path when the output opens. */
+  includeFiled: z.boolean().optional()
+}).strict();
+const workspaceRelativePath = z.string().refine(path => path.split("/").every(part =>
+  part.length > 0 && part !== "." && part !== ".." && !/[<>:"\\|?\x00-\x1f\x7f-\x9f*]/u.test(part)
+));
 export const PluginHandoffOpenCompanionOutputResultSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("opened") }).strict(),
+  z.object({ status: z.literal("opened"), filed: workspaceRelativePath.optional() }).strict(),
   z.object({ status: z.literal("failed"), code: z.literal("launch-failed"), message: z.string().min(1) }).strict()
 ]);
 

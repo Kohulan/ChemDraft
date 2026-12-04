@@ -101,6 +101,7 @@ fn main() {
                 "outside" => env::current_dir().unwrap().join("demo.cif"),
                 "wrong-extension" => directory.join("demo.txt"),
                 "no-file" => directory.join("missing.cif"),
+                "stale" | "shared" => workspace.join("shared.cif"),
                 "directory" => {
                     let path = directory.join("directory.cif");
                     fs::create_dir(&path).unwrap();
@@ -108,8 +109,9 @@ fn main() {
                 }
                 _ => directory.join("demo.CIF"),
             };
-            if !matches!(args[3].as_str(), "no-file" | "directory") {
-                fs::write(&path, "filed result").unwrap();
+            if !matches!(args[3].as_str(), "no-file" | "directory" | "stale") {
+                let text = if args[3] == "shared" { args[4].as_str() } else { "filed result" };
+                fs::write(&path, text).unwrap();
             }
             fs::write(PathBuf::from(&args[4]), "stub cif").unwrap();
             let path = path

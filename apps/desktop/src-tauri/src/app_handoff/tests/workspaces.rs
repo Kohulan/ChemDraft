@@ -1,3 +1,4 @@
+use super::super::wire::{Candidate, CandidateResult, OpenRequest, OpenResult};
 use super::*;
 
 fn workspace_pipeline() -> Pipeline {
@@ -10,7 +11,14 @@ fn workspace_pipeline() -> Pipeline {
         "{combination.repeat}",
         "{outputFile:xyz}"
     ]);
-    for mode in ["missing-field", "outside", "wrong-extension", "directory"] {
+    for mode in [
+        "missing-field",
+        "outside",
+        "wrong-extension",
+        "directory",
+        "stale",
+        "shared",
+    ] {
         manifest["combinations"][mode] = json!({"repeat":mode});
     }
     let pipeline: Pipeline = serde_json::from_value(manifest).unwrap();
@@ -123,6 +131,80 @@ fn workspace_json_refuses_bad_reports_and_paths() {
 }
 
 #[test]
+fn a_file_from_an_earlier_run_cannot_count_as_a_new_output() {
+    let dir = TestDir::new();
+    let host = StubHost::new(&dir.0, |_| {});
+    let arms = State::default();
+    let mut job = stub_job(build("stale"));
+    job.pipeline = workspace_pipeline();
+    let workspace =
+        workspace::prepare(&host.app_data().unwrap(), PLUGIN, &job.pipeline.id).unwrap();
+    let stale = fs::File::create(workspace.join("shared.cif")).unwrap();
+    stale
+        .set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    drop(stale);
+    let proof = approved_click(&arms, &job.build);
+    let Ended::Failed(RunCode::BadOutput, message, _) = ended(job.run(&host, &proof)) else {
+        panic!("expected stale output to fail");
+    };
+    assert!(message.contains("before this companion run started"));
+    assert!(host.opened.borrow().is_empty());
+}
+
+#[test]
+fn workspace_candidate_keeps_its_own_output_and_returns_a_relative_receipt() {
+    for (mode, selected, expected) in [
+        ("shared", 0, None), // Candidate 1 overwrote the file that candidate 0 reported.
+        ("shared", 1, Some("shared.cif")),
+        ("small", 0, Some("demo.CIF")),
+    ] {
+        let dir = TestDir::new();
+        let host = StubHost::new(&dir.0, |_| {});
+        let arms = State::default();
+        let mut job = stub_job(build(mode));
+        job.pipeline = workspace_pipeline();
+        job.build.open_output = false;
+        let candidate = Candidate {
+            input: job.build.input.take(),
+            ..Default::default()
+        };
+        job.build.candidates = vec![candidate.clone(), candidate].into();
+        let workspace =
+            workspace::prepare(&host.app_data().unwrap(), PLUGIN, &job.pipeline.id).unwrap();
+        let proof = approved_click(&arms, &job.build);
+        let Ok(RunResult::Candidates { candidates }) =
+            job.run_candidates(&host, &proof, Instant::now() + Duration::from_secs(20))
+        else {
+            panic!("expected candidate results");
+        };
+        assert!(candidates
+            .iter()
+            .all(|candidate| matches!(candidate, CandidateResult::Done { .. })));
+        let outputs = proof.0.take_candidate_outputs(selected).unwrap();
+        let opened = outputs.open(
+            &host,
+            &proof,
+            OpenRequest {
+                candidate: selected,
+                include_filed: Some(true),
+            },
+        );
+        if let Some(expected) = expected {
+            let OpenResult::Opened { filed: Some(filed) } = opened.unwrap() else {
+                panic!("expected a workspace-relative path");
+            };
+            let files = host.opened.borrow();
+            assert_eq!(Path::new(&filed).file_name().unwrap(), expected);
+            assert_eq!(workspace.join(&filed), files[0]);
+        } else {
+            assert!(opened.err().unwrap().contains("output changed"));
+            assert!(host.opened.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
 fn workspace_candidate_is_rechecked_before_opening() {
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
@@ -130,7 +212,7 @@ fn workspace_candidate_is_rechecked_before_opening() {
     let mut job = stub_job(build("small"));
     job.pipeline = workspace_pipeline();
     job.build.open_output = false;
-    job.build.candidates = vec![super::super::wire::Candidate {
+    job.build.candidates = vec![Candidate {
         input: job.build.input.take(),
         ..Default::default()
     }]
@@ -145,7 +227,7 @@ fn workspace_candidate_is_rechecked_before_opening() {
     };
     assert!(matches!(
         candidates.as_slice(),
-        [super::super::wire::CandidateResult::Done { index: 0, .. }]
+        [CandidateResult::Done { index: 0, .. }]
     ));
     assert!(host.opened.borrow().is_empty());
 
@@ -155,7 +237,14 @@ fn workspace_candidate_is_rechecked_before_opening() {
     link_dir(&outside, &filed);
     let outputs = proof.0.take_candidate_outputs(0).ok().unwrap();
     assert!(outputs
-        .open(&host, &proof, 0)
+        .open(
+            &host,
+            &proof,
+            OpenRequest {
+                candidate: 0,
+                include_filed: None
+            }
+        )
         .err()
         .unwrap()
         .contains("output changed"));
@@ -202,16 +291,6 @@ fn link_dir(target: &Path, link: &Path) {
     crate::local_engine::handoff_test_junction(&target.canonicalize().unwrap(), link).unwrap();
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_running_detection_matches_the_executable_path() {
-    let running = std::env::current_exe().unwrap().canonicalize().unwrap();
-    assert!(super::super::windows_process::is_running(&running));
-    let directory = TestDir::new();
-    let other = directory.0.join(running.file_name().unwrap());
-    assert!(!super::super::windows_process::is_running(&other));
-}
-
 #[test]
 fn companion_open_routes_running_and_cold_apps_without_shell_arguments() {
     let mac_app = Path::new("/Applications/Test App.app");
@@ -225,7 +304,7 @@ fn companion_open_routes_running_and_cold_apps_without_shell_arguments() {
             running
         };
         assert_eq!(
-            companion_open_command(Platform::Mac, mac_app, mac_app, mac_file, is_running),
+            companion_open_command(Platform::Mac, mac_app, mac_app, mac_file, true, is_running),
             (
                 PathBuf::from("/usr/bin/open"),
                 vec![
@@ -236,10 +315,27 @@ fn companion_open_routes_running_and_cold_apps_without_shell_arguments() {
                 ],
             )
         );
+        assert_eq!(check.get(), 1);
+    }
+    let unused = || panic!("this route needs no process probe");
+    assert_eq!(
+        companion_open_command(Platform::Mac, mac_app, mac_app, mac_file, false, unused),
+        (
+            PathBuf::from("/usr/bin/open"),
+            vec!["-a".into(), mac_app.into(), "--".into(), mac_file.into()]
+        )
+    );
+    for workspace_output in [false, true] {
         assert_eq!(
-            companion_open_command(Platform::Windows, win_app, win_app, win_file, is_running),
+            companion_open_command(
+                Platform::Windows,
+                win_app,
+                win_app,
+                win_file,
+                workspace_output,
+                unused
+            ),
             (win_app.to_owned(), vec![win_file.into()])
         );
-        assert_eq!(check.get(), 2);
     }
 }

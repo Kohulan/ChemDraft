@@ -2118,6 +2118,7 @@ export class PluginHost {
     const overlays: PluginOverlaysAPI | undefined = this.hasPermission(pluginId, "ui.canvas")
       ? {
           setStatus: async request => {
+            contextInvocation?.cancelSignal?.throwIfAborted();
             this.requirePermission(pluginId, "ui.canvas");
             const parsed = PluginOverlayStatusRequestSchema.parse(request);
             const currentPlugin = this.requireRegisteredPlugin(pluginId);
@@ -2128,6 +2129,7 @@ export class PluginHost {
             await this.overlays.setStatus(pluginId, parsed.overlayId, parsed.text);
           },
           setTranscript: async request => {
+            contextInvocation?.cancelSignal?.throwIfAborted();
             this.requirePermission(pluginId, "ui.canvas");
             const parsed = PluginOverlayTranscriptRequestSchema.parse(request);
             const currentPlugin = this.requireRegisteredPlugin(pluginId);

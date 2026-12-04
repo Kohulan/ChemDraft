@@ -539,6 +539,7 @@ dependencies = [
  "tiff",
  "tokio",
  "webkit2gtk",
+ "windows",
  "windows-sys 0.61.2",
  "zbus",
 ]

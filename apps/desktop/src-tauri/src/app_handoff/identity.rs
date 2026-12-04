@@ -255,7 +255,12 @@ impl App {
         )
     }
 
-    pub(super) fn open_companion(&self, platform: Platform, file: &Path) -> io::Result<Opening> {
+    pub(super) fn open_companion(
+        &self,
+        platform: Platform,
+        file: &Path,
+        workspace_output: bool,
+    ) -> io::Result<Opening> {
         Self::start_open(
             platform,
             command_line::companion_open_command(
@@ -263,6 +268,7 @@ impl App {
                 &self.path,
                 &self.identity.main.path,
                 file,
+                workspace_output,
                 || self.is_running(),
             ),
         )
@@ -284,12 +290,7 @@ impl App {
         })
     }
 
-    #[cfg(windows)]
-    fn is_running(&self) -> bool {
-        super::windows_process::is_running(&self.identity.main.path)
-    }
-
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(target_os = "macos"))]
     fn is_running(&self) -> bool {
         false
     }

@@ -2,7 +2,7 @@ use super::*;
 use crate::app_handoff::{
     arming::MenuInvocation,
     endpoint::authorize_call,
-    wire::{Candidate, CandidateResult, OpenResult, INPUT_BYTES},
+    wire::{Candidate, CandidateResult, OpenRequest, OpenResult, INPUT_BYTES},
 };
 
 fn parameterized() -> Value {
@@ -499,8 +499,17 @@ fn batch_preflights_once_continues_after_failure_and_opens_only_once() {
     assert!(proof.0.take_candidate_outputs(5).is_err());
     let outputs = proof.0.take_candidate_outputs(1).ok().unwrap();
     assert!(matches!(
-        outputs.open(&host, &proof, 1).unwrap(),
-        OpenResult::Opened
+        outputs
+            .open(
+                &host,
+                &proof,
+                OpenRequest {
+                    candidate: 1,
+                    include_filed: Some(true)
+                }
+            )
+            .unwrap(),
+        OpenResult::Opened { filed: None }
     ));
     assert_eq!(host.opened.borrow().len(), 1);
     assert!(proof.0.take_candidate_outputs(1).is_err());

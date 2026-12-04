@@ -8,8 +8,9 @@ use super::{
     picker, retry, runner, setup,
     temp_files::{self, TempFiles},
     wire::{
-        self, Candidate, CandidateResult, ChooseResult, ChosenApp, OpenResult, Request, RunCode,
-        RunRequest, RunResult, SendCode, SendRequest, SendResult, Sequence, StatusResult,
+        self, Candidate, CandidateResult, ChooseResult, ChosenApp, OpenRequest, OpenResult,
+        Request, RunCode, RunRequest, RunResult, SendCode, SendRequest, SendResult, Sequence,
+        StatusResult,
     },
     workspace,
 };
@@ -431,7 +432,7 @@ pub(crate) async fn app_handoff_call(
                 .send(submission.expect("side-effecting request"), request)
                 .await?,
         ),
-        Request::Open(request) => wire::encode(context.open_candidate(request.candidate).await?),
+        Request::Open(request) => wire::encode(context.open_candidate(request).await?),
         Request::Run(request) => wire::encode(
             context
                 .confirm_and_run(submission.expect("side-effecting request"), request)
@@ -445,7 +446,7 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
     platform: Result<Platform, String>,
     action: setup::Action,
     read_plugin: impl Fn(&str) -> Result<Plugin, String>,
-    pick: impl FnOnce(Platform, String, tokio::sync::oneshot::Receiver<()>) -> F,
+    pick: impl FnOnce(Platform, String, picker::SetupLifetime) -> F,
     remember: impl FnOnce(Platform, &str, &Plugin, T) -> Result<ChooseResult, String>,
 ) -> Result<Value, String> {
     match action {
@@ -965,13 +966,13 @@ impl Context<'_> {
             .await
     }
 
-    async fn open_candidate(&self, index: usize) -> Result<OpenResult, String> {
+    async fn open_candidate(&self, request: OpenRequest) -> Result<OpenResult, String> {
         let window = self.window.clone();
         let arm = self.arm.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let outputs = arm.take_candidate_outputs(index)?;
+            let outputs = arm.take_candidate_outputs(request.candidate)?;
             let proof = Submission(arm);
-            outputs.open(&window, &proof, index)
+            outputs.open(&window, &proof, request)
         })
         .await
         .map_err(|_| "The native companion supervisor stopped unexpectedly.")?
@@ -1189,7 +1190,13 @@ pub(super) trait BuildHost {
         deadline: Instant,
     ) -> Result<runner::ChildProcess, runner::Failure>;
     /// Starts opening `file`; `BuildJob::run` reads the receipt after the launch boundary.
-    fn open(&self, current: &App, platform: Platform, file: &Path) -> io::Result<Opening>;
+    fn open(
+        &self,
+        current: &App,
+        platform: Platform,
+        file: &Path,
+        workspace_output: bool,
+    ) -> io::Result<Opening>;
 }
 
 impl BuildHost for WebviewWindow {
@@ -1265,8 +1272,14 @@ impl BuildHost for WebviewWindow {
         runner::ChildProcess::spawn_before(tool, args, cwd, deadline, self.stopped())
     }
 
-    fn open(&self, current: &App, platform: Platform, file: &Path) -> io::Result<Opening> {
-        current.open_companion(platform, file)
+    fn open(
+        &self,
+        current: &App,
+        platform: Platform,
+        file: &Path,
+        workspace_output: bool,
+    ) -> io::Result<Opening> {
+        current.open_companion(platform, file, workspace_output)
     }
 }
 
@@ -1327,7 +1340,7 @@ impl BuildFolders {
 pub(super) struct CandidateOutputs {
     job: BuildJob,
     workspace: Option<PathBuf>,
-    outputs: Vec<Option<(TempFiles, PathBuf)>>,
+    outputs: Vec<Option<(TempFiles, runner::Output)>>,
 }
 
 impl CandidateOutputs {
@@ -1339,11 +1352,11 @@ impl CandidateOutputs {
         mut self,
         host: &impl BuildHost,
         proof: &Submission,
-        index: usize,
+        request: OpenRequest,
     ) -> Result<OpenResult, String> {
         let (mut files, output) = self
             .outputs
-            .get_mut(index)
+            .get_mut(request.candidate)
             .and_then(Option::take)
             .ok_or("The selected companion candidate has no output to open.")?;
         let opened = self
@@ -1351,10 +1364,18 @@ impl CandidateOutputs {
             .open_output(host, proof, &files, self.workspace.as_deref(), &output)
             .map_err(|error| error.message)?;
         if opened {
-            if self.job.pipeline.open.is_none() {
-                files.keep_for_open_app();
-            }
-            return Ok(OpenResult::Opened);
+            let filed = match output {
+                runner::Output::Temporary(_) => {
+                    files.keep_for_open_app();
+                    None
+                }
+                runner::Output::Workspace(output) if request.include_filed == Some(true) => self
+                    .workspace
+                    .as_deref()
+                    .and_then(|directory| output.relative_path(directory)),
+                runner::Output::Workspace(_) => None,
+            };
+            return Ok(OpenResult::Opened { filed });
         }
         Ok(OpenResult::Failed {
             code: SendCode::LaunchFailed,
@@ -1390,24 +1411,25 @@ impl BuildJob {
         proof: &Submission,
         files: &TempFiles,
         workspace_dir: Option<&Path>,
-        output: &Path,
+        output: &runner::Output,
     ) -> Result<bool, runner::Failure> {
         let opening = host
             .authorized(self, |current| {
                 proof.relaunch_build(&self.build, || {
-                    if let Some(open) = &self.pipeline.open {
-                        let verified = workspace_dir
-                            .and_then(|directory| workspace::output(directory, output, open.extension).ok());
-                        if verified.as_deref() != Some(output) {
-                            return Err(runner::Failure::new(
+                    let (path, workspace_output) = match output {
+                        runner::Output::Workspace(output) => {
+                            let verified = workspace_dir.zip(self.pipeline.open.as_ref())
+                                .and_then(|(directory, open)| output.verify(directory, open.extension));
+                            let path = verified.ok_or_else(|| runner::Failure::new(
                                 RunCode::BadOutput,
                                 "The verified companion workspace output changed before it could be opened.",
-                            ));
+                            ))?;
+                            (path, true)
                         }
-                    } else if !runner::verified_output(&files.root, output) {
-                        return Ok(None);
-                    }
-                    Ok(Some(host.open(current, self.platform, output)))
+                        runner::Output::Temporary(path) if runner::verified_output(&files.root, path) => (path.as_path(), false),
+                        runner::Output::Temporary(_) => return Ok(None),
+                    };
+                    Ok(Some(host.open(current, self.platform, path, workspace_output)))
                 })
             })?
             .map_err(|_| stopped())??;

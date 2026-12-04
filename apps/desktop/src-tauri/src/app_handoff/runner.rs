@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Debug)]
@@ -62,7 +62,12 @@ impl Failure {
 
 pub(super) struct Completed {
     pub steps: Vec<StepResult>,
-    pub output: Option<PathBuf>,
+    pub output: Option<Output>,
+}
+
+pub(super) enum Output {
+    Temporary(PathBuf),
+    Workspace(workspace::Output),
 }
 
 #[derive(Clone, Copy)]
@@ -137,11 +142,12 @@ fn execute_steps(
     stopped: &AtomicBool,
     deadline: Instant,
     (results, range): (&mut Vec<StepResult>, Range<usize>),
-) -> Result<Option<PathBuf>, Failure> {
+) -> Result<Option<Output>, Failure> {
     let mut previous = None;
     let mut final_output = None;
     let mut selected_output = None;
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
+    let started = SystemTime::now();
     for index in range {
         let step = &pipeline.steps[index];
         let temp = files.temp;
@@ -258,13 +264,14 @@ fn execute_steps(
                 .filter(|path| !path.is_empty())
                 .ok_or("must contain a nonempty file path string")
                 .and_then(|path| {
-                    workspace::output(
+                    workspace::Output::capture(
                         files.workspace.ok_or("requires a companion workspace")?,
                         Path::new(path),
                         open.extension,
+                        started,
                     )
                 });
-            selected_output = Some(result.map_err(|reason| {
+            selected_output = Some(Output::Workspace(result.map_err(|reason| {
                 Failure::new(
                     RunCode::BadOutput,
                     format!(
@@ -272,7 +279,7 @@ fn execute_steps(
                         step.id, open.json_field
                     ),
                 )
-            })?);
+            })?));
         }
         previous = rendered.output;
         if let Some(path) = &previous {
@@ -285,7 +292,7 @@ fn execute_steps(
                     ),
                 ));
             }
-            final_output = Some(path.clone());
+            final_output = Some(Output::Temporary(path.clone()));
         }
         results.push(StepResult {
             id: step.id.clone(),

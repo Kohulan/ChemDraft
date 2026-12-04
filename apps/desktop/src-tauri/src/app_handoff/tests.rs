@@ -1024,18 +1024,22 @@ async fn setup_saves_only_a_live_choice_and_dismisses_the_picker_on_timeout_or_f
                 },
             },
             read,
-            |_, _, cancelled| async {
+            |_, _, (cancelled, _)| async {
                 opened.send(()).unwrap();
                 let timeout = if scenario == "timeout" {
                     Duration::ZERO
                 } else {
                     Duration::from_secs(60)
                 };
-                picker::wait_for_pick(reply_rx, Some(cancelled), timeout, || {
-                    dismissed.set(true);
-                    // Model a selection racing with the platform closing its dialog.
-                    submit_choice();
-                })
+                picker::wait_for_pick(
+                    reply_rx,
+                    Some((cancelled, Instant::now() + timeout)),
+                    || {
+                        dismissed.set(true);
+                        // Model a selection racing with the platform closing its dialog.
+                        submit_choice();
+                    },
+                )
                 .await
             },
             |_, _, _, path| {
@@ -1178,10 +1182,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         ["preflight", "build", "inspect"]
     );
     assert_eq!(success.steps[2].json["formula"], "CX");
-    assert!(runner::verified_output(
-        &files.root,
-        &success.output.unwrap()
-    ));
+    let Some(runner::Output::Temporary(output)) = success.output else {
+        panic!("expected a temporary output");
+    };
+    assert!(runner::verified_output(&files.root, &output));
     assert_eq!(
         run("small").err().unwrap().code,
         RunCode::BadOutput,
@@ -3324,10 +3328,10 @@ fn retry_runs_real_attempts_and_keeps_only_the_final_output() {
         !roots[0].exists() && !roots[1].exists(),
         "earlier attempts are cleaned up"
     );
-    assert!(runner::verified_output(
-        &last.files.root,
-        last.completed.output.as_ref().unwrap()
-    ));
+    let Some(runner::Output::Temporary(output)) = &last.completed.output else {
+        panic!("expected a temporary output");
+    };
+    assert!(runner::verified_output(&last.files.root, output));
     assert_eq!(roots[2], last.files.root);
     drop(last);
     assert!(!roots[2].exists());
@@ -3686,6 +3690,7 @@ impl BuildHost for StubHost<'_> {
         _: &identity::App,
         _: Platform,
         file: &Path,
+        _: bool,
     ) -> std::io::Result<identity::Opening> {
         (self.event.borrow_mut())(Moment::Opening);
         self.opened.borrow_mut().push(file.to_owned());

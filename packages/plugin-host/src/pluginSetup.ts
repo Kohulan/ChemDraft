@@ -16,6 +16,7 @@ export interface PluginSetupStore {
 export type PluginSetupResult = "complete" | "cancelled" | "unchanged" | "unsupported";
 type SetupPlugin = Pick<PluginManifest, "id" | "version">;
 type ChooseRequest = Parameters<PluginAppsAPI["chooseApp"]>[0];
+const SETUP_TIMEOUT_MS = 5 * 60_000;
 export type PluginSetupHandler = (context: PluginSetupContext, signal?: AbortSignal) => void | Promise<void>;
 export type PluginSetupAppChooser = (
   plugin: SetupPlugin,
@@ -111,6 +112,8 @@ export class PluginSetupLifecycle {
     const stop = new AbortController();
     const lifetime = stop.signal;
     const abortSetup = () => stop.abort(signal?.reason);
+    const timeoutError = new Error("Plugin setup timed out. In Plugins, run setup again.");
+    const deadline = setTimeout(() => stop.abort(timeoutError), SETUP_TIMEOUT_MS);
     const result = Promise.resolve().then(() => untilAborted(lifetime, async (): Promise<PluginSetupResult> => {
       const inUse = this.uses.get(id);
       if (inUse) {
@@ -196,6 +199,7 @@ export class PluginSetupLifecycle {
       await this.store.complete(id, version, lifetime, storage);
       return "complete";
     })).catch((error: unknown) => {
+      if (lifetime.reason === timeoutError) throw timeoutError;
       if (lifetime.aborted) return "cancelled" as const;
       throw error;
     });
@@ -207,6 +211,7 @@ export class PluginSetupLifecycle {
       this.onChange?.();
       return await result;
     } finally {
+      clearTimeout(deadline);
       signal?.removeEventListener("abort", abortSetup);
       if (this.running.get(id) === invocation) {
         this.running.delete(id);
