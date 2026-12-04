@@ -9,7 +9,7 @@ import {
   toggledPendingTypedScript, typedScriptInsertion, type PendingTypedScript, type TextEditFormattingTimeline
 } from "./typedTextScript";
 import { CONTEXT_STEREO_DEADLINE_MS, resolveContextStereo, stereoReadoutRequest } from "./stereoReadout";
-import { cleanUpSkipStatus, loadCleanUpStereoReader, type CleanUpSkip, type CleanUpStereoReader } from "./cleanUpStereoGuard";
+import { cleanUpSkipStatus, loadCleanUpStereoReader, waitForCleanUpStereoEngine, type CleanUpSkip, type CleanUpStereoReader } from "./cleanUpStereoGuard";
 import { RequestWriteError } from "@chemdraft/plugin-host";
 import { createRequestHistory } from "./plugins/requestWrites/requestHistory";
 import "./electronMarkInteraction";
@@ -5147,7 +5147,8 @@ export function MainWindow({
     const cleanupLabel = partialSelections.length ? "Clean Up Selection" : "Clean Up";
     const reportCleanupFailure = (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      setStatus(/^(Clean Up:|Clean Up Selection:|Clean Up refused:)/.test(message) ? message : `Clean up failed: ${message}`);
+      const refusal = /^(Clean Up:|Clean Up Selection:|Clean Up refused:|Clean Up could not check stereochemistry:)/.test(message);
+      setStatus(refusal ? message : `Clean up failed: ${message}`);
     };
 
     // The polygon+tree pass idealises single-ring components in place. Anything with more than
@@ -5172,7 +5173,7 @@ export function MainWindow({
         // Selection, RDKit to verify every proposed layout before committing it.
         const ocl = engineTargetIds.length > 0 || partialSelections.length > 0
           ? cachedOclAdapter = await import("@chemdraft/ocl-adapter") : undefined;
-        const { reader, loadError } = await cleanUpStereoReader();
+        const { reader, loadError } = await waitForCleanUpStereoEngine(cleanUpStereoReader(), "RDKit");
         const stereoGuard = {
           stereoReader: reader,
           skipped: [] as CleanUpSkip[]
@@ -5221,7 +5222,7 @@ export function MainWindow({
           after: prepareDocumentCommit(document, undefined, undefined, currentDocument, PRESERVE_CHEMISTRY)
         }));
         if (pendingStereoCheck) {
-          await pendingStereoCheck;
+          await waitForCleanUpStereoEngine(pendingStereoCheck, "OpenChemLib");
           if (!cleanupIsCurrent()) return;
         }
         const changed = commitDocumentChangeWithPageFit(document, partialSelections.length ? "Clean Up Selection" : undefined, undefined,

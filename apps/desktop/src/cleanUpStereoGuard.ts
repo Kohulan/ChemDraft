@@ -60,6 +60,25 @@ export type CleanUpStereoReader = (molecule: MoleculeObject) => Promise<CleanUpS
 export const CLEAN_UP_STEREO_READER_UNAVAILABLE =
   "the structure checker couldn't load (RDKit did not initialize)";
 
+// Match the 2D depiction worker's startup deadline.
+export const CLEAN_UP_STEREO_LOAD_TIMEOUT_MS = 10_000;
+
+/** Give each Clean Up attempt its own deadline while the shared engine load continues. */
+export async function waitForCleanUpStereoEngine<T>(
+  load: Promise<T>, engine: "RDKit" | "OpenChemLib", timeoutMs = CLEAN_UP_STEREO_LOAD_TIMEOUT_MS
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([load, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Clean Up could not check stereochemistry: ${engine} did not finish loading`));
+      }, timeoutMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface RdkitStereoJson {
   molecules?: { atoms?: { stereo?: string }[]; bonds?: { atoms?: number[]; stereo?: string; stereoAtoms?: number[] }[] }[];
 }

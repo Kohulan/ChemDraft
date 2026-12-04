@@ -671,9 +671,10 @@ export function loadCommitStereoEngine(load: () => Promise<StereoEngine> = loadS
 export function pendingCommitStereoCheck(
   normalizedDocuments: () => { before: ChemDraftDocument; after: ChemDraftDocument }
 ): Promise<CommitStereoEngine | undefined> | undefined {
-  if (!stereoEngineLoad || stereoEngineFailure !== undefined) return undefined;
+  if (!stereoEngineLoad) return undefined;
   const { before, after } = normalizedDocuments();
-  if (preexistingMoleculeChemistryChanges(before, after).some(change => change.stereoUnchecked?.unavailable === "loading")) {
+  const changes = preexistingMoleculeChemistryChanges(before, after, { stereoEngine: STEREO_ENGINE_LOADING });
+  if (changes.some(change => change.stereoUnchecked?.unavailable === "loading")) {
     return stereoEngineLoad;
   }
   return undefined;

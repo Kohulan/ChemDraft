@@ -13,8 +13,10 @@ import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifier
 import { MainWindow } from "./MainWindow";
 import { loadCommitStereoEngine, resetCommitStereoEngineForTests } from "./commitChemistryGuard";
 import * as workflow from "./documentWorkflow";
-import { cleanUpSkipStatus, loadCleanUpStereoReader, type CleanUpSkip } from "./cleanUpStereoGuard";
+import { CLEAN_UP_STEREO_LOAD_TIMEOUT_MS, cleanUpSkipStatus, loadCleanUpStereoReader, type CleanUpSkip } from "./cleanUpStereoGuard";
+import * as cleanupStereo from "./cleanUpStereoGuard";
 import { getAssistantHistoryPort } from "./assistant/historyPort";
+import { deferred } from "./testSupport/deferred";
 import { MemoryStorage } from "./testSupport/memoryStorage";
 import { DOM_COMMAND_EVENT } from "./window-manager";
 import { installDomRdkitLoader } from "./testSupport/rdkitIdentity";
@@ -115,6 +117,76 @@ describe("Clean Up 2D stereo guard in the window", () => {
     }))));
     container.querySelector<HTMLElement>(".page")!.getBoundingClientRect = () => rect;
   }
+
+  // Test the RDKit stall before any command has cached its reader.
+  it.each(["RDKit", "OpenChemLib"] as const)("times out waiting for %s and can clean up once it loads", async engine => {
+    const document = createEmptyDocument();
+    const smiles = "F[C@](Cl)(Br)I";
+    const drawn = placedByElement(molecule(document, smiles, 220), "center", CLEANABLE_CENTER, "C", { F: "hashed", Cl: "wedge" });
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+
+    const readyReader = await loadCleanUpStereoReader();
+    expect(readyReader).toBeDefined();
+    const reader = deferred<typeof readyReader>();
+    const checker = deferred<typeof ocl>();
+    resetCommitStereoEngineForTests();
+    const load = engine === "RDKit"
+      ? loadCommitStereoEngine(async () => ocl)
+      : loadCommitStereoEngine(() => checker.promise);
+    if (engine === "RDKit") {
+      await load;
+      vi.spyOn(cleanupStereo, "loadCleanUpStereoReader").mockReturnValueOnce(reader.promise);
+    }
+    const layout = vi.spyOn(workflow, "cleanUpNativeMolecules2dGuarded");
+    await render(document);
+    const before = current();
+    const snapshot = structuredClone(before);
+    const timeoutStatus = `Clean Up could not check stereochemistry: ${engine} did not finish loading`;
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await cleanUp();
+      if (engine === "OpenChemLib") {
+        await act(async () => {
+          expect(await layout.mock.results[0]!.value).not.toBe(before);
+        });
+      }
+      expect(status()).toBe("Cleaning up selected structure…");
+      await act(async () => vi.advanceTimersByTimeAsync(CLEAN_UP_STEREO_LOAD_TIMEOUT_MS));
+      expect(status()).toBe(timeoutStatus);
+      expect(current()).toBe(before);
+      expect(current()).toEqual(snapshot);
+      expect(canUndo()).toBe("false");
+
+      await act(async () => {
+        reader.resolve(readyReader);
+        checker.resolve(ocl);
+        await load;
+      });
+      // The expired command stays refused when the shared load finishes.
+      expect(status()).toBe(timeoutStatus);
+      expect(current()).toBe(before);
+      expect(canUndo()).toBe("false");
+
+      await cleanUp();
+      await act(async () => { await layout.mock.results.at(-1)!.value; });
+      expect(status()).toBe("Cleaned up selected structure");
+      expect(objects()[0]!.atoms).not.toEqual(drawn.atoms);
+      expect(canUndo()).toBe("true");
+      expect(await exported(objects()[0]!)).toBe(smiles);
+      await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "edit.undo" } })));
+      expect(current()).toEqual(snapshot);
+      expect(canUndo()).toBe("false");
+    } finally {
+      vi.useRealTimers();
+      await act(async () => {
+        reader.resolve(readyReader);
+        checker.resolve(ocl);
+        await load;
+      });
+    }
+  }, 20_000);
 
   it("keeps a molecule that would flip exactly as drawn, says so, and adds no undo entry", async () => {
     const document = createEmptyDocument();
@@ -425,7 +497,7 @@ describe("Clean Up 2D stereo guard in the window", () => {
     }
   }, 20_000);
 
-  it("waits for the commit stereo engine before applying a layout that preserves stereo", async () => {
+  it.each(["initial load", "retry after failure"])("waits for the commit stereo engine (%s) before applying a layout that preserves stereo", async attempt => {
     const document = createEmptyDocument();
     const smiles = "F[C@](Cl)(Br)I";
     const drawn = placedByElement(molecule(document, smiles, 220), "center", CLEANABLE_CENTER, "C", { F: "hashed", Cl: "wedge" });
@@ -433,6 +505,9 @@ describe("Clean Up 2D stereo guard in the window", () => {
     document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
 
     resetCommitStereoEngineForTests();
+    if (attempt === "retry after failure") {
+      expect(await loadCommitStereoEngine(async () => { throw new Error("Transient OpenChemLib load failure"); })).toBeUndefined();
+    }
     let finishLoading!: (module: typeof ocl) => void;
     const pending = new Promise<typeof ocl>(resolve => { finishLoading = resolve; });
     const engine = loadCommitStereoEngine(() => pending);
