@@ -2557,9 +2557,11 @@ Ctrl+S on a named file does not open the Save dialog.
 For every gesture family: start the gesture, drag about 100 px, press Escape with the button still
 down, keep moving for a second, then release. After Escape nothing follows the pointer. The release
 changes nothing: no object moves, nothing new is drawn, Undo has no new step, and the title's
-edited mark is unchanged. The next plain click on an object selects it; the next drag works and is
-one Undo step (for marquee and lasso, which add no document history, the next drag changes the
-selection and no Undo step is added). Press Escape again after the release: it does what Escape
+edited mark is unchanged. Choose the Select tool, then click an object: it is selected. After a
+cancelled Bond drag Bond stays the active tool, so a click on an existing bond while Bond is active
+cycles its order; that is correct, not a defect. Then the next drag works and is one Undo step (for
+marquee and lasso, which add no document history, the next drag changes the selection and no Undo step
+is added). Press Escape again after the release: it does what Escape
 does with no gesture, not a second cancel. For the 3D-tilt handle, **Record** whether that next
 drag adds one Undo step or is refused, and write down the status. Use a molecule with no stereo
 element, for example methylcyclohexane: a refused tilt of it is a defect, so report it as a defect
@@ -2569,8 +2571,9 @@ with the steps and the build stamp. Repeat on a molecule with an E/Z double bond
 Release outside the window: start each gesture, press Escape, move the pointer off the ChemDraft
 window and release over the desktop or another app. Come back without pressing: hover highlights
 work, nothing follows the pointer, and the first click is not swallowed. Repeat without Escape (drag
-off the window and release there), **Record**: the gesture ends once, as one Undo step or as a
-cancel, never both. If you press Escape during the marquee or lasso drag and then release the
+off the window and release there), **Record**: the gesture ends once, as one Undo step, as a cancel,
+or, for a marquee or lasso completed without Escape, as a selection change with no Undo step; never
+two of these. All three are passes. If you press Escape during the marquee or lasso drag and then release the
 button outside the window, the selection stays exactly as it was before the drag and no Undo step
 is added; a selection change is expected only when the drag is completed without Escape.
 
