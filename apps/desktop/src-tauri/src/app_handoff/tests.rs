@@ -31,6 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod decisions;
 mod launch_race;
 mod parameters;
 mod workspaces;
@@ -703,7 +704,7 @@ fn native_build_summary_shortens_long_paths_and_details_keep_the_full_path() {
             prompt.message.contains(path.to_str().unwrap()),
             path == short
         );
-        prompt.add_disclosure(path, PLUGIN, "Build pipeline", "", false, false);
+        prompt.add_disclosure(path, PLUGIN, "Build pipeline", "");
         assert!(prompt
             .details
             .starts_with(&format!("App: {}\n", path.display())));
@@ -722,51 +723,32 @@ fn native_build_summary_shortens_long_paths_and_details_keep_the_full_path() {
 }
 
 #[test]
-fn native_send_and_build_disclose_menu_grants_and_per_run_assistant_approval() {
-    const MENU_NOTICE: &str = "ChemDraft saves app permission for menu runs. Revoke it in Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
-    const ASSISTANT_NOTICE: &str = "Assistant runs require approval each time.";
+fn native_send_and_build_keep_consent_details_out_of_the_summary() {
     let path = Path::new("Crystal Builder.app");
-    for (stores_grant, assistant, notices) in [
-        (true, false, &[MENU_NOTICE][..]),
-        (true, true, &[ASSISTANT_NOTICE, MENU_NOTICE][..]),
-        (false, false, &[][..]),
-        (false, true, &[ASSISTANT_NOTICE][..]),
+    for mut prompt in [
+        dialogs::NativePrompt::send("Crystal Builder", "Plugin", &[]),
+        dialogs::NativePrompt::build(
+            "Crystal Builder",
+            path,
+            "Plugin",
+            1,
+            BuildOutput::Automatic,
+            String::new(),
+        ),
+        dialogs::NativePrompt::build(
+            "Crystal Builder",
+            path,
+            "Plugin",
+            4,
+            BuildOutput::Candidate,
+            String::new(),
+        ),
     ] {
-        for mut prompt in [
-            dialogs::NativePrompt::send("Crystal Builder", "Plugin", &[]),
-            dialogs::NativePrompt::build(
-                "Crystal Builder",
-                path,
-                "Plugin",
-                1,
-                BuildOutput::Automatic,
-                String::new(),
-            ),
-            dialogs::NativePrompt::build(
-                "Crystal Builder",
-                path,
-                "Plugin",
-                4,
-                BuildOutput::Candidate,
-                String::new(),
-            ),
-        ] {
-            let summary = prompt.message.clone();
-            prompt.add_disclosure(
-                path,
-                PLUGIN,
-                "Handoff operation",
-                "",
-                stores_grant,
-                assistant,
-            );
-            let expected: Vec<_> = std::iter::once(summary.as_str())
-                .chain(notices.iter().copied())
-                .collect();
-            assert_eq!(prompt.message, expected.join("\n\n"));
-            assert!(!prompt.details.contains(MENU_NOTICE));
-            assert!(!prompt.details.contains(ASSISTANT_NOTICE));
-        }
+        let summary = prompt.message.clone();
+        prompt.add_disclosure(path, PLUGIN, "Handoff operation", "");
+        assert_eq!(prompt.message, summary);
+        assert!(prompt.details.contains("Handoff operation"));
+        assert!(prompt.details.contains(PLUGIN));
     }
 }
 
@@ -1498,7 +1480,7 @@ fn stored_grant() -> Row {
         "pluginId": PLUGIN, "appId": APP_ID, "appPath": "Test App",
         "appIdentity": {"main": {"path": "test-app", "sha256": "a".repeat(64)}},
         "templateDigest": "b".repeat(64), "handoffInstallId": "first-install",
-        "consentTextVersion": 1, "granted": true, "at": "2026-11-23T12:00:00Z"
+        "consentTextVersion": 2, "granted": true, "at": "2026-11-23T12:00:00Z"
     }))
     .unwrap()
 }
@@ -3735,7 +3717,7 @@ fn stub_job(build: ApprovedBuild) -> BuildJob {
     BuildJob {
         pipeline: pipeline(),
         target: stored_target(true),
-        grant: stored_grant(),
+        grant: stored_grant().into(),
         build,
         platform: Platform::Mac,
         command: COMMAND.into(),

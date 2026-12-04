@@ -1,10 +1,10 @@
-use super::{Answer, NativePrompt};
+use super::{parse_native_answer, Answer, NativeAnswer, NativePrompt, Platform, REMEMBER_LABEL};
 use crate::app_handoff::dialog_foreground;
 use block2::RcBlock;
 use objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAutoresizingMaskOptions, NSBorderType,
-    NSModalResponseCancel, NSScrollView, NSTextView, NSWindow,
+    NSAlert, NSAlertStyle, NSAutoresizingMaskOptions, NSBorderType, NSModalResponseCancel,
+    NSScrollView, NSTextView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::{
@@ -29,7 +29,7 @@ pub(super) fn show(
     window
         .run_on_main_thread(move || {
             if *invalidated.borrow() {
-                let _ = answer.send(Ok(false));
+                let _ = answer.send(Ok(NativeAnswer::default()));
                 return;
             }
             let (Some(main), Ok(raw_owner)) = (MainThreadMarker::new(), owner.ns_window()) else {
@@ -46,6 +46,12 @@ pub(super) fn show(
             let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
             allow.setKeyEquivalent(&NSString::from_str(""));
             cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+            alert.setShowsSuppressionButton(true);
+            let remember = alert.suppressionButton();
+            if let Some(button) = &remember {
+                button.setTitle(&NSString::from_str(REMEMBER_LABEL));
+                button.setState(0);
+            }
             if !prompt.details.is_empty() {
                 add_details(&alert, main, &prompt.details);
             }
@@ -58,7 +64,8 @@ pub(super) fn show(
                 let _alert = &retained_alert;
                 presented.store(0, Ordering::Relaxed);
                 if let Some(answer) = answer.borrow_mut().take() {
-                    let _ = answer.send(Ok(response == NSAlertFirstButtonReturn));
+                    let checkbox = remember.as_ref().map_or(0, |button| button.state());
+                    let _ = answer.send(Ok(parse_native_answer(Platform::Mac, response, checkbox)));
                 }
             });
             dialog_foreground::activate_owner(main, owner);

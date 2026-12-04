@@ -211,30 +211,34 @@ Stable builds require an allowlisted plugin installed from its matching catalog 
 verified checksum. ChemDraft (dev) also accepts hand-installed packages and legacy install records
 for allowlisted IDs. The native consent box explains when a hand-installed package is accepted only
 because this is a development build. Handoff plugins must run in a Worker. Their own user-started
-native menu commands and host-routed shared assistant tools can authorize handoff. Every send or
-build requested by a shared assistant tool requires native confirmation, including when consent is
-already stored. The host authenticates the Worker relay for that invocation. One invocation can send
+native menu commands and host-routed shared assistant tools can authorize handoff. An assistant-requested
+send or build needs native confirmation unless the user ticked **Remember this decision** for that plugin,
+app identity, and pipeline or file send. The saved approval or refusal also applies to matching menu runs.
+The user can revoke either decision under **Plugins ▸ Add or Remove Plugins ▸ App handoff consents**.
+The host authenticates the Worker relay for that invocation. One invocation can send
 one file or run one pipeline. A shown host box consumes the allowance even when cancelled.
 
 - `context.apps.chooseApp({ purpose })` opens the native picker and returns `chosen` with an opaque
   `appId` and display name, or `cancelled`. No app path is exposed. `purpose` is at most 200 characters.
 - `status({ appId })` reports `available: true` when the chosen main app is present and unchanged.
   The optional `reason` can still describe a companion problem. The host checks companion
-  availability and identity again when running a pipeline. File send requires its own consent.
+  availability and identity again when running a pipeline. Choose the app again after an identity
+  change to get a fresh confirmation. File send requires its own consent.
 - `sendFile({ appId, fileName, extension, text, warnings? })` writes a temporary UTF-8 file and
   opens it with the app. The host sanitizes the file name; extensions are `xyz`, `cif`, `mol`, `sdf`,
   `pdb`, `smi`, `csv`, `json`, or `txt`. Text is limited to 5 MiB. Warnings appear under the
   plugin's name in the native send confirmation. The limit is 20 lines of 300 Unicode code points
   each, up to 24,019 UTF-8 bytes including line separators and excluding the host's heading.
 - `runCompanion({ appId, pipeline, combination, input?, openOutput?, warnings? })` runs the complete declared
-  pipeline. Input is one UTF-8 file of at most 1 MiB. Optional plain-text warnings are shown before
-  the build and on a possible rebuild, under the plugin's name. Warnings accept up to 20 lines of
+  pipeline. Input is one UTF-8 file of at most 1 MiB. Optional plain-text warnings appear in the
+  build confirmation and on a possible rebuild, under the plugin's name. Warnings accept up to 20 lines of
   300 Unicode code points each at the API boundary. The combined budget is 3,400 UTF-8 bytes for each
-  serialized snapshot, including the envelope, plugin name, choices, composition, and JSON escaping.
+  serialized menu combination or rebuild snapshot, including the envelope, plugin name, choices,
+  composition, and JSON escaping.
   For Crystal Builder's two pcu/N16 choices and a C₆H₄X₂ input, the confirmation leaves 2,770 bytes
   for the JSON warning array and the rebuild preflight leaves 2,900 bytes. The confirmation limit
   fits 2,739 unescaped ASCII bytes in ten lines. Larger choices, names, or compositions can leave
-  less room. The host checks both snapshots before consent or execution.
+  less room. The host checks both budgets before opening the menu combination dialog.
 
 The command can correct a refused request and retry before a submission box has been shown.
 The host keeps the refusal visible until a later call to the same capability succeeds. A

@@ -12,12 +12,19 @@ use std::{
     sync::Mutex,
 };
 
-const CONSENT_TEXT_VERSION: u32 = 1;
+// Version 1 saved menu grants automatically. Version 2 records explicit remembered decisions.
+const CONSENT_TEXT_VERSION: u32 = 2;
 const SCHEMA_VERSION: u32 = 2;
 const MAX_CONSENT_BYTES: usize = 1024 * 1024;
 static LOCK: Mutex<()> = Mutex::new(());
 
 type AppScope<'a> = (&'a str, &'a str);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Decision {
+    Allow,
+    Refuse,
+}
 
 #[derive(Debug)]
 struct Conflict;
@@ -53,6 +60,8 @@ pub(super) struct Row {
     handoff_install_id: Option<String>,
     consent_text_version: u32,
     pub granted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<String>,
@@ -82,6 +91,7 @@ impl Row {
             handoff_install_id: None,
             consent_text_version: CONSENT_TEXT_VERSION,
             granted: false,
+            refused: false,
             at: timestamp(),
             pipeline: pipeline.map(str::to_owned),
             revision: None,
@@ -109,14 +119,36 @@ impl Row {
         digest: &str,
         install_id: &str,
     ) -> bool {
-        self.granted
-            && self.pipeline.as_deref() == pipeline
+        self.decision(app, pipeline, digest, install_id) == Some(Decision::Allow)
+    }
+
+    pub(super) fn decision(
+        &self,
+        app: &App,
+        pipeline: Option<&str>,
+        digest: &str,
+        install_id: &str,
+    ) -> Option<Decision> {
+        if self.pipeline.as_deref() == pipeline
             && app.identity.companion.is_some() == pipeline.is_some()
             && self.belongs_to_install(install_id)
             && self.app_path == app.path
             && self.app_identity.matches(&app.identity)
             && self.consent_text_version == CONSENT_TEXT_VERSION
             && self.template_digest == digest
+        {
+            match (self.granted, self.refused) {
+                (true, false) => Some(Decision::Allow),
+                (false, true) => Some(Decision::Refuse),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn is_current(&self, install_id: &str) -> bool {
+        self.consent_text_version == CONSENT_TEXT_VERSION && self.belongs_to_install(install_id)
     }
 
     pub(super) fn belongs_to_install(&self, install_id: &str) -> bool {
@@ -134,7 +166,13 @@ impl Row {
                 .is_some_and(|(picked, current)| picked.matches(current))
     }
 
-    fn approve(&mut self, app: &App, digest: String, install_id: &str) -> io::Result<()> {
+    fn record(
+        &mut self,
+        app: &App,
+        digest: String,
+        install_id: &str,
+        decision: Decision,
+    ) -> io::Result<()> {
         if self.app_path != app.path
             || !self.app_identity.main_matches(&app.identity)
             || self.pipeline.is_some() != app.identity.companion.is_some()
@@ -147,7 +185,8 @@ impl Row {
         self.template_digest = digest;
         self.handoff_install_id = Some(install_id.into());
         self.consent_text_version = CONSENT_TEXT_VERSION;
-        self.granted = true;
+        self.granted = decision == Decision::Allow;
+        self.refused = decision == Decision::Refuse;
         self.at = timestamp();
         self.picked_companion = None;
         self.revision = Some(temp_files::nonce()?);
@@ -163,6 +202,7 @@ impl Row {
             && self.handoff_install_id == other.handoff_install_id
             && self.consent_text_version == other.consent_text_version
             && self.granted == other.granted
+            && self.refused == other.refused
             && self.at == other.at
             && self.pipeline == other.pipeline
             && self.revision == other.revision
@@ -182,6 +222,39 @@ impl Row {
 pub(super) struct Entry {
     pub row: Row,
     persisted: bool,
+}
+
+impl Entry {
+    fn unchanged(&self, rows: &[Row], current: Option<&Row>) -> bool {
+        if self.persisted {
+            current.is_some_and(|row| row.same_grant(&self.row))
+        } else {
+            // Another operation can change independently while this one is being confirmed.
+            current.is_none()
+                && rows.iter().any(|row| {
+                    row.app_scope() == self.row.app_scope()
+                        && row.app_path == self.row.app_path
+                        && row.app_identity.main_matches(&self.row.app_identity)
+                })
+        }
+    }
+
+    fn operation_index(&self, rows: &[Row]) -> Option<usize> {
+        rows.iter().position(|row| {
+            row.app_scope() == self.row.app_scope() && row.pipeline == self.row.pipeline
+        })
+    }
+}
+
+pub(super) struct Authorization {
+    pub row: Row,
+    before: Option<Entry>,
+}
+
+impl From<Row> for Authorization {
+    fn from(row: Row) -> Self {
+        Self { row, before: None }
+    }
 }
 
 #[derive(Debug)]
@@ -353,14 +426,40 @@ impl Store {
     }
 
     /// Order the grant check and launch against revocations and other consent writes.
+    pub(super) fn with_authorization<T>(
+        &self,
+        authorization: &Authorization,
+        launch: impl FnOnce(&Row) -> T,
+    ) -> io::Result<Option<T>> {
+        self.with_checked_row(&authorization.row, authorization.before.as_ref(), launch)
+    }
+
+    #[cfg(test)]
     pub(super) fn with_grant<T>(
         &self,
         expected: &Row,
         launch: impl FnOnce(&Row) -> T,
     ) -> io::Result<Option<T>> {
+        self.with_checked_row(expected, None, launch)
+    }
+
+    fn with_checked_row<T>(
+        &self,
+        expected: &Row,
+        before: Option<&Entry>,
+        launch: impl FnOnce(&Row) -> T,
+    ) -> io::Result<Option<T>> {
         let _lock = LOCK.lock().unwrap();
         let document = self.read()?;
         document.require_unambiguous(expected.app_scope())?;
+        if let Some(before) = before {
+            let current = before
+                .operation_index(&document.rows)
+                .map(|i| &document.rows[i]);
+            return Ok(before
+                .unchanged(&document.rows, current)
+                .then(|| launch(expected)));
+        }
         Ok(document
             .rows
             .iter()
@@ -435,6 +534,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn replace(
         &self,
         before: &Entry,
@@ -442,35 +542,52 @@ impl Store {
         digest: String,
         install_id: &str,
     ) -> io::Result<Row> {
+        self.remember(before, app, digest, install_id, Decision::Allow)
+    }
+
+    pub(super) fn remember(
+        &self,
+        before: &Entry,
+        app: &App,
+        digest: String,
+        install_id: &str,
+        decision: Decision,
+    ) -> io::Result<Row> {
+        let mut row = before.row.clone();
+        row.record(app, digest, install_id, decision)?;
         self.update(|document| {
-            let scope = &before.row;
-            document.require_unambiguous(scope.app_scope())?;
+            document.require_unambiguous(row.app_scope())?;
             let rows = &mut document.rows;
-            let same_app =
-                |row: &Row| row.plugin_id == scope.plugin_id && row.app_id == scope.app_id;
-            let current = rows
-                .iter()
-                .position(|row| same_app(row) && row.pipeline == scope.pipeline);
-            match current {
-                Some(index) if before.persisted && rows[index].same_grant(scope) => {
-                    let row = &mut rows[index];
-                    row.approve(app, digest, install_id)?;
-                    Ok(row.clone())
-                }
-                None if !before.persisted && rows.iter().any(same_app) => {
-                    let mut row = scope.clone();
-                    row.approve(app, digest, install_id)?;
-                    rows.push(row.clone());
-                    Ok(row)
-                }
-                _ => Err(io::Error::other(
+            let current = before.operation_index(rows);
+            if !before.unchanged(rows, current.map(|i| &rows[i])) {
+                return Err(io::Error::other(
                     "App handoff consent changed while it was open.",
-                )),
+                ));
             }
+            if let Some(index) = current {
+                rows[index] = row.clone();
+            } else {
+                rows.push(row.clone());
+            }
+            Ok(row)
         })
     }
 
-    /// Waits for a launch already holding the grant (`with_grant`); none finds it afterwards.
+    pub(super) fn allow_once(
+        before: Entry,
+        app: &App,
+        digest: String,
+        install_id: &str,
+    ) -> io::Result<Authorization> {
+        let mut row = before.row.clone();
+        row.record(app, digest, install_id, Decision::Allow)?;
+        Ok(Authorization {
+            row,
+            before: Some(before),
+        })
+    }
+
+    /// Waits for launches holding the consent lock, then invalidates the selected decision.
     pub(super) fn revoke(&self, plugin: &str, consent_id: &str) -> io::Result<Vec<String>> {
         let _lock = super::arming::wait_lock(&LOCK).unwrap();
         let mut document = self.read()?;
@@ -496,6 +613,7 @@ impl Store {
                 })
                 .ok_or(io::ErrorKind::NotFound)?;
             row.granted = false;
+            row.refused = false;
             row.at = timestamp();
             row.revision = Some(temp_files::nonce()?);
             revoked.insert(consent_id.to_owned());

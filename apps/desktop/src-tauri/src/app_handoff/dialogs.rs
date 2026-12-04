@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+#[cfg(any(target_os = "macos", windows, test))]
+use super::command_line::Platform;
+
 #[cfg(target_os = "macos")]
 #[path = "dialogs/macos.rs"]
 mod native;
@@ -61,7 +64,7 @@ pub(super) enum Snapshot<'a> {
 
 /// API 0.1.29: what the confirmation box states about a bounded retry, rendered in plain words by
 /// the dialog. `attempts` counts every build, the first included.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RetryNotice<'a> {
     pub attempts: usize,
@@ -577,6 +580,44 @@ pub(super) struct NativePrompt {
     pub allow: &'static str,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
+const REMEMBER_LABEL: &str = "Remember this decision";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct NativeAnswer {
+    pub allowed: bool,
+    pub remember: bool,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn parse_native_answer(platform: Platform, response: isize, checkbox: isize) -> NativeAnswer {
+    let (allow, cancel) = match platform {
+        Platform::Mac => (1000, 1001), // NSAlertFirstButtonReturn, NSAlertSecondButtonReturn
+        Platform::Windows => (1, 2),   // IDOK, IDCANCEL
+    };
+    NativeAnswer {
+        allowed: response == allow,
+        // NSControlStateValueOn and BST_CHECKED are both 1. Only a button answer can persist.
+        remember: (response == allow || response == cancel) && checkbox == 1,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_confirmation_parses_buttons_and_checkbox_on_both_platforms() {
+    for (platform, allow, cancel) in [(Platform::Mac, 1000, 1001), (Platform::Windows, 1, 2)] {
+        for (response, allowed) in [(allow, true), (cancel, false)] {
+            for (checkbox, remember) in [(0, false), (1, true), (-1, false), (2, false)] {
+                assert_eq!(
+                    parse_native_answer(platform, response, checkbox),
+                    NativeAnswer { allowed, remember }
+                );
+            }
+        }
+        assert_eq!(parse_native_answer(platform, 0, 1), NativeAnswer::default());
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum BuildOutput {
     Automatic,
@@ -603,7 +644,7 @@ impl BuildOutput {
 impl NativePrompt {
     pub(super) fn send(app_name: &str, plugin_name: &str, warnings: &[String]) -> Self {
         Self {
-            title: "Confirm app handoff".into(),
+            title: format!("Send to {}?", display_text(app_name, 54)),
             message: format!(
                 "{} wants to send a temporary file to {}.",
                 plugin_display_name(plugin_name),
@@ -668,18 +709,7 @@ impl NativePrompt {
         plugin_id: &str,
         operation: &str,
         developer_note: &str,
-        stores_grant: bool,
-        assistant: bool,
     ) {
-        if assistant {
-            self.message
-                .push_str("\n\nAssistant runs require approval each time.");
-        }
-        if stores_grant {
-            self.message.push_str(
-                "\n\nChemDraft saves app permission for menu runs. Revoke it in Plugins ▸ Add or Remove Plugins ▸ App handoff consents.",
-            );
-        }
         let extra = self.details.trim_start_matches('\n');
         let separator = if extra.is_empty() { "" } else { "\n\n" };
         self.details = format!(
@@ -690,7 +720,7 @@ impl NativePrompt {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-type Answer = tokio::sync::oneshot::Sender<Result<bool, String>>;
+type Answer = tokio::sync::oneshot::Sender<Result<NativeAnswer, String>>;
 
 pub(super) async fn native_choice(
     window: &WebviewWindow,
@@ -698,7 +728,7 @@ pub(super) async fn native_choice(
     plugin: &str,
     submission: &Submission,
     prompt: NativePrompt,
-) -> Result<bool, String> {
+) -> Result<NativeAnswer, String> {
     let _confirmation = arms.begin_confirmation(plugin, submission)?;
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -709,7 +739,7 @@ pub(super) async fn native_choice(
             biased;
             _ = invalidated.wait_for(|ended| *ended) => {
                 dismiss();
-                submission.assert_pending().map(|()| false)
+                submission.assert_pending().map(|()| NativeAnswer::default())
             }
             result = rx => {
                 submission.assert_pending()?;

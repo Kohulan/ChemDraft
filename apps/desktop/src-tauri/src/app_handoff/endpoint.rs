@@ -2,8 +2,8 @@ use super::{
     arming::{self, ApprovedBuild, ApprovedRetry, MenuInvocation, ResultSession, Submission},
     catalog::{self, Plugin},
     command_line::{Pipeline, Platform, Values},
-    consent::{self, Entry, ListedConsent, Row, Store},
-    dialogs::{self, Action},
+    consent::{self, Authorization, Decision, Entry, ListedConsent, Row, Store},
+    dialogs::{self, Action, NativeAnswer},
     identity::{App, Error as IdentityError, Opening},
     picker, retry, runner, setup,
     temp_files::{self, TempFiles},
@@ -41,6 +41,55 @@ fn send_template_digest() -> String {
         "{:x}",
         Sha256::digest(br#"{"operation":"openSelectedAppWithTemporaryFile"}"#)
     )
+}
+
+const REMEMBERED_REFUSAL: &str = "You chose to refuse this app handoff. To ask again, revoke the decision under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
+
+pub(super) async fn resolve_consent(
+    store: &Store,
+    proof: &Submission,
+    entry: Entry,
+    target: &App,
+    digest: String,
+    install_id: &str,
+    ask: impl Future<Output = Result<NativeAnswer, String>>,
+) -> Result<Option<Authorization>, String> {
+    proof.bind_consent(entry.row.consent_id())?;
+    match entry
+        .row
+        .decision(target, entry.row.pipeline.as_deref(), &digest, install_id)
+    {
+        Some(Decision::Allow) => {
+            proof.approve_assistant(true)?;
+            return Ok(Some(entry.row.into()));
+        }
+        Some(Decision::Refuse) => return Err(REMEMBERED_REFUSAL.into()),
+        None => {}
+    }
+
+    let answer = ask.await?;
+    proof.assert_pending()?;
+    if answer.allowed {
+        proof.approve_assistant(false)?;
+    }
+    // A concurrent revoke or uninstall takes precedence over an in-flight confirmation.
+    if answer.remember {
+        let decision = if answer.allowed {
+            Decision::Allow
+        } else {
+            Decision::Refuse
+        };
+        let row = store
+            .remember(&entry, target, digest, install_id, decision)
+            .map_err(io_error)?;
+        Ok(answer.allowed.then(|| row.into()))
+    } else if answer.allowed {
+        Store::allow_once(entry, target, digest, install_id)
+            .map(Some)
+            .map_err(io_error)
+    } else {
+        Ok(None)
+    }
 }
 pub(super) const REBUILD_EXPIRED: &str =
     "The handoff app, pipeline, or consent changed. Start the build again from the menu.";
@@ -590,65 +639,45 @@ impl Context<'_> {
         entry: Entry,
         target: &App,
         pipeline: Option<&Pipeline>,
-        confirmation: Option<dialogs::NativePrompt>,
-    ) -> Result<Option<Row>, String> {
+        prepare_prompt: impl Future<Output = Result<Option<dialogs::NativePrompt>, String>>,
+    ) -> Result<Option<Authorization>, String> {
         let digest = pipeline.map_or_else(send_template_digest, Pipeline::digest);
         let install_id = &self.plugin.handoff_install_id;
-        let operation_id = pipeline.map(|pipeline| pipeline.id.as_str());
-        if entry.row.pipeline.as_deref() != operation_id {
+        if entry.row.pipeline.as_deref() != pipeline.map(|pipeline| pipeline.id.as_str()) {
             return Err("The app handoff consent operation changed.".into());
         }
-        proof.bind_consent(entry.row.consent_id())?;
-        let stored = entry.row.grants(target, operation_id, &digest, install_id);
-        if stored && confirmation.is_none() {
-            return Ok(Some(entry.row));
-        }
-        let action = if pipeline.is_some() {
-            "run the companion tool in"
-        } else {
-            "send a temporary file to"
+        let ask = async {
+            let Some(mut prompt) = prepare_prompt.await? else {
+                return Ok(NativeAnswer::default());
+            };
+            let operation = match pipeline {
+                Some(pipeline) => format!(
+                    "Pipeline \"{}\"\n\nCommands\n{}",
+                    pipeline.id,
+                    pipeline.describe(self.platform)?,
+                ),
+                None => "File handoff. A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
+            };
+            prompt.add_disclosure(
+                &target.path,
+                self.plugin_id,
+                &operation,
+                self.plugin.consent_note(),
+            );
+            let state = self.app().state::<State>();
+            let answer =
+                dialogs::native_choice(self.window, &state.arms, self.plugin_id, proof, prompt)
+                    .await?;
+            if (answer.allowed || answer.remember)
+                && Plugin::read(self.app(), self.plugin_id)?.handoff_install_id != *install_id
+            {
+                return Err(
+                    "The app handoff plugin was reinstalled while consent was open.".into(),
+                );
+            }
+            Ok(answer)
         };
-        let mut prompt = confirmation.unwrap_or_else(|| dialogs::NativePrompt {
-            title: "Allow app handoff?".into(),
-            message: format!(
-                "{} wants to {action} {} each time you run this command.",
-                dialogs::plugin_display_name(&self.plugin.manifest.name),
-                dialogs::display_text(&target.name, 54),
-            ),
-            details: String::new(),
-            allow: "Allow",
-        });
-        let operation = match pipeline {
-            Some(pipeline) => format!(
-                "Pipeline \"{}\"\n\nCommands\n{}",
-                pipeline.id,
-                pipeline.describe(self.platform)?,
-            ),
-            None => "A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
-        };
-        prompt.add_disclosure(
-            &target.path,
-            self.plugin_id,
-            &operation,
-            self.plugin.consent_note(),
-            !stored,
-            self.arm.is_assistant(),
-        );
-        if !self.native_choice(proof, prompt).await? {
-            return Ok(None);
-        }
-        proof.approve_assistant()?;
-        if Plugin::read(self.app(), self.plugin_id)?.handoff_install_id != *install_id {
-            return Err("The app handoff plugin was reinstalled while consent was open.".into());
-        }
-        if stored {
-            return Ok(Some(entry.row));
-        }
-        // A concurrent revoke or uninstall takes precedence over an in-flight confirmation.
-        self.store
-            .replace(&entry, target, digest, install_id)
-            .map(Some)
-            .map_err(io_error)
+        resolve_consent(&self.store, proof, entry, target, digest, install_id, ask).await
     }
 
     async fn send(&self, proof: Submission, request: SendRequest) -> Result<SendResult, String> {
@@ -674,36 +703,19 @@ impl Context<'_> {
         let app = self.app();
         let state = app.state::<State>();
         state.clear_result(self.plugin_id, None);
-        let confirmation = self.arm.is_assistant().then(|| {
-            dialogs::NativePrompt::send(
+        let confirmation = async {
+            Ok(Some(dialogs::NativePrompt::send(
                 &target.name,
                 &self.plugin.manifest.name,
                 request.warnings.as_deref().unwrap_or_default(),
-            )
-        });
+            )))
+        };
         let Some(grant) = self
             .consent(&proof, entry, &target, None, confirmation)
             .await?
         else {
             return Ok(SendResult::Declined);
         };
-        if let Some(warnings) = request
-            .warnings
-            .filter(|warnings| !warnings.is_empty() && !self.arm.is_assistant())
-        {
-            let prompt = dialogs::NativePrompt {
-                title: "App handoff format warnings".into(),
-                message: format!(
-                    "Send the file to {}?",
-                    dialogs::display_text(&target.name, 54)
-                ),
-                details: dialogs::send_warning_details(&self.plugin.manifest.name, &warnings),
-                allow: "Send",
-            };
-            if !self.native_choice(&proof, prompt).await? {
-                return Ok(SendResult::Declined);
-            }
-        }
         let Ok(mut files) = TempFiles::new(&cache(app)?, self.plugin_id) else {
             return Ok(send_failed(
                 SendCode::WriteFailed,
@@ -723,7 +735,7 @@ impl Context<'_> {
         }
         let launched = self
             .store
-            .with_grant(&grant, |_| {
+            .with_authorization(&grant, |_| {
                 target.with_verified_launch(self.platform, None, |current| {
                     proof.launch(|| current.open(self.platform, &file))
                 })
@@ -744,18 +756,9 @@ impl Context<'_> {
         }
     }
 
-    async fn native_choice(
-        &self,
-        proof: &Submission,
-        prompt: dialogs::NativePrompt,
-    ) -> Result<bool, String> {
-        let state = self.app().state::<State>();
-        dialogs::native_choice(self.window, &state.arms, self.plugin_id, proof, prompt).await
-    }
-
     fn still_authorized(
         &self,
-        grant: &Row,
+        grant: &Authorization,
         pipeline: Option<&Pipeline>,
         target: &App,
     ) -> Result<bool, String> {
@@ -766,7 +769,7 @@ impl Context<'_> {
         )?;
         Ok(!self.app().state::<State>().stopped.load(Ordering::Acquire)
             && invocation_allowed(self.app(), &plugin, self.command)
-            && grant.grants(
+            && grant.row.grants(
                 target,
                 pipeline.map(|p| p.id.as_str()),
                 &digest,
@@ -774,7 +777,7 @@ impl Context<'_> {
             )
             && self
                 .store
-                .with_grant(grant, |_| ())
+                .with_authorization(grant, |_| ())
                 .map_err(io_error)?
                 .is_some())
     }
@@ -788,7 +791,7 @@ impl Context<'_> {
             Ok(pipeline) => pipeline,
             Err(message) => return Ok(run_failed(RunCode::BadParam, message)),
         };
-        let combination = request.combination.as_deref().unwrap_or_default();
+        let mut combination = request.combination.unwrap_or_default();
         let inputs = request
             .candidates
             .as_deref()
@@ -796,7 +799,7 @@ impl Context<'_> {
         let mut compositions = Vec::with_capacity(inputs.len());
         for input in inputs {
             let validation = pipeline
-                .validate_candidate(combination, input)
+                .validate_candidate(&combination, input)
                 .and_then(|()| dialogs::candidate_composition(input));
             match validation {
                 Ok(composition) => compositions.push(composition),
@@ -856,75 +859,70 @@ impl Context<'_> {
             .map(|retry| dialogs::RetryNotice::new(1 + retry.inputs.len(), &retry.when));
         let batch = request.candidates.is_some();
         let open_output = request.open_output.unwrap_or(false);
-        let native_confirmation = if batch || self.arm.is_assistant() {
+        let mut bad_choice = None;
+        let confirmation = async {
+            if !batch && !self.arm.is_assistant() && pipeline.combinations.len() > 1 {
+                // A menu command can offer the user a combination before the native consent.
+                let details = composition.details(&pipeline, &request.input);
+                let Ok(snapshot) = dialogs::confirmation_snapshot(
+                    &pipeline,
+                    &target.name,
+                    &plugin_name,
+                    &combination,
+                    &details,
+                    &warnings,
+                    retry_notice,
+                ) else {
+                    bad_choice = Some(
+                        "The companion build choices and warnings exceed the native dialog limit."
+                            .into(),
+                    );
+                    return Ok(None);
+                };
+                let Action::Confirm { combination_id } = self
+                    .question(
+                        snapshot,
+                        proof.invalidated(),
+                        None,
+                        Duration::from_secs(600),
+                        Some(&proof),
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if let Err(message) = pipeline.validate_candidate(&combination_id, &request.input) {
+                    bad_choice = Some(message);
+                    return Ok(None);
+                }
+                combination = combination_id;
+            }
             let details = dialogs::candidate_details(
                 &pipeline,
-                combination,
+                &combination,
                 inputs,
                 &compositions,
                 &warnings,
                 retry_notice.as_ref(),
                 batch,
             );
-            Some(dialogs::NativePrompt::build(
+            Ok(Some(dialogs::NativePrompt::build(
                 &target.name,
                 &target.path,
                 &plugin_name,
                 inputs.len(),
                 dialogs::BuildOutput::for_request(&pipeline, batch, open_output),
                 details,
-            ))
-        } else {
-            None
+            )))
         };
-        let snapshot =
-            if native_confirmation.is_none() {
-                let details = composition.details(&pipeline, &request.input);
-                let snapshot = dialogs::confirmation_snapshot(
-                    &pipeline,
-                    &target.name,
-                    &plugin_name,
-                    combination,
-                    &details,
-                    &warnings,
-                    retry_notice,
-                );
-                match snapshot {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(_) => return Ok(run_failed(
-                        RunCode::BadParam,
-                        "The companion build choices and warnings exceed the native dialog limit.",
-                    )),
-                }
-            } else {
-                None
-            };
         let Some(grant) = self
-            .consent(&proof, entry, &target, Some(&pipeline), native_confirmation)
+            .consent(&proof, entry, &target, Some(&pipeline), confirmation)
             .await?
         else {
-            return Ok(RunResult::Declined);
-        };
-        let combination = if let Some(snapshot) = snapshot {
-            let Action::Confirm { combination_id } = self
-                .question(
-                    snapshot,
-                    proof.invalidated(),
-                    None,
-                    Duration::from_secs(600),
-                    Some(&proof),
-                )
-                .await?
-            else {
-                proof.assert_pending()?;
-                return Ok(RunResult::Declined);
-            };
-            if let Err(message) = pipeline.validate_candidate(&combination_id, &request.input) {
+            if let Some(message) = bad_choice {
                 return Ok(run_failed(RunCode::BadParam, message));
             }
-            combination_id
-        } else {
-            combination.to_owned()
+            return Ok(RunResult::Declined);
         };
         proof.assert_pending()?;
         let mut options = request.input;
@@ -1013,12 +1011,12 @@ impl Context<'_> {
         proof: Submission,
         pipeline: Pipeline,
         target: App,
-        grant: Row,
+        grant: Authorization,
         build: ApprovedBuild,
         composition: &dialogs::CandidateComposition,
     ) -> Result<RunResult, String> {
         let state = self.app().state::<State>();
-        let marker = state.begin_result(&grant);
+        let marker = state.begin_result(&grant.row);
         let command = self.command.to_owned();
         let app_name = target.name.clone();
         let mut job = BuildJob {
@@ -1074,7 +1072,7 @@ impl Context<'_> {
                 .single
                 .as_ref()
                 .map(|value| value.graph_digest.clone()),
-            consent: job.grant.clone(),
+            consent: job.grant.row.clone(),
             rebuild_as: rebuild.clone(),
             expires: Instant::now() + ttl,
         };
@@ -1125,7 +1123,7 @@ impl Context<'_> {
             .map(|composition| composition.graph_digest);
         if session.template_digest != job.pipeline.digest()
             || session.handoff_graph_digest != held_graph
-            || !session.consent.same_grant(&job.grant)
+            || !session.consent.same_grant(&job.grant.row)
             || !self.still_authorized(&job.grant, Some(&job.pipeline), &rechecked)?
         {
             return Err(REBUILD_EXPIRED.into());
@@ -1219,8 +1217,8 @@ impl BuildHost for WebviewWindow {
         let refused = || runner::Failure::new(RunCode::BadParam, REBUILD_EXPIRED);
         store(app)
             .map_err(|_| refused())?
-            .with_grant(&job.grant, |row| {
-                let plugin = Plugin::read(app, &job.grant.plugin_id).map_err(|_| refused())?;
+            .with_authorization(&job.grant, |row| {
+                let plugin = Plugin::read(app, &job.grant.row.plugin_id).map_err(|_| refused())?;
                 let pipeline = plugin
                     .pipeline(&job.build.pipeline)
                     .map_err(|_| refused())?;
@@ -1281,7 +1279,7 @@ impl BuildHost for WebviewWindow {
 pub(super) struct BuildJob {
     pub(super) pipeline: Pipeline,
     pub(super) target: App,
-    pub(super) grant: Row,
+    pub(super) grant: Authorization,
     pub(super) build: ApprovedBuild,
     pub(super) platform: Platform,
     pub(super) command: String,
@@ -1385,14 +1383,13 @@ impl BuildJob {
         let workspace = if self.pipeline.uses_workspace() {
             let app_data = host.app_data().map_err(JobError::Refused)?;
             Some(
-                workspace::prepare(&app_data, &self.grant.plugin_id, &self.pipeline.id).map_err(
-                    |_| {
+                workspace::prepare(&app_data, &self.grant.row.plugin_id, &self.pipeline.id)
+                    .map_err(|_| {
                         JobError::failed(runner::Failure::new(
                             RunCode::WriteFailed,
                             "ChemDraft could not prepare the companion workspace.",
                         ))
-                    },
-                )?,
+                    })?,
             )
         } else {
             None
@@ -1537,7 +1534,7 @@ impl BuildJob {
         input: Option<&wire::Input>,
         candidate: &Candidate,
     ) -> Result<TempFiles, runner::Failure> {
-        let files = TempFiles::new(cache, &self.grant.plugin_id).map_err(|_| {
+        let files = TempFiles::new(cache, &self.grant.row.plugin_id).map_err(|_| {
             runner::Failure::new(
                 RunCode::WriteFailed,
                 "ChemDraft could not create the companion handoff folder.",
@@ -1726,7 +1723,7 @@ pub(super) fn target_status(
             continue;
         };
         let pipeline = resolve_pipeline(id);
-        pipeline_changed |= row.granted
+        pipeline_changed |= (row.granted || row.refused)
             && pipeline
                 .as_ref()
                 .is_none_or(|p| p.digest() != row.template_digest);
@@ -1833,6 +1830,7 @@ pub(crate) struct ConsentSummary {
 #[serde(rename_all = "camelCase")]
 enum ConsentStatus {
     Allowed,
+    Refused,
     Inactive,
     Revoked,
     Conflict,
@@ -1840,12 +1838,15 @@ enum ConsentStatus {
 
 impl ConsentSummary {
     pub(super) fn new(row: Row, install_id: Option<&str>) -> Self {
-        let status = if !row.granted {
-            ConsentStatus::Revoked
-        } else if install_id.is_some_and(|id| row.belongs_to_install(id)) {
-            ConsentStatus::Allowed
-        } else {
-            ConsentStatus::Inactive
+        let status = match (row.granted, row.refused) {
+            (false, false) => ConsentStatus::Revoked,
+            (true, false) if install_id.is_some_and(|id| row.is_current(id)) => {
+                ConsentStatus::Allowed
+            }
+            (false, true) if install_id.is_some_and(|id| row.is_current(id)) => {
+                ConsentStatus::Refused
+            }
+            _ => ConsentStatus::Inactive,
         };
         Self::from_row(row, status)
     }

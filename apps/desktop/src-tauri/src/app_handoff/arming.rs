@@ -612,10 +612,12 @@ impl Submission {
         Ok(opened)
     }
 
-    pub(super) fn approve_assistant(&self) -> Result<(), String> {
+    pub(super) fn approve_assistant(&self, remembered: bool) -> Result<(), String> {
         if self.0.is_assistant() {
             let stage = self.0.stage.lock().unwrap();
-            if !self.0.live() || !matches!(*stage, Stage::Pending { shown: true, .. }) {
+            if !self.0.live()
+                || !matches!(*stage, Stage::Pending { shown, .. } if shown || remembered)
+            {
                 return Err(NO_ARMING.into());
             }
             self.0
@@ -749,7 +751,16 @@ impl Drop for Submission {
     fn drop(&mut self) {
         let mut stage = self.0.stage.lock().unwrap();
         if let Stage::Pending { shown, .. } = *stage {
-            *stage = if shown { Stage::Used } else { Stage::Ready };
+            // Remembered approvals can bind a submission without showing a dialog. Its bound
+            // approval or build choice belongs to this submission alone.
+            *stage = if shown
+                || self.0.assistant_approved.get().is_some()
+                || self.0.build.get().is_some()
+            {
+                Stage::Used
+            } else {
+                Stage::Ready
+            };
         }
     }
 }
