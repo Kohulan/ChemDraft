@@ -10,6 +10,7 @@ export { rotatedGraphicLocalBounds } from "./graphicBounds";
 import type { LayoutLabelBox } from "./layoutQuality";
 import { bondsOverlap } from "./layoutQuality";
 export * from "./layoutRepair";
+export * from "./layoutBranchReflection";
 export { routeAtomAnnotationLeaders, type AnnotationLeader } from "./annotationLeaders";
 export { DocumentStyleScale, documentStylePointBounds, FigureStyles, type FigureStyle } from "./documentStyle";
 export {
@@ -6894,7 +6895,9 @@ export interface AtomLabelPlan {
 
 export function planMoleculeAtomLabels(
   object: MoleculeObject,
-  resolution: NativeBondOrderResolution = nativeBondOrderResolution(object.atoms, object.bonds)
+  resolution: NativeBondOrderResolution = nativeBondOrderResolution(object.atoms, object.bonds),
+  /** Plan only these atoms' labels; omitted, every atom's. */
+  atomIds?: ReadonlySet<string>
 ): AtomLabelPlan[] {
   const drawingStyle = nativeDrawingStyleFromObjectStyle(object.style);
   // Derived once per molecule, on the first moved sign: one pass over the bonds, not one per sign.
@@ -6902,6 +6905,7 @@ export function planMoleculeAtomLabels(
   const depthWeightOf = (atomId: string) =>
     (depthWeights ??= moleculeLabelDepthWeights(object, object.atoms.map((candidate) => candidate.id))).get(atomId);
   return object.atoms.flatMap((atom) => {
+    if (atomIds && !atomIds.has(atom.id)) return [];
     const atomLabelStyle = nativeMoleculeAtomLabelStyle(object, atom.id, drawingStyle);
     const plan = planAtomLabel(
       atom,
@@ -7160,10 +7164,20 @@ export function atomLabelGlyphBounds(plan: AtomLabelPlan): LayoutBounds {
     height: Math.max(...boxes.map(box => box.y + box.height)) - y };
 }
 
-/** Collision boxes follow the drawn glyphs; clipping/halos retain their own padding. */
-export function moleculeLayoutLabelBoxes(object: MoleculeObject): LayoutLabelBox[] {
+/** Collision boxes follow the drawn glyphs; clipping/halos retain their own padding.
+ *
+ * `resolution` may come from another placement of the same atoms and bonds (a layout search
+ * trying many placements resolves Kekulé orders once): only its atom lookup carries coordinates,
+ * and that is rebuilt from `object`. `atomIds` limits the boxes to those atoms' labels. */
+export function moleculeLayoutLabelBoxes(
+  object: MoleculeObject,
+  options: { resolution?: NativeBondOrderResolution; atomIds?: ReadonlySet<string> } = {}
+): LayoutLabelBox[] {
   const indices = new Map(object.atoms.map((atom, i) => [atom.id, i]));
-  return planMoleculeAtomLabels(object).map(plan => {
+  const resolution = options.resolution
+    ? { ...options.resolution, atomById: new Map(object.atoms.map(atom => [atom.id, atom])) }
+    : undefined;
+  return planMoleculeAtomLabels(object, resolution, options.atomIds).map(plan => {
     const bounds = atomLabelGlyphBounds(plan);
     return { atom: indices.get(plan.atom.id)!, x: plan.anchor.x + bounds.x,
       y: plan.anchor.y + bounds.y, width: bounds.width, height: bounds.height };
