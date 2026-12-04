@@ -1,5 +1,50 @@
+use std::path::Path;
+
 #[cfg(windows)]
 pub(super) struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
+
+/// Compare Win32 paths with or without the verbatim prefix, without opening either path.
+pub(super) fn relative_path<'a>(directory: &Path, path: &'a Path) -> Option<&'a Path> {
+    use std::{
+        ffi::OsStr,
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
+    };
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+    let same = |a: &OsStr, b: &OsStr| {
+        let a: Vec<u16> = a.encode_wide().collect();
+        let b: Vec<u16> = b.encode_wide().collect();
+        // CompareStringOrdinal reads exactly the supplied UTF-16 lengths.
+        unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                == CSTR_EQUAL
+        }
+    };
+    let mut parts = path.components();
+    for expected in directory.components() {
+        let matches = match (expected, parts.next()?) {
+            (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+                (
+                    Prefix::Disk(a) | Prefix::VerbatimDisk(a),
+                    Prefix::Disk(b) | Prefix::VerbatimDisk(b),
+                ) => a.eq_ignore_ascii_case(&b),
+                (
+                    Prefix::UNC(a, b) | Prefix::VerbatimUNC(a, b),
+                    Prefix::UNC(c, d) | Prefix::VerbatimUNC(c, d),
+                ) => same(a, c) && same(b, d),
+                _ => a == b,
+            },
+            (Component::Normal(a), Component::Normal(b)) => same(a, b),
+            (a, b) => a == b,
+        };
+        if !matches {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
 #[cfg(windows)]
 pub(super) fn resume_windows_child(child: &std::process::Child) -> std::io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

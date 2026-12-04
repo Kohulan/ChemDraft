@@ -296,7 +296,7 @@ import {
 import { isAnalysisWindowActionAuthorized, resolvePluginPanelAction } from "./plugins/pluginPanelActions";
 import { canvasOverlayDockSlots, PluginCanvasOverlay } from "./plugins/PluginCanvasOverlay";
 import { pluginPanelOpenCommand } from "./plugins/pluginPanelOpenCommand";
-import { canvasOverlayPrompt, OVERLAY_BUSY_MESSAGE, pluginCanvasOverlayOpenCommand } from "./plugins/pluginCanvasOverlayControls";
+import { assistantOverlayStopCommand, canvasOverlayPrompt, OVERLAY_BUSY_MESSAGE, OVERLAY_PROMPT_DISABLED_MESSAGE, pluginCanvasOverlayOpenCommand } from "./plugins/pluginCanvasOverlayControls";
 import type { PluginPanelActionRequest, PluginPanelActionResult } from "./plugins/pluginPanelActionTypes";
 import { handleSpectrumWindowAction, saveBinaryFileHere, saveTextFileHere, spectrumToPdf } from "./plugins/spectrumExport";
 import type { QueuedProposedPatch } from "@chemdraft/plugin-host";
@@ -1961,7 +1961,9 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
 
-const CURRENT_BUILD_STAMP = "12.03.16.54-codex";
+const CURRENT_BUILD_STAMP = "12.03.19.55-codex";
+const OVERLAY_REQUEST_TIMEOUT_MS = 35 * 60_000;
+const OVERLAY_STOP_GRACE_MS = 5_000;
 
 /** A connection-point mark's history entry and the native part selections on either side of it. */
 interface ConnectionPointMarkHistory {
@@ -14226,8 +14228,12 @@ export function MainWindow({
   // so overlapping runs cannot otherwise prove which late result is older. A monotonic generation
   // suppresses obsolete status updates while the queue guarantees the newest requested run settles
   // last; ordinary commands remain serialized only with repeats of that same command.
-  const pluginCommandQueuesRef = useRef(new Map<string, Promise<void>>());
-  const [pendingPluginCommands, setPendingPluginCommands] = useState<ReadonlySet<string>>(() => new Set());
+  const pluginCommandQueuesRef = useRef(new Map<string, {
+    completion: Promise<void>;
+    stop?: AbortController;
+    stopping?: boolean;
+  }>());
+  const [, refreshPluginCommandQueues] = useState(0);
   const pluginCommandGenerationsRef = useRef(new Map<string, number>());
   // Per menu-invoked plugin command: the status of each write it made that carried a warning (a lone-H
   // cache kept as stored), so the command's final status, which reports its selection warnings, keeps it.
@@ -15232,18 +15238,25 @@ export function MainWindow({
     // For plugin-owned commands, ADR-0010 applies: a command may fail by throwing OR by resolving
     // { ok: false } — surface both on the status line, attributed to the plugin.
     if (pluginCommandExists(commandId)) {
-      const owner = pluginRuntime.plugins.find((manifest) =>
-        manifest.contributes.commands.some((command) => command.id === commandId)
-      );
+      const pluginId = registry.get(commandId)?.pluginId;
+      const owner = pluginId ? pluginRuntime.runtime.host.getPlugin(pluginId)?.manifest : undefined;
       if (perfProbe && owner?.contributes.panels.some(panel => pluginPanelOpenCommand(owner, panel.id) === commandId)) {
         perfHook(() => perfProbe?.expectSignal("window-shown", commandId));
       }
-      const analyzerOwned = owner?.contributes.analyzers.some((analyzer) => analyzer.commandId === commandId) ?? false;
-      const queueKey = analyzerOwned && owner ? `analyzer:${owner.id}` : `command:${commandId}`;
+      const overlayOwned = owner?.contributes.canvasOverlays?.some(overlay => overlay.commandId === commandId) ?? false;
+      const analyzerOwned = owner?.contributes.analyzers.some(analyzer => analyzer.commandId === commandId) ?? false;
+      const queueKey = !overlayOwned && analyzerOwned && owner ? `analyzer:${owner.id}` : `command:${commandId}`;
+      const queued = pluginCommandQueuesRef.current.get(queueKey);
+      // Keep the original overlay invocation reachable by Stop, including when reentered
+      // through a menu or an action button instead of Send.
+      if (overlayOwned && queued) {
+        setStatus(OVERLAY_BUSY_MESSAGE);
+        return;
+      }
       const generation = (pluginCommandGenerationsRef.current.get(queueKey) ?? 0) + 1;
       pluginCommandGenerationsRef.current.set(queueKey, generation);
-      const previous = pluginCommandQueuesRef.current.get(queueKey) ?? Promise.resolve();
-      setPendingPluginCommands(current => new Set(current).add(queueKey));
+      const previous = queued?.completion ?? Promise.resolve();
+      const stop = overlayOwned ? new AbortController() : undefined;
       // Collected per invocation: the status of each write this run commits with a warning. Kept on
       // failure too, since a committed write stays on the canvas whatever the command does next.
       const writeWarningStatuses: string[] = [];
@@ -15264,13 +15277,18 @@ export function MainWindow({
           pluginWriteWarningStatusesRef.current.set(commandId, writeWarningStatuses);
           let result: unknown;
           try {
-            result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input });
+            const deadline = stop && setTimeout(() => stop.abort(new Error("The request timed out.")), OVERLAY_REQUEST_TIMEOUT_MS);
+            try {
+              result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input, signal: stop?.signal });
+            } finally {
+              clearTimeout(deadline);
+            }
           } finally {
             if (pluginWriteWarningStatusesRef.current.get(commandId) === writeWarningStatuses) {
               pluginWriteWarningStatusesRef.current.delete(commandId);
             }
           }
-          if (superseded()) return;
+          if (superseded() || stop?.signal.aborted) return;
           const failure = pluginCommandFailure(result);
           if (failure) {
             setStatus(failedStatus(failure));
@@ -15286,25 +15304,24 @@ export function MainWindow({
           }
         })
         .catch((error: unknown) => {
-          if (superseded()) return;
+          if (superseded() || stop?.signal.aborted) return;
           const message = error instanceof Error ? error.message : String(error);
           setStatus(failedStatus(message));
           if (analyzerOwned && owner) showAnalyzerNotice(owner.id, owner.name, message);
         });
       let tracked: Promise<void>;
       tracked = run.finally(() => {
-        if (pluginCommandQueuesRef.current.get(queueKey) === tracked) {
+        if (pluginCommandQueuesRef.current.get(queueKey)?.completion === tracked) {
           pluginCommandQueuesRef.current.delete(queueKey);
           pluginCommandGenerationsRef.current.delete(queueKey);
           pluginCommandLatestWriteWarningsRef.current.delete(queueKey);
-          if (mountedRef.current) {
-            setPendingPluginCommands(current => {
-              const next = new Set(current); next.delete(queueKey); return next;
-            });
+          if (mountedRef.current && stop) {
+            refreshPluginCommandQueues(current => current + 1);
           }
         }
       });
-      pluginCommandQueuesRef.current.set(queueKey, tracked);
+      pluginCommandQueuesRef.current.set(queueKey, { completion: tracked, stop });
+      if (stop) refreshPluginCommandQueues(current => current + 1);
       void tracked;
       return;
     }
@@ -15325,6 +15342,7 @@ export function MainWindow({
     pluginCommandExists,
     pluginRuntime.diagnostics,
     pluginRuntime.plugins,
+    pluginRuntime.runtime,
     publishAnalysisWindow,
     restoreDocumentHistory,
     showAnalyzerNotice
@@ -15357,6 +15375,24 @@ export function MainWindow({
       return { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
   };
+  const stopOverlayRequest = (pluginId: string, commandId: string) => {
+    const queued = pluginCommandQueuesRef.current.get(`command:${commandId}`);
+    if (!queued?.stop || queued.stopping) return;
+    queued.stopping = true;
+    const abort = () => queued.stop?.abort(new Error("Request stopped."));
+    const stopCommand = assistantOverlayStopCommand(pluginRuntime.runtime.host.getPlugin(pluginId)?.manifest);
+    if (!stopCommand || !registry.get(stopCommand)?.enabled) {
+      abort();
+      return;
+    }
+    // The Assistant's command can also clear its own worker state. The host owns the deadline
+    // and can still cancel the request if that command stalls or no run handle was published.
+    const timer = setTimeout(abort, OVERLAY_STOP_GRACE_MS);
+    void queued.completion.then(() => clearTimeout(timer));
+    if (!pluginCommandQueuesRef.current.has(`command:${stopCommand}`)) {
+      void Promise.resolve(invokeCommandRef.current(stopCommand)).catch(() => abort());
+    }
+  };
   const dispatchOverlayAction = async (pluginId: string, overlayId: string,
     request: PluginPanelActionRequest): Promise<PluginPanelActionResult> => {
     const runtime = pluginRuntime.runtime;
@@ -15365,8 +15401,11 @@ export function MainWindow({
     const overlay = declaration.overlay;
     const content = runtime.getCanvasOverlayContents().get(overlayId) ?? [];
     const prompt = canvasOverlayPrompt(overlay, content);
-    if (request.control === "prompt" && request.sectionId === prompt.id && prompt.disabled) {
-      return { ok: false, message: OVERLAY_BUSY_MESSAGE };
+    if (request.control === "prompt" && request.sectionId === prompt.id) {
+      if (pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop) {
+        return { ok: false, message: OVERLAY_BUSY_MESSAGE };
+      }
+      if (prompt.disabled) return { ok: false, message: OVERLAY_PROMPT_DISABLED_MESSAGE };
     }
     // Reuse the panel validator for live limits, controls and ownership. The overlay's top-level
     // command owns Send; its prompt.commandId is never trusted as an alternate submit route.
@@ -15382,15 +15421,16 @@ export function MainWindow({
     const { panelId: _panelId, ...input } = resolved.input;
     const parsed = PluginCommandInputSchema.safeParse({ ...input, source: "overlay", overlayId });
     if (!parsed.success) return { ok: false, message: "The overlay action is invalid." };
-    const queueKey = `command:${resolved.commandId}`;
-    if (request.control === "prompt" && pluginCommandQueuesRef.current.has(queueKey)) {
+    if (resolved.commandId === overlay.commandId && pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop) {
+      setStatus(OVERLAY_BUSY_MESSAGE);
       return { ok: false, message: OVERLAY_BUSY_MESSAGE };
     }
+    const queueKey = `command:${resolved.commandId}`;
     // Send acknowledges acceptance immediately so the next draft stays editable. Action buttons
     // instead settle with their command: focus recovery must cover its final content replacement,
     // including Stop. Different commands still run independently, so Stop never waits for Send.
     const accepted = await acceptPluginInput(resolved.commandId, parsed.data);
-    if (accepted.ok && request.control === "button") await pluginCommandQueuesRef.current.get(queueKey);
+    if (accepted.ok && request.control === "button") await pluginCommandQueuesRef.current.get(queueKey)?.completion;
     return accepted;
   };
 
@@ -25112,13 +25152,15 @@ export function MainWindow({
               transcriptSource={pluginRuntime.runtime}
               contentSource={pluginRuntime.runtime}
               openSource={pluginRuntime.runtime}
-              requestPending={pendingPluginCommands.has(`command:${overlay.commandId}`)}
+              onStop={pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop
+                ? () => stopOverlayRequest(pluginId, overlay.commandId) : undefined}
+              stopCommandId={assistantOverlayStopCommand(manifest)}
               documentState={document}
               onAction={request => dispatchOverlayAction(pluginId, overlay.id, request)}
               onInitialize={openCommandId ? async () => {
                 const queueKey = `command:${openCommandId}`;
                 if (!pluginCommandQueuesRef.current.has(queueKey)) await invokeCommandRef.current(openCommandId);
-                await pluginCommandQueuesRef.current.get(queueKey);
+                await pluginCommandQueuesRef.current.get(queueKey)?.completion;
               } : undefined}
               onFocusDrawing={() => canvasRegionRef.current?.focus({ preventScroll: true })}
               panelTitle={panel?.title}

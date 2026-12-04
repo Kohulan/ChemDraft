@@ -1,9 +1,16 @@
-use super::{temp_files, wire::ChooseRequest};
+use super::{picker::SetupLifetime, temp_files, wire::ChooseRequest};
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
 
 const ENDED: &str = "This app chooser does not belong to an active plugin setup.";
 const INVALID_TOKEN: &str = "This plugin setup app chooser token is invalid or already used.";
+const SETUP_LIMIT: Duration = Duration::from_secs(300);
+const TIMED_OUT: &str = "Plugin setup timed out. In Plugins, run setup again.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,12 +64,13 @@ struct Run {
     version: String,
     id: String,
     install_id: String,
+    deadline: Instant,
     chooser: Option<Chooser>,
 }
 
 struct Chooser {
     token: String,
-    used: bool,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl Run {
@@ -89,6 +97,8 @@ impl Setups {
         if state.closed || quitting() {
             return Err(ENDED.into());
         }
+        let now = Instant::now();
+        state.runs.retain(|_, run| run.deadline > now);
         if state.runs.contains_key(&plugin_id) {
             return Err("This plugin already has an active setup app chooser.".into());
         }
@@ -99,6 +109,7 @@ impl Setups {
                 version,
                 id: id.clone(),
                 install_id,
+                deadline: now + SETUP_LIMIT,
                 chooser: None,
             },
         );
@@ -113,21 +124,27 @@ impl Setups {
             let token = nonce()?;
             run.chooser = Some(Chooser {
                 token: token.clone(),
-                used: false,
+                cancel: None,
             });
             Ok(token)
         })
     }
 
-    pub(super) fn consume(&self, invocation: &Invocation, token: &str) -> Result<String, String> {
+    pub(super) fn consume(
+        &self,
+        invocation: &Invocation,
+        token: &str,
+    ) -> Result<(String, SetupLifetime), String> {
         self.with_run(invocation, |run| {
             let chooser = run
                 .chooser
                 .as_mut()
-                .filter(|chooser| chooser.token == token && !chooser.used)
+                .filter(|chooser| chooser.token == token && chooser.cancel.is_none())
                 .ok_or(INVALID_TOKEN)?;
-            chooser.used = true;
-            Ok(run.install_id.clone())
+            // Dropping a setup run wakes its picker even if the user has yet to choose.
+            let (cancel, cancelled) = oneshot::channel();
+            chooser.cancel = Some(cancel);
+            Ok((run.install_id.clone(), (cancelled, run.deadline)))
         })
     }
 
@@ -142,7 +159,7 @@ impl Setups {
             if !run
                 .chooser
                 .as_ref()
-                .is_some_and(|chooser| chooser.token == token && chooser.used)
+                .is_some_and(|chooser| chooser.token == token && chooser.cancel.is_some())
             {
                 return Err(INVALID_TOKEN.into());
             }
@@ -162,6 +179,10 @@ impl Setups {
             .get_mut(&invocation.plugin_id)
             .filter(|run| run.matches(invocation))
             .ok_or(ENDED)?;
+        if Instant::now() >= run.deadline {
+            state.runs.remove(&invocation.plugin_id);
+            return Err(TIMED_OUT.into());
+        }
         use_run(run)
     }
 
@@ -196,7 +217,6 @@ mod tests {
     use super::*;
     use crate::app_handoff::{arming, endpoint::authorize_call, wire};
     use serde_json::json;
-    use std::time::Instant;
 
     const PLUGIN: &str = "org.chemdraft.handoff.crystalBuilder";
     const VERSION: &str = "1.0.0";
@@ -217,7 +237,7 @@ mod tests {
         let invocation = begin(&setups);
         let token = setups.issue(&invocation).unwrap();
         assert!(setups.issue(&invocation).is_err());
-        assert_eq!(setups.consume(&invocation, &token).unwrap(), "installed");
+        assert_eq!(setups.consume(&invocation, &token).unwrap().0, "installed");
         assert!(setups.consume(&invocation, &token).is_err());
         setups
             .finish_choice(&invocation, &token, || Ok(()))
@@ -235,6 +255,36 @@ mod tests {
         let restarted = begin(&setups);
         setups.finish(&invocation);
         assert!(setups.issue(&restarted).is_ok());
+    }
+
+    #[test]
+    fn expired_setup_cancels_its_picker_without_saving_and_can_restart() {
+        let setups = Setups::default();
+        let invocation = begin(&setups);
+        let token = setups.issue(&invocation).unwrap();
+        let (_, (mut cancelled, deadline)) = setups.consume(&invocation, &token).unwrap();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(remaining <= SETUP_LIMIT && !remaining.is_zero());
+        setups
+            .0
+            .lock()
+            .unwrap()
+            .runs
+            .get_mut(PLUGIN)
+            .unwrap()
+            .deadline = Instant::now();
+        assert_eq!(
+            setups
+                .finish_choice::<()>(&invocation, &token, || panic!("expired choice saved"))
+                .unwrap_err(),
+            TIMED_OUT
+        );
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        let next = begin(&setups);
+        assert!(setups.issue(&next).is_ok());
     }
 
     #[test]

@@ -191,9 +191,15 @@ pub(super) struct RunRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct OpenRequest {
     pub candidate: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub include_filed: Option<bool>,
 }
 
 /// API 0.1.29: alternative inputs, tried in order after a completed attempt whose report meets
@@ -572,8 +578,14 @@ pub(super) enum CandidateResult {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(super) enum OpenResult {
-    Opened,
-    Failed { code: SendCode, message: String },
+    Opened {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filed: Option<String>,
+    },
+    Failed {
+        code: SendCode,
+        message: String,
+    },
 }
 
 pub(super) fn encode(value: impl Serialize) -> Result<Value, String> {

@@ -1,3 +1,4 @@
+import { createEmptyDocument } from "@chemdraft/chem-core";
 import { AssistantCapabilityPermissions, parsePluginManifest, type PluginSetupContext } from "@chemdraft/plugin-api";
 import { describe, expect, it, vi } from "vitest";
 import { PluginHost, type PluginSetupAppChooser, type RegisterPluginOptions } from "./index";
@@ -52,6 +53,9 @@ describe("PluginHost setup", () => {
     } };
     host.registerPlugin(manifest, options);
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("cancelled");
+    expect(() => host.assertPluginToolReady(id)).toThrow(expect.objectContaining({
+      code: "unavailable", message: expect.stringContaining("needs setup")
+    }));
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("unchanged");
     await expect(host.runPluginSetup(manifest, options, { force: true })).resolves.toBe("complete");
     await expect(host.runPluginSetup(manifest, options, { force: true })).resolves.toBe("cancelled");
@@ -76,6 +80,37 @@ describe("PluginHost setup", () => {
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("complete");
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("unchanged");
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("times out the whole setup and can retry even if the chooser and its cleanup never answer", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
+    const choosing = deferred();
+    const pending = deferred();
+    const close = vi.fn(() => pending.promise);
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({
+        async chooseApp() { choosing.resolve(); await pending.promise; return { status: "cancelled" }; },
+        close
+      })
+    });
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps }) => {
+      await apps!.chooseApp({ purpose: "Choose a companion app" });
+    } };
+    host.registerPlugin(manifest, options);
+    vi.useFakeTimers();
+    try {
+      const result = host.runPluginSetup(manifest, options);
+      const timedOut = expect(result).rejects.toThrow("Plugin setup timed out. In Plugins, run setup again.");
+      await choosing.promise;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await timedOut;
+      expect(close).toHaveBeenCalledOnce();
+      await expect(host.runPluginSetup(manifest, { ...options, onSetup: () => {} })).resolves.toBe("complete");
+    } finally {
+      pending.resolve();
+      vi.useRealTimers();
+    }
   });
 
   it.each(["returns", "aborts"] as const)("closes a pending native chooser when setup %s", async end => {
@@ -130,10 +165,12 @@ describe("PluginHost setup", () => {
       onAssistantToolCall: async () => { await assistant.promise; return { content: [] }; }
     };
     host.registerPlugin(manifest, options);
+    await host.runPluginSetup(manifest, { onSetup: async () => {} });
     const running = host.invokeCommand(commandId);
     const abort = new AbortController();
     const tool = host.invokeAssistantTool(id, { sessionId: "session", name: "tool", input: {} }, abort.signal, []);
     abort.abort();
+    host.forgetPluginSetup(id);
     await expect(host.runPluginSetup(manifest, options, { force: true })).rejects.toThrow("Finish using");
     const preparing = host.runPluginSetup(manifest, options);
     const duplicate = host.runPluginSetup(manifest, options);
@@ -147,5 +184,79 @@ describe("PluginHost setup", () => {
     expect(onSetup).toHaveBeenCalledTimes(1);
     setup.resolve();
     await expect(Promise.all([preparing, duplicate])).resolves.toEqual(["complete", "complete"]);
+  });
+
+  it("rejects request-bound tools while setup waits for the command that opened the request", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["document.read", "selection.read"] });
+    const document = createEmptyDocument();
+    const opened = deferred();
+    const callTool = deferred();
+    const handler = vi.fn();
+    const host = new PluginHost({
+      getActiveDocument: () => document, getActiveDocumentKey: () => "document",
+      captureRequestDocument: () => ({ key: "document", read: () => document }),
+      toolSessions: {
+        open: async (binding, { requestId }) => {
+          opened.resolve();
+          await callTool.promise;
+          await expect(binding.invoke({ name: "read", requestId, sessionId: "session", input: {} },
+            new AbortController().signal, true, {})).resolves.toMatchObject({ ok: false, error: {
+              code: "unavailable", message: "Setup Test is still being set up. Finish setup in Plugins and try again."
+            } });
+          return { sessionId: "session", tools: [] };
+        },
+        close: async () => {}
+      }
+    });
+    const options: RegisterPluginOptions = { onSetup: vi.fn(), onToolCall: handler, commandHandlers: {
+      [commandId]: async context => {
+        const request = await context.requests!.begin({ label: "Read" });
+        if (!request.ok) throw new Error(request.error.message);
+        return context.toolSessions!.open({ requestId: request.value.requestId, definitions: [] });
+      }
+    } };
+    host.registerPlugin(manifest, options);
+    const command = host.invokeCommand(commandId);
+    await opened.promise;
+    const setup = host.runPluginSetup(manifest, options);
+    expect(host.isPluginSetupRunning(id)).toBe(true);
+    expect(options.onSetup).not.toHaveBeenCalled();
+    callTool.resolve();
+    await expect(command).resolves.toMatchObject({ ok: true });
+    await expect(setup).resolves.toBe("complete");
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("leaves picker timeouts to the native chooser and releases setup when it times out", async () => {
+    vi.useFakeTimers();
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
+    const timeout = deferred();
+    const close = vi.fn(async () => {});
+    const chooseApp = vi.fn(async () => {
+      await timeout.promise;
+      throw new Error("The app picker timed out.");
+    });
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({ chooseApp, close })
+    });
+    const options: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps }) => {
+      await apps!.chooseApp({ purpose: "Choose a companion app" });
+    } };
+    host.registerPlugin(manifest, options);
+    try {
+      const timedOut = expect(host.runPluginSetup(manifest, options)).rejects.toThrow("The app picker timed out.");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(chooseApp).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(240_000);
+      expect(host.isPluginSetupRunning(id)).toBe(true);
+      expect(close).not.toHaveBeenCalled();
+      timeout.resolve();
+      await timedOut;
+      expect(close).toHaveBeenCalledOnce();
+      expect(host.isPluginSetupRunning(id)).toBe(false);
+      expect(() => host.assertPluginToolReady(id)).toThrow("needs setup");
+      await expect(host.runPluginSetup(manifest, { onSetup: async () => {} }, { force: true })).resolves.toBe("complete");
+    } finally { vi.useRealTimers(); }
   });
 });

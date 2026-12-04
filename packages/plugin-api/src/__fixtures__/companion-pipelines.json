@@ -13,6 +13,57 @@
   "cases": [
     { "name": "XYZ input and a Windows .EXE", "valid": true, "overrides": {} },
     {
+      "name": "workspace output with a declared extension",
+      "valid": true,
+      "overrides": {
+        "open": { "step": "build", "jsonField": "filed", "extension": "cif" },
+        "steps": [
+          { "id": "preflight", "args": ["capabilities", "--json"], "timeoutSeconds": 5 },
+          { "id": "build", "args": ["--workspace={workspaceDir}", "--json"], "timeoutSeconds": 5 }
+        ]
+      }
+    },
+    {
+      "name": "workspace without automatic output selection",
+      "valid": true,
+      "overrides": {
+        "steps": [
+          { "id": "preflight", "args": ["capabilities", "--json"], "timeoutSeconds": 5 },
+          { "id": "build", "args": ["--workspace", "{workspaceDir}", "--json"], "timeoutSeconds": 5 }
+        ]
+      }
+    },
+    {
+      "name": "JSON output without a workspace",
+      "valid": false,
+      "overrides": { "open": { "step": "build", "jsonField": "filed", "extension": "cif" } }
+    },
+    {
+      "name": "undeclared JSON output step",
+      "valid": false,
+      "overrides": { "open": { "step": "missing", "jsonField": "filed", "extension": "cif" } }
+    },
+    {
+      "name": "preflight cannot select a candidate output",
+      "valid": false,
+      "overrides": { "open": { "step": "preflight", "jsonField": "filed", "extension": "cif" } }
+    },
+    {
+      "name": "JSON output field is a top-level key",
+      "valid": false,
+      "overrides": { "open": { "step": "build", "jsonField": "output.filed", "extension": "cif" } }
+    },
+    {
+      "name": "JSON output extension must be allowlisted",
+      "valid": false,
+      "overrides": { "open": { "step": "build", "jsonField": "filed", "extension": "exe" } }
+    },
+    {
+      "name": "JSON output extension is required",
+      "valid": false,
+      "overrides": { "open": { "step": "build", "jsonField": "filed" } }
+    },
+    {
       "name": "no input",
       "valid": true,
       "overrides": { "steps": [{ "id": "preflight", "args": ["capabilities", "--json"], "timeoutSeconds": 5 }] }

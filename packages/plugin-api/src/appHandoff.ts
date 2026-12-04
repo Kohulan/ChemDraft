@@ -121,12 +121,21 @@ export const PluginCompanionStepSchema = z.object({
   timeoutSeconds: z.number().int().positive().max(limits.stepSeconds)
 }).strict();
 
+const companionOpenSchema = z.object({
+  step: companionId,
+  jsonField: z.string().max(64).refine(name =>
+    parameterName.safeParse(name).success && name !== "constructor" && name !== "prototype",
+  "A companion output needs a safe top-level JSON field name."),
+  extension: PluginHandoffExtensionSchema
+}).strict();
+
 export const PluginCompanionPipelineSchema = z.object({
   id: companionId,
   tool: z.object({ macos: relativeToolPath("macos"), windows: relativeToolPath("windows") }).strict(),
   testedVersions: z.array(nonempty.max(80).regex(/^[A-Za-z0-9.+_-]+$/u)).min(1),
   steps: z.array(PluginCompanionStepSchema).min(1),
-  combinations: z.record(companionId, PluginCompanionCombinationSchema)
+  combinations: z.record(companionId, PluginCompanionCombinationSchema),
+  open: companionOpenSchema.optional()
 }).strict().superRefine((pipeline, ctx) => {
   const refuse = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
   const preflight = pipeline.steps[0];
@@ -149,6 +158,7 @@ export const PluginCompanionPipelineSchema = z.object({
   if (inputSteps.length > 1) refuse(["steps"], "Declare only one input file per companion pipeline.");
   const stepIds = new Set<string>();
   let previousHasOutput = false;
+  let passedWorkspace = false;
   pipeline.steps.forEach((step, stepIndex) => {
     if (stepIds.has(step.id)) refuse(["steps", stepIndex, "id"], `Duplicate companion step id "${step.id}".`);
     stepIds.add(step.id);
@@ -172,6 +182,8 @@ export const PluginCompanionPipelineSchema = z.object({
         refuse(path, "A companion placeholder must fill one argument or follow a fixed key= prefix.");
       } else if (placeholder === "inputDir" || placeholder === "inputStem") {
         if (!inputSteps.length) refuse(path, `{${placeholder}} requires a declared pipeline input file.`);
+      } else if (placeholder === "workspaceDir") {
+        passedWorkspace = true;
       } else if (placeholder === "previousOutput") {
         if (!previousHasOutput) refuse(path, "{previousOutput} requires an output file from the preceding step.");
       } else if (placeholder.startsWith("outputFile:")) {
@@ -196,8 +208,14 @@ export const PluginCompanionPipelineSchema = z.object({
         refuse(path, `Undeclared companion placeholder {${placeholder}}.`);
       }
     });
+    if (pipeline.open?.step === step.id && !passedWorkspace) {
+      refuse(["open", "step"], "Use {workspaceDir} at or before the companion output step.");
+    }
     previousHasOutput = outputExtension !== undefined;
   });
+  if (pipeline.open && (pipeline.open.step === "preflight" || !stepIds.has(pipeline.open.step))) {
+    refuse(["open", "step"], "A companion output must name a declared step after preflight.");
+  }
 });
 
 export type PluginCompanionPipeline = z.infer<typeof PluginCompanionPipelineSchema>;

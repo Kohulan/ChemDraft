@@ -4,7 +4,7 @@ import {
   type PluginAssistantToolDescriptor, type PluginAssistantAPI, type PluginAssistantToolResult, type PluginManifest
 } from "@chemdraft/plugin-api";
 import { assertLegacyWritePages, beginScopedRepeatUnitCleanup, finishScopedRepeatUnitCleanup, insertionPins, legacyWriteScopePages, withPins,
-  pinObject, RequestWriteError, writePatchOps, type PagePin, type PluginHost, type PluginHostAssistant, type PluginHostOptions,
+  pinObject, RequestWriteError, untilAborted, writePatchOps, type PagePin, type PluginHost, type PluginHostAssistant, type PluginHostOptions,
   type PluginWriteScopePages, type ScopedRepeatUnitCleanup, type SharedAssistantRequestBinding } from "@chemdraft/plugin-host";
 import { PluginWriteGateTimeoutError, type PluginWriteGate } from "../plugins/applyPluginDocumentPatch";
 import { runThumbnail } from "./runThumbnail";
@@ -63,6 +63,7 @@ interface Request {
 export interface HandoffArming {
   armAssistantToolHandoff(input: { pluginId: string; requestId: string; invocationId: string; timeoutMs: number }): Promise<void>;
   disarmAssistantToolHandoff(input: { pluginId: string; invocationId: string }): Promise<void>;
+  disarmAssistantRequestHandoffs?(requestId: string): Promise<void>;
 }
 
 const unavailableHandoffArming: HandoffArming = {
@@ -359,9 +360,7 @@ export class AssistantToolsController implements PluginHostAssistant {
 
   async endRequest(plugin: Plugin, { requestId }: { requestId: string }) {
     const request = this.ownedRequest(plugin, requestId);
-    request.releaseOwner?.();
-    request.ended = true;
-    request.cancellations.forEach(stop => stop.abort());
+    this.stopRequestCalls(requestId, request);
     // Mark ended before awaiting IPC, so a queued bridge call cannot write meanwhile.
     try {
       const result = request.transactions.endAssistantTransaction(requestId, { touchedIds: [...request.touched] });
@@ -459,12 +458,19 @@ export class AssistantToolsController implements PluginHostAssistant {
     for (const [id, request] of this.requests) if (request.tabId === tabId) this.abandonRequest(id, request);
   }
   private abandonRequest(id: string, request: Request, reason?: Error): void {
-    request.releaseOwner?.();
-    request.ended = true;
-    request.cancellations.forEach(stop => stop.abort(reason));
+    this.stopRequestCalls(id, request, reason);
     try { request.transactions.endAssistantTransaction(id, { touchedIds: [...request.touched] }); } catch { /* Tab already closed. */ }
     this.requests.delete(id);
     void this.closeRequestSessions(id).catch(() => {});
+  }
+  private stopRequestCalls(id: string, request: Request, reason?: Error): void {
+    request.releaseOwner?.();
+    request.ended = true;
+    request.cancellations.forEach(stop => stop.abort(reason));
+    // Native can revoke the whole request even if the arm token reply has not reached TS.
+    void this.options.handoffArming?.disarmAssistantRequestHandoffs?.(id).catch(() => {
+      console.warn("Assistant request handoffs could not be disarmed.");
+    });
   }
   private async callExtra(plugin: Plugin, requestId: string, sessionId: string,
     input: { name: string; input: unknown }, callId: string, shared?: SharedTool): Promise<PluginAssistantToolResult> {
@@ -572,6 +578,7 @@ export class AssistantToolsController implements PluginHostAssistant {
       check
     };
     check();
+    host.assertPluginToolReady(pluginId);
     if (!owner.permissions.has("apps.handoff") || !owner.permissions.has("native.execute")) {
       return host.invokeSharedAssistantTool(owner, call, signal, binding);
     }
@@ -581,16 +588,20 @@ export class AssistantToolsController implements PluginHostAssistant {
     const invocationId = `${call.name}-${crypto.randomUUID()}`;
     let disarming: Promise<void> | undefined;
     const disarm = () => disarming ??= Promise.resolve().then(() => handoff.disarmAssistantToolHandoff({ pluginId, invocationId }));
-    const disarmOnAbort = () => { void disarm().catch(() => console.warn(`Shared assistant tool handoff could not be disarmed for "${pluginId}".`)); };
-    signal.addEventListener("abort", disarmOnAbort, { once: true });
+    const disarmInBackground = () => { void disarm().catch(() => console.warn(`Shared assistant tool handoff could not be disarmed for "${pluginId}".`)); };
+    signal.addEventListener("abort", disarmInBackground, { once: true });
+    let completed = false;
     try {
       // The native backup uses the tool's own budget, which includes time waiting for the user.
-      await handoff.armAssistantToolHandoff({ pluginId, requestId, invocationId, timeoutMs });
+      await untilAborted(signal, () => handoff.armAssistantToolHandoff({ pluginId, requestId, invocationId, timeoutMs }));
       check();
-      return await host.invokeSharedAssistantTool(owner, call, signal, binding, invocationId);
+      const result = await host.invokeSharedAssistantTool(owner, call, signal, binding, invocationId);
+      completed = true;
+      return result;
     } finally {
-      signal.removeEventListener("abort", disarmOnAbort);
-      await disarm();
+      signal.removeEventListener("abort", disarmInBackground);
+      if (completed && !signal.aborted) await untilAborted(signal, disarm);
+      else disarmInBackground();
     }
   }
 

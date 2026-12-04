@@ -11,6 +11,7 @@ mod runner;
 mod setup;
 mod temp_files;
 mod wire;
+mod workspace;
 
 #[cfg(test)]
 mod tests;

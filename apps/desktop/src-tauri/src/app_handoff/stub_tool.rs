@@ -2,6 +2,7 @@
 use std::{
     env, fs,
     io::{self, Read, Write},
+    path::PathBuf,
     process::{self, Command, Stdio},
     thread,
     time::Duration,
@@ -72,12 +73,53 @@ fn main() {
                 .lines()
                 .nth(3)
                 .and_then(|line| line.split_whitespace().nth(1)?.parse::<f64>().ok())
-                .map_or_else(|| "6.000".into(), |x| format!("{:.3}", (1.006 - x) * 1000.0));
+                .map_or_else(
+                    || "6.000".into(),
+                    |x| format!("{:.3}", (1.006 - x) * 1000.0),
+                );
             println!("{{\"ok\":true,\"tables\":[{{\"rows\":[{{\"label\":\"Joint twist left\",\"value\":\"{twist}\"}}]}}]}}");
         }
         "inspect" => {
             assert_eq!(fs::read_to_string(&args[1]).unwrap(), "stub cif");
             println!("{{\"formula\":\"CX\",\"n_atoms\":2}}");
+        }
+        "workspace-output" => {
+            let workspace = std::path::Path::new(args[1].strip_prefix("workspace=").unwrap());
+            assert_eq!(workspace.as_os_str(), std::ffi::OsStr::new(&args[2]));
+            let unique = env::current_dir().unwrap().file_name().unwrap().to_owned();
+            let directory = workspace.join("Filed results").join(unique);
+            fs::create_dir_all(&directory).unwrap();
+            let path = match args[3].as_str() {
+                "bad-json" => {
+                    println!("broken");
+                    return;
+                }
+                "missing-field" => {
+                    println!("{{\"ok\":true}}");
+                    return;
+                }
+                "outside" => env::current_dir().unwrap().join("demo.cif"),
+                "wrong-extension" => directory.join("demo.txt"),
+                "no-file" => directory.join("missing.cif"),
+                "stale" | "shared" => workspace.join("shared.cif"),
+                "directory" => {
+                    let path = directory.join("directory.cif");
+                    fs::create_dir(&path).unwrap();
+                    path
+                }
+                _ => directory.join("demo.CIF"),
+            };
+            if !matches!(args[3].as_str(), "no-file" | "directory" | "stale") {
+                let text = if args[3] == "shared" { args[4].as_str() } else { "filed result" };
+                fs::write(&path, text).unwrap();
+            }
+            fs::write(PathBuf::from(&args[4]), "stub cif").unwrap();
+            let path = path
+                .to_str()
+                .unwrap()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            println!("{{\"filed\":\"{path}\"}}");
         }
         "pipes" => {
             let stderr = thread::spawn(move || {

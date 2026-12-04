@@ -1,13 +1,41 @@
 use super::{command_line::Platform, identity};
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", windows, test))]
+use std::time::Duration;
+use std::time::Instant;
 use tauri::WebviewWindow;
+use tokio::sync::oneshot;
+
+#[cfg(windows)]
+#[path = "picker/windows.rs"]
+mod windows_picker;
+#[cfg(windows)]
+use windows_picker::platform_pick;
+
+#[cfg(any(target_os = "macos", windows, test))]
+const SETUP_PICKER_TIMEOUT: Duration = Duration::from_secs(240);
+#[cfg(any(target_os = "macos", windows, test))]
+const DISMISS_GRACE: Duration = Duration::from_secs(2);
+type Picked = Result<Option<PathBuf>, String>;
+pub(super) type SetupLifetime = (oneshot::Receiver<()>, Instant);
+
+#[cfg(target_os = "macos")]
+type Answer = oneshot::Sender<Picked>;
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct PickerWindow {
+    handle: Option<usize>,
+    dismissed: bool,
+}
 
 pub(super) async fn pick(
     window: &WebviewWindow,
     platform: Platform,
     purpose: String,
-) -> Result<Option<PathBuf>, String> {
-    let picked = platform_pick(window, purpose).await?;
+    setup: Option<SetupLifetime>,
+) -> Picked {
+    let picked = platform_pick(window, purpose, setup).await?;
     if picked
         .as_ref()
         .is_some_and(|path| !identity::valid_pick(platform, path))
@@ -20,91 +48,121 @@ pub(super) async fn pick(
     Ok(picked)
 }
 
-#[cfg(target_os = "macos")]
-async fn platform_pick(window: &WebviewWindow, purpose: String) -> Result<Option<PathBuf>, String> {
-    use tauri_plugin_dialog::DialogExt;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    window
-        .dialog()
-        .file()
-        .set_parent(window)
-        .set_title(picker_title(&purpose))
-        .set_directory("/Applications")
-        .add_filter("Applications", &["app"])
-        .pick_file(move |path| {
-            let _ = tx.send(path);
-        });
-    rx.await
+#[cfg(any(target_os = "macos", windows, test))]
+pub(super) async fn wait_for_pick(
+    mut answer: oneshot::Receiver<Picked>,
+    setup: Option<SetupLifetime>,
+    dismiss: impl FnOnce(),
+) -> Picked {
+    if let Some((mut cancelled, deadline)) = setup {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let error = tokio::select! {
+            biased;
+            _ = &mut cancelled => "This app chooser does not belong to an active plugin setup.",
+            _ = tokio::time::sleep(remaining.min(SETUP_PICKER_TIMEOUT)) => "The app picker timed out. In Plugins, run setup again.",
+            result = &mut answer => return result.map_err(|_| "The app picker closed unexpectedly.")?,
+        };
+        // Give the platform time to close. A choice racing with dismissal is discarded.
+        dismiss();
+        let _ = tokio::time::timeout(DISMISS_GRACE, &mut answer).await;
+        return Err(error.into());
+    }
+    answer
+        .await
         .map_err(|_| "The app picker closed unexpectedly.")?
-        .map(|path| {
-            path.into_path()
-                .map_err(|_| "Choose a local .app bundle.".to_owned())
-        })
-        .transpose()
 }
 
-#[cfg(windows)]
-async fn platform_pick(window: &WebviewWindow, purpose: String) -> Result<Option<PathBuf>, String> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
-    use windows_sys::Win32::UI::{
-        Controls::Dialogs::*,
-        Shell::{SHGetFolderPathW, CSIDL_PROGRAMS},
+#[cfg(target_os = "macos")]
+async fn platform_pick(
+    window: &WebviewWindow,
+    purpose: String,
+    setup: Option<SetupLifetime>,
+) -> Picked {
+    use block2::RcBlock;
+    use objc2::{rc::Retained, MainThreadMarker};
+    use objc2_app_kit::{NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSWindow};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+    use std::{
+        cell::RefCell,
+        sync::{Arc, Mutex},
     };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let picker = Arc::new(Mutex::new(PickerWindow::default()));
+    let presented = picker.clone();
     let owner = window.clone();
-    crate::run_on_main_thread_blocking(window, move || {
-        let mut directory = [0u16; 260];
-        let mut file = vec![0u16; 32768];
-        let filter: Vec<u16> = "Applications (*.exe)\0*.exe\0\0".encode_utf16().collect();
-        let title: Vec<u16> = picker_title(&purpose)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let hwnd = owner
-            .hwnd()
-            .map_err(|_| "The native app picker has no document owner.")?
-            .0;
-        // OFN_NODEREFERENCELINKS preserves the picked .lnk, which the host rejects after the picker.
-        unsafe {
-            let directory_ok = SHGetFolderPathW(
-                hwnd.cast(),
-                CSIDL_PROGRAMS as i32,
-                ptr::null_mut(),
-                0,
-                directory.as_mut_ptr(),
-            ) >= 0;
-            let mut dialog = OPENFILENAMEW {
-                lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-                hwndOwner: hwnd.cast(),
-                lpstrFilter: filter.as_ptr(),
-                lpstrFile: file.as_mut_ptr(),
-                nMaxFile: file.len() as u32,
-                lpstrInitialDir: if directory_ok {
-                    directory.as_ptr()
-                } else {
-                    ptr::null()
-                },
-                lpstrTitle: title.as_ptr(),
-                Flags: OFN_EXPLORER
-                    | OFN_FILEMUSTEXIST
-                    | OFN_PATHMUSTEXIST
-                    | OFN_NOCHANGEDIR
-                    | OFN_NODEREFERENCELINKS,
-                ..Default::default()
+    window
+        .run_on_main_thread(move || {
+            let (Some(main), Ok(raw_owner)) = (MainThreadMarker::new(), owner.ns_window()) else {
+                let _ = tx.send(Err("The native app picker has no document owner.".into()));
+                return;
             };
-            if GetOpenFileNameW(&mut dialog) == 0 {
-                return if CommDlgExtendedError() == 0 {
+            // The document and panel are AppKit windows on the main thread.
+            let owner = unsafe { &*raw_owner.cast::<NSWindow>() };
+            let panel = NSOpenPanel::openPanel(main);
+            panel.setMessage(Some(&NSString::from_str(&picker_title(&purpose))));
+            panel.setDirectoryURL(Some(&NSURL::fileURLWithPath_isDirectory(
+                &NSString::from_str("/Applications"),
+                true,
+            )));
+            panel.setCanChooseFiles(true);
+            panel.setCanChooseDirectories(false);
+            // Match the existing file dialog's extension filter without adding another framework.
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(
+                "app",
+            )])));
+            {
+                let mut state = presented.lock().unwrap();
+                if state.dismissed {
+                    let _ = tx.send(Ok(None));
+                    return;
+                }
+                state.handle = Some(Retained::as_ptr(&panel) as usize);
+            }
+            let answer: RefCell<Option<Answer>> = RefCell::new(Some(tx));
+            let picked_panel = panel.clone();
+            let completed = RcBlock::new(move |response| {
+                presented.lock().unwrap().handle = None;
+                picked_panel.orderOut(None);
+                let result = if response == NSModalResponseOK {
+                    picked_panel
+                        .URL()
+                        .and_then(|url| url.path())
+                        .map(|path| Some(PathBuf::from(path.to_string())))
+                        .ok_or_else(|| "Choose a local .app bundle.".into())
+                } else if response == NSModalResponseCancel {
                     Ok(None)
                 } else {
                     Err("The native app picker could not open.".into())
                 };
+                if let Some(answer) = answer.borrow_mut().take() {
+                    let _ = answer.send(result);
+                }
+            });
+            panel.beginSheetModalForWindow_completionHandler(owner, &completed);
+        })
+        .map_err(|error| error.to_string())?;
+    wait_for_pick(rx, setup, || {
+        picker.lock().unwrap().dismissed = true;
+        let owner = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let id = picker.lock().unwrap().handle;
+            if let (Some(id), Ok(raw_owner)) = (id, owner.ns_window()) {
+                let owner = unsafe { &*raw_owner.cast::<NSWindow>() };
+                // Match this picker among the visible and queued sheets.
+                if let Some(sheet) = owner
+                    .sheets()
+                    .to_vec()
+                    .into_iter()
+                    .find(|sheet| Retained::as_ptr(sheet) as usize == id)
+                {
+                    owner.endSheet_returnCode(&sheet, NSModalResponseCancel);
+                }
             }
-        }
-        let end = file
-            .iter()
-            .position(|ch| *ch == 0)
-            .ok_or("The app picker returned an invalid path.")?;
-        Ok(Some(PathBuf::from(OsString::from_wide(&file[..end]))))
-    })?
+        });
+    })
+    .await
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -120,6 +178,47 @@ fn picker_title(purpose: &str) -> String {
 async fn platform_pick(
     _window: &WebviewWindow,
     _purpose: String,
-) -> Result<Option<PathBuf>, String> {
+    _setup: Option<SetupLifetime>,
+) -> Picked {
     Err("The handoff app picker is available on macOS and Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_choice_that_wins_the_deadline_is_returned_without_dismissing() {
+        let (_setup, cancelled) = oneshot::channel();
+        let (answer, reply) = oneshot::channel();
+        let choice = PathBuf::from("Chosen app");
+        answer.send(Ok(Some(choice.clone()))).unwrap();
+        let picked = wait_for_pick(
+            reply,
+            Some((cancelled, Instant::now() + Duration::from_secs(60))),
+            || {
+                panic!("picker dismissed after a choice");
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(picked, Some(choice));
+    }
+
+    #[tokio::test]
+    async fn a_picker_that_never_acknowledges_dismissal_still_times_out() {
+        let (_setup, cancelled) = oneshot::channel();
+        let (_answer, reply) = oneshot::channel();
+        let dismissed = std::cell::Cell::new(false);
+        let picked = tokio::time::timeout(
+            DISMISS_GRACE + Duration::from_secs(5),
+            wait_for_pick(reply, Some((cancelled, Instant::now())), || {
+                dismissed.set(true)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(dismissed.get());
+        assert!(picked.unwrap_err().contains("The app picker timed out"));
+    }
 }

@@ -3,17 +3,19 @@ use super::identity::App;
 use super::{
     arming::{ApprovedBuild, ApprovedRetry, ResultSession, State, Submission, RACE},
     catalog,
-    command_line::{open_command, Pipeline, Platform},
+    command_line::{companion_open_command, Pipeline, Platform, Values},
     consent::{ListedConsent, Row, Store},
     dialogs::{self, Action},
     endpoint::{main_only, setup_call, BuildHost, BuildJob, JobError, State as Endpoint},
-    identity, retry,
-    runner::{self, CaptureError, ChildProcess},
+    identity, picker, retry,
+    runner::{self, CaptureError, ChildProcess, RunFiles},
     setup,
     temp_files::{self, TempFiles},
     wire::{
-        Call, Extension, Input, Request, Retry, RetryCondition, RunCode, RunResult, StepResult,
+        Call, ChooseResult, ChosenApp, Extension, Input, Request, Retry, RetryCondition, RunCode,
+        RunResult, StepResult,
     },
+    workspace,
 };
 use serde_json::{json, Value};
 use std::{
@@ -31,6 +33,7 @@ use std::{
 
 mod launch_race;
 mod parameters;
+mod workspaces;
 
 const PLUGIN: &str = "org.chemdraft.handoff.crystalBuilder";
 const COMMAND: &str = "plugin.crystalBuilder.build";
@@ -130,10 +133,7 @@ fn both_platform_command_lines_preserve_one_argument_per_template_slot() {
         pipeline.tool_path(Platform::Windows).unwrap(),
         Path::new("bin").join("XTAL~1.exe")
     );
-    for (platform, directory) in [
-        (Platform::Mac, Path::new("/tmp/A β")),
-        (Platform::Windows, Path::new(r"C:\Users\DEVNAM~1\A β")),
-    ] {
+    for directory in [Path::new("/tmp/A β"), Path::new(r"C:\Users\DEVNAM~1\A β")] {
         let args = pipeline
             .render(&pipeline.steps[1], "small", directory, "cdx_example", None)
             .unwrap();
@@ -160,30 +160,6 @@ fn both_platform_command_lines_preserve_one_argument_per_template_slot() {
                 "--json".into()
             ]
         );
-        let (program, args) = open_command(
-            platform,
-            Path::new("Mol.app"),
-            Path::new("Mol.exe"),
-            &output,
-        );
-        match platform {
-            Platform::Mac => {
-                assert_eq!(program, Path::new("/usr/bin/open"));
-                assert_eq!(
-                    args,
-                    [
-                        "-a".into(),
-                        "Mol.app".into(),
-                        "--".into(),
-                        output.into_os_string()
-                    ]
-                );
-            }
-            Platform::Windows => {
-                assert_eq!(program, Path::new("Mol.exe"));
-                assert_eq!(args, [output.into_os_string()]);
-            }
-        }
     }
 }
 
@@ -943,7 +919,9 @@ fn provenance_follows_the_native_build_identifier() {
 }
 
 #[tokio::test]
-async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_is_open() {
+async fn setup_saves_only_a_live_choice_and_dismisses_the_picker_on_timeout_or_finish() {
+    use tokio::sync::oneshot;
+
     let dir = TestDir::new();
     let version = "1.0.0";
     let package = dir.0.join("installed-plugins").join(PLUGIN);
@@ -970,7 +948,7 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
             platform,
             action,
             read,
-            |_, _| async { Ok(None::<()>) },
+            |_, _, _| async { Ok(None::<()>) },
             |_, _, _, ()| panic!("no picker should be saved"),
         )
     };
@@ -983,11 +961,19 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
             },
         )
     };
-    for (finished, message) in [
-        (false, "The plugin installation changed during setup."),
+    for (scenario, error) in [
+        ("choose", None),
         (
-            true,
-            "This app chooser does not belong to an active plugin setup.",
+            "reinstall",
+            Some("The plugin installation changed during setup."),
+        ),
+        (
+            "timeout",
+            Some("The app picker timed out. In Plugins, run setup again."),
+        ),
+        (
+            "finish",
+            Some("This app chooser does not belong to an active plugin setup."),
         ),
     ] {
         install(INSTALL_ID);
@@ -1014,8 +1000,19 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
                 },
             )
         };
-        let (opened, opened_rx) = tokio::sync::oneshot::channel();
-        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        let (opened, opened_rx) = oneshot::channel();
+        let (reply, reply_rx) = oneshot::channel();
+        let reply = RefCell::new(Some(reply));
+        let saved = Cell::new(false);
+        let dismissed = Cell::new(false);
+        let submit_choice = || {
+            reply
+                .borrow_mut()
+                .take()
+                .unwrap()
+                .send(Ok(Some(PathBuf::from("Chosen app"))))
+                .unwrap();
+        };
         let choose = setup_call(
             &endpoint,
             Ok(Platform::Mac),
@@ -1027,26 +1024,58 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
                 },
             },
             read,
-            |_, _| async move {
+            |_, _, (cancelled, _)| async {
                 opened.send(()).unwrap();
-                reply_rx.await.unwrap();
-                Ok(Some(()))
+                let timeout = if scenario == "timeout" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(60)
+                };
+                picker::wait_for_pick(
+                    reply_rx,
+                    Some((cancelled, Instant::now() + timeout)),
+                    || {
+                        dismissed.set(true);
+                        // Model a selection racing with the platform closing its dialog.
+                        submit_choice();
+                    },
+                )
+                .await
             },
-            |_, _, _, ()| panic!("a stale choice must not be saved"),
+            |_, _, _, path| {
+                assert_eq!(path, PathBuf::from("Chosen app"));
+                saved.set(true);
+                Ok(ChooseResult::Chosen {
+                    app: ChosenApp {
+                        app_id: APP_ID.into(),
+                        display_name: "Chosen app".into(),
+                    },
+                })
+            },
         );
         let invalidate = async {
             opened_rx.await.unwrap();
-            if finished {
-                assert_eq!(finish().await.unwrap(), Value::Null);
-                assert!(issue().await.is_err());
-                assert!(begin().await.is_ok());
-            } else {
-                install("reinstalled-while-open");
+            match scenario {
+                "finish" => {
+                    assert_eq!(finish().await.unwrap(), Value::Null);
+                    assert!(issue().await.is_err());
+                }
+                "timeout" => {}
+                "reinstall" => {
+                    install("reinstalled-while-open");
+                    submit_choice();
+                }
+                _ => submit_choice(),
             }
-            reply.send(()).unwrap();
         };
         let (result, ()) = tokio::join!(choose, invalidate);
-        assert_eq!(result.unwrap_err(), message);
+        if let Some(error) = error {
+            assert_eq!(result.unwrap_err(), error);
+        } else {
+            assert_eq!(result.unwrap()["app"]["appId"], APP_ID);
+        }
+        assert_eq!(saved.get(), scenario == "choose");
+        assert_eq!(dismissed.get(), matches!(scenario, "timeout" | "finish"));
         // In particular, repeating a finish after a lost IPC acknowledgement is harmless.
         assert_eq!(finish().await.unwrap(), Value::Null);
     }
@@ -1118,7 +1147,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         runner::run(
             &pipeline(),
             &build(name),
-            &files,
+            RunFiles {
+                temp: &files,
+                workspace: None,
+            },
             |args, cwd, _, deadline| {
                 ChildProcess::spawn_before(rust_stub(), args, cwd, deadline, &stopped)
             },
@@ -1150,10 +1182,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         ["preflight", "build", "inspect"]
     );
     assert_eq!(success.steps[2].json["formula"], "CX");
-    assert!(runner::verified_output(
-        &files.root,
-        &success.output.unwrap()
-    ));
+    let Some(runner::Output::Temporary(output)) = success.output else {
+        panic!("expected a temporary output");
+    };
+    assert!(runner::verified_output(&files.root, &output));
     assert_eq!(
         run("small").err().unwrap().code,
         RunCode::BadOutput,
@@ -3076,13 +3108,13 @@ fn every_accepted_retry_label_survives_report_redaction() {
     ] {
         assert!(accepted(label), "{label}");
         let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
-        let redacted = runner::parse_output(report.to_string().as_bytes()).unwrap();
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         assert_eq!(redacted, report, "{label}");
     }
     for rewritten in ["Width (/ right)", "/x", "x\\y", "file:x", "C:/x"] {
         assert!(!accepted(rewritten), "{rewritten}");
         let report = json!({"tables": [{"rows": [{"label": rewritten, "value": "6"}]}]});
-        let redacted = runner::parse_output(report.to_string().as_bytes()).unwrap();
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         let label = redacted["tables"][0]["rows"][0]["label"].as_str().unwrap();
         assert_ne!(label, rewritten);
         assert!(!accepted(label), "{label}");
@@ -3238,7 +3270,10 @@ fn stub_sequence(
                 let completed = runner::run(
                     pipeline,
                     approved,
-                    &files,
+                    RunFiles {
+                        temp: &files,
+                        workspace: None,
+                    },
                     |args, cwd, _, step_deadline| {
                         let child = launch(index, &mut || {
                             ChildProcess::spawn_before(
@@ -3293,10 +3328,10 @@ fn retry_runs_real_attempts_and_keeps_only_the_final_output() {
         !roots[0].exists() && !roots[1].exists(),
         "earlier attempts are cleaned up"
     );
-    assert!(runner::verified_output(
-        &last.files.root,
-        last.completed.output.as_ref().unwrap()
-    ));
+    let Some(runner::Output::Temporary(output)) = &last.completed.output else {
+        panic!("expected a temporary output");
+    };
+    assert!(runner::verified_output(&last.files.root, output));
     assert_eq!(roots[2], last.files.root);
     drop(last);
     assert!(!roots[2].exists());
@@ -3592,6 +3627,10 @@ impl BuildHost for StubHost<'_> {
         Ok(self.cache.clone())
     }
 
+    fn app_data(&self) -> Result<PathBuf, String> {
+        Ok(self.cache.join("data"))
+    }
+
     fn stopped(&self) -> &AtomicBool {
         self.stopped
     }
@@ -3651,6 +3690,7 @@ impl BuildHost for StubHost<'_> {
         _: &identity::App,
         _: Platform,
         file: &Path,
+        _: bool,
     ) -> std::io::Result<identity::Opening> {
         (self.event.borrow_mut())(Moment::Opening);
         self.opened.borrow_mut().push(file.to_owned());

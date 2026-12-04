@@ -199,8 +199,16 @@ export class PluginWorkerBridge {
    * the command's return value (a `PluginCommandResult` for the proof plugins) or rejects if the worker
    * reports an error, is aborted, or is terminated.
    */
-  async invokeCommand(commandId: string, context: PluginCommandContext): Promise<unknown> {
-    return this.invokeCommandCancellable(commandId, context).promise;
+  async invokeCommand(commandId: string, context: PluginCommandContext, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
+    const invocation = this.invokeCommandCancellable(commandId, context);
+    const cancel = () => invocation.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await invocation.promise;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   }
 
   async invokeSetup(context: PluginSetupContext, signal?: AbortSignal): Promise<void> {
@@ -379,11 +387,17 @@ export class PluginWorkerBridge {
       return;
     }
     invocation.aborted = true;
-    if (!invocation.tool) this.pending.delete(commandRequestId);
-    if (!this.terminated && this.worker) {
-      this.postToWorker({ kind: "abort", commandRequestId });
+    if (!invocation.tool) {
+      this.pending.delete(commandRequestId);
+      invocation.reject(this.abortedError(String(commandRequestId)));
     }
-    if (!invocation.tool) invocation.reject(this.abortedError(String(commandRequestId)));
+    if (!this.terminated && this.worker) {
+      try {
+        this.postToWorker({ kind: "abort", commandRequestId });
+      } catch (error) {
+        this.failStartup(this.wrapCrash(error));
+      }
+    }
   }
 
   /** Total teardown: terminate the worker thread and reject everything in flight. After this the bridge

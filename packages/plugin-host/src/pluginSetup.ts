@@ -2,6 +2,7 @@ import {
   PluginAppHandoffPermissions, PluginAppHandoffSchemas,
   type PluginAppsAPI, type PluginManifest, type PluginSetupContext, type PluginStorage
 } from "@chemdraft/plugin-api";
+import { untilAborted } from "./abort";
 
 export type PluginSetupReceipt = "complete" | "declined";
 
@@ -15,6 +16,7 @@ export interface PluginSetupStore {
 export type PluginSetupResult = "complete" | "cancelled" | "unchanged" | "unsupported";
 type SetupPlugin = Pick<PluginManifest, "id" | "version">;
 type ChooseRequest = Parameters<PluginAppsAPI["chooseApp"]>[0];
+const SETUP_TIMEOUT_MS = 5 * 60_000;
 export type PluginSetupHandler = (context: PluginSetupContext, signal?: AbortSignal) => void | Promise<void>;
 export type PluginSetupAppChooser = (
   plugin: SetupPlugin,
@@ -49,7 +51,6 @@ export class PluginSetupLifecycle {
   private readonly running = new Map<string, {
     stop: AbortController;
     signal: AbortSignal;
-    active: boolean;
     result: Promise<PluginSetupResult>;
   }>();
   private readonly uses = new Map<string, Set<Promise<void>>>();
@@ -57,7 +58,7 @@ export class PluginSetupLifecycle {
   constructor(private readonly store = memoryStore(), private readonly onChange?: () => void) {}
 
   beginUse(id: string): () => void {
-    if (this.running.get(id)?.active) throw new Error("Wait for plugin setup to finish before using this plugin.");
+    if (this.running.has(id)) throw new Error("Wait for plugin setup to finish before using this plugin.");
     const inUse = this.uses.get(id) ?? new Set();
     this.uses.set(id, inUse);
     let finish!: () => void;
@@ -75,7 +76,15 @@ export class PluginSetupLifecycle {
   }
 
   isRunning(id: string): boolean {
-    return this.running.get(id)?.signal.aborted === false;
+    return this.running.has(id);
+  }
+
+  toolRefusal({ id, version, name, setup }: PluginManifest): string | undefined {
+    if (this.isRunning(id)) return `${name} is still being set up. Finish setup in Plugins and try again.`;
+    if (setup && this.store.get(id, version) !== "complete") {
+      return `${name} needs setup. Finish setup in Plugins and try again.`;
+    }
+    return undefined;
   }
 
   forget(id: string): void {
@@ -103,12 +112,14 @@ export class PluginSetupLifecycle {
     const stop = new AbortController();
     const lifetime = stop.signal;
     const abortSetup = () => stop.abort(signal?.reason);
-    const result = Promise.resolve().then(async (): Promise<PluginSetupResult> => {
-      for (let inUse = this.uses.get(id); inUse && !lifetime.aborted; inUse = this.uses.get(id)) {
+    const timeoutError = new Error("Plugin setup timed out. In Plugins, run setup again.");
+    const deadline = setTimeout(() => stop.abort(timeoutError), SETUP_TIMEOUT_MS);
+    const result = Promise.resolve().then(() => untilAborted(lifetime, async (): Promise<PluginSetupResult> => {
+      const inUse = this.uses.get(id);
+      if (inUse) {
         await Promise.all(inUse);
       }
-      if (lifetime.aborted) return "cancelled";
-      invocation.active = true;
+      lifetime.throwIfAborted();
       let active = true;
       let cancelled = false;
       let choosing = false;
@@ -170,7 +181,7 @@ export class PluginSetupLifecycle {
       lifetime.addEventListener("abort", stopChoosing, { once: true });
       try {
         lifetime.throwIfAborted();
-        await hook(context, lifetime);
+        await untilAborted(lifetime, () => hook(context, lifetime));
       } catch (error) {
         if (!lifetime.aborted) throw error;
       } finally {
@@ -187,8 +198,12 @@ export class PluginSetupLifecycle {
       if (cancelled || lifetime.aborted) return "cancelled";
       await this.store.complete(id, version, lifetime, storage);
       return "complete";
+    })).catch((error: unknown) => {
+      if (lifetime.reason === timeoutError) throw timeoutError;
+      if (lifetime.aborted) return "cancelled" as const;
+      throw error;
     });
-    const invocation = { stop, signal: lifetime, active: false, result };
+    const invocation = { stop, signal: lifetime, result };
     this.running.set(id, invocation);
     signal?.addEventListener("abort", abortSetup, { once: true });
     if (signal?.aborted) abortSetup();
@@ -196,6 +211,7 @@ export class PluginSetupLifecycle {
       this.onChange?.();
       return await result;
     } finally {
+      clearTimeout(deadline);
       signal?.removeEventListener("abort", abortSetup);
       if (this.running.get(id) === invocation) {
         this.running.delete(id);

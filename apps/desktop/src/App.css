@@ -1008,13 +1008,15 @@ textarea:focus-visible,
 .plugin-canvas-overlay-chat[hidden] { display: none; }
 .plugin-canvas-overlay-chat > :not(.plugin-canvas-overlay-transcript):not(.plugin-canvas-overlay-content) { flex-shrink: 0; }
 .plugin-canvas-overlay-content {
-  flex: 0 1 auto; min-height: 0; overflow-y: scroll; overflow-x: hidden; overscroll-behavior: contain;
+  position: relative;
+  flex: 0 1 auto; min-height: min(4rem, 100%); overflow-y: scroll; overflow-x: hidden; overscroll-behavior: contain;
   scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--cd-text-muted) transparent;
   overflow-wrap: anywhere;
 }
 .plugin-canvas-overlay-content::-webkit-scrollbar { width: 8px; }
 .plugin-canvas-overlay-content::-webkit-scrollbar-thumb { background: var(--cd-text-muted); border-radius: 4px; }
 .plugin-canvas-overlay-primary-actions { flex-shrink: 0; }
+.plugin-canvas-overlay .plugin-report { overflow: visible; padding: 0; }
 .plugin-canvas-overlay-primary-actions .plugin-report-section { margin: var(--cd-space-2) 0 0; }
 .plugin-canvas-overlay-resize {
   position: absolute; top: 0; left: 0; right: 0; height: 7px;
@@ -1053,9 +1055,10 @@ textarea:focus-visible,
 }
 .plugin-canvas-overlay-icon[hidden] { display: none; }
 .plugin-canvas-overlay-icon img { width: 24px; height: 24px; }
-.plugin-canvas-overlay-header { display: flex; align-items: center; justify-content: space-between; cursor: ns-resize; touch-action: none; }
+.plugin-canvas-overlay-header { display: flex; align-items: center; flex-wrap: wrap; cursor: ns-resize; touch-action: none; }
+.plugin-canvas-overlay-header-actions { display: flex; align-items: center; gap: var(--cd-space-2); margin-inline-start: auto; }
 .plugin-report-composer-counter { margin: var(--cd-space-2) 0 0; color: var(--cd-text-muted); font-size: 11px; text-align: right; }
-.plugin-canvas-overlay-header button { color: var(--cd-text-secondary); background: transparent; border: 0; cursor: pointer; }
+.plugin-canvas-overlay-collapse { color: var(--cd-text-secondary); background: transparent; border: 0; cursor: pointer; }
 .plugin-canvas-overlay .plugin-report-composer { position: static; margin: 0; padding: var(--cd-space-3) 0 0; border: 0; }
 .plugin-canvas-overlay textarea { box-sizing: border-box; resize: none; }
 .plugin-canvas-overlay-status { margin: var(--cd-space-2) 0 0; color: var(--cd-text-muted); font-size: 11px; overflow-wrap: anywhere; }

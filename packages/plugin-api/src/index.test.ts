@@ -835,4 +835,16 @@ describe("0.1.30 companion handoff", () => {
     expect(open.parse({ candidate: 5 })).toEqual({ candidate: 5 });
     for (const index of [-1, 6, 0.5]) expect(open.safeParse({ candidate: index }).success).toBe(false);
   });
+
+  it("accepts the opt-in workspace-relative file receipt and rejects unsafe paths", () => {
+    const { request, result } = PluginAppHandoffSchemas.openCompanionOutput;
+    const optIn = { candidate: 1, includeFiled: true };
+    expect(request.parse(optIn)).toEqual(optIn);
+    expect(result.parse({ status: "opened" })).toEqual({ status: "opened" });
+    const opened = { status: "opened", filed: "Filed results/Échantillon.cif" };
+    expect(result.parse(opened)).toEqual(opened);
+    for (const filed of ["", "/Users/name/result.cif", "C:/result.cif", "C:\\result.cif", "sub/../result.cif", "./result.cif"]) {
+      expect(result.safeParse({ status: "opened", filed }).success).toBe(false);
+    }
+  });
 });
