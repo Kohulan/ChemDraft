@@ -46,12 +46,15 @@ pub(super) fn show(
             let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
             allow.setKeyEquivalent(&NSString::from_str(""));
             cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-            alert.setShowsSuppressionButton(true);
-            let remember = alert.suppressionButton();
-            if let Some(button) = &remember {
-                button.setTitle(&NSString::from_str(REMEMBER_LABEL));
-                button.setState(0);
-            }
+            let remember = if prompt.remember {
+                alert.setShowsSuppressionButton(true);
+                alert.suppressionButton().inspect(|button| {
+                    button.setTitle(&NSString::from_str(REMEMBER_LABEL));
+                    button.setState(0);
+                })
+            } else {
+                None
+            };
             if !prompt.details.is_empty() {
                 add_details(&alert, main, &prompt.details);
             }
@@ -64,7 +67,7 @@ pub(super) fn show(
                 let _alert = &retained_alert;
                 presented.store(0, Ordering::Relaxed);
                 if let Some(answer) = answer.borrow_mut().take() {
-                    let checkbox = remember.as_ref().map_or(0, |button| button.state());
+                    let checkbox = remember.as_ref().map(|button| button.state());
                     let _ = answer.send(Ok(parse_native_answer(Platform::Mac, response, checkbox)));
                 }
             });

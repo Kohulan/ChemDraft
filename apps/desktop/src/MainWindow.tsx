@@ -1961,7 +1961,7 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
 
-const CURRENT_BUILD_STAMP = "12.03.20.48-codex";
+const CURRENT_BUILD_STAMP = "12.03.21.12-codex";
 const OVERLAY_REQUEST_TIMEOUT_MS = 35 * 60_000;
 const OVERLAY_STOP_GRACE_MS = 5_000;
 

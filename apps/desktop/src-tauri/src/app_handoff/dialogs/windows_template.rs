@@ -29,7 +29,8 @@ pub(super) fn template(prompt: &NativePrompt) -> Vec<u32> {
         WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32,
     );
     dword(&mut words, 0); // extended style
-    words.extend([if details { 7 } else { 5 }, 0, 0, 300, bottom + 26, 0, 0]);
+    let count = 4 + if details { 2 } else { 0 } + u16::from(prompt.remember);
+    words.extend([count, 0, 0, 300, bottom + 26, 0, 0]);
     string(&mut words, &prompt.title);
     words.push(9); // point size, then the shell's UI font
     string(&mut words, "Segoe UI");
@@ -68,14 +69,16 @@ pub(super) fn template(prompt: &NativePrompt) -> Vec<u32> {
             &prompt.details.replace('\n', "\r\n"),
         );
     }
-    control(
-        &mut words,
-        BUTTON,
-        REMEMBER,
-        [12, bottom, 150, 16],
-        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        REMEMBER_LABEL,
-    );
+    if prompt.remember {
+        control(
+            &mut words,
+            BUTTON,
+            REMEMBER,
+            [12, bottom, 150, 16],
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            REMEMBER_LABEL,
+        );
+    }
     control(
         &mut words,
         BUTTON,
@@ -137,7 +140,7 @@ mod tests {
 
     #[test]
     fn windows_template_wraps_and_scrolls_with_a_warning_icon_and_safe_default() {
-        for include_details in [false, true] {
+        for (include_details, remember) in [(false, true), (true, true), (true, false)] {
             let prompt = NativePrompt {
                 title: "Build in Crystal Builder?".into(),
                 message: "Input from ChemDraft 🧪\n".repeat(100),
@@ -146,13 +149,18 @@ mod tests {
                 } else {
                     String::new()
                 },
-                allow: "Build",
+                allow: if remember { "Build" } else { "Continue" },
+                remember,
             };
             let words: Vec<_> = template(&prompt)
                 .iter()
                 .flat_map(|word| [*word as u16, (*word >> 16) as u16])
                 .collect();
-            let count = if include_details { 7 } else { 5 };
+            let count = match (include_details, remember) {
+                (true, true) => 7,
+                (true, false) => 6,
+                (false, _) => 5,
+            };
             assert_eq!(words[4], count);
             assert_ne!(words[0] & DS_SETFONT as u16, 0);
             let mut cursor = 11;
@@ -212,7 +220,10 @@ mod tests {
             if include_details {
                 expected.extend([u16::MAX, DETAILS]);
             }
-            expected.extend([REMEMBER, IDOK as u16, IDCANCEL as u16]);
+            if remember {
+                expected.push(REMEMBER);
+            }
+            expected.extend([IDOK as u16, IDCANCEL as u16]);
             assert_eq!(ids, expected);
             assert_eq!(cursor.next_multiple_of(2), words.len());
         }

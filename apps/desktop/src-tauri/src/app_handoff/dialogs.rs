@@ -6,7 +6,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future};
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -285,27 +285,55 @@ pub(super) fn confirmation_snapshot(
         combinations: &pipeline.combinations,
         warnings,
         retry,
-    })?;
-    let snapshot = details.add_to_snapshot(snapshot)?;
-    for (from, to) in pipeline
-        .combinations
-        .iter()
-        .filter_map(|(id, row)| row.get("rebuildAs").map(|rebuild| (id, rebuild)))
-    {
-        let mut result = wire::encode(result_snapshot(
+    })
+    .and_then(|snapshot| details.add_to_snapshot(snapshot))
+    .map_err(|_| "The companion build choices and warnings exceed the native dialog limit.")?;
+    for combination in pipeline.combinations.keys() {
+        check_rebuild_budget(
             pipeline,
             app_name,
             plugin_name,
-            from,
-            to,
-            None,
+            combination,
+            details,
             warnings,
-        ))?;
-        // Reserve room for the serialized value of any finite f64 measurement.
-        result["twist"] = Value::String("0".repeat(24));
-        details.add_to_snapshot(result)?;
+        )?;
     }
     Ok(snapshot)
+}
+
+pub(super) fn check_rebuild_budget(
+    pipeline: &Pipeline,
+    app_name: &str,
+    plugin_name: &str,
+    combination: &str,
+    details: &BuildDetails<'_>,
+    warnings: &[String],
+) -> Result<(), String> {
+    let Some(rebuild) = pipeline
+        .combinations
+        .get(combination)
+        .and_then(|row| row.get("rebuildAs"))
+    else {
+        return Ok(());
+    };
+    wire::encode(result_snapshot(
+        pipeline,
+        app_name,
+        plugin_name,
+        combination,
+        rebuild,
+        None,
+        warnings,
+    ))
+    .and_then(|mut result| {
+        // Reserve room for the serialized value of any finite f64 measurement.
+        result["twist"] = Value::String("0".repeat(24));
+        details.add_to_snapshot(result)
+    })
+    .map(|_| ())
+    .map_err(|_| {
+        "The companion rebuild details and warnings exceed the native dialog limit.".into()
+    })
 }
 
 pub(super) fn result_snapshot<'a>(
@@ -578,10 +606,12 @@ pub(super) struct NativePrompt {
     pub message: String,
     pub details: String,
     pub allow: &'static str,
+    pub remember: bool,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 const REMEMBER_LABEL: &str = "Remember this decision";
+const REMEMBER_DETAILS: &str = "Remember this decision also applies when the assistant asks. Undo it in Plugins > Add or Remove Plugins > App handoff consents.";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct NativeAnswer {
@@ -590,7 +620,11 @@ pub(super) struct NativeAnswer {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn parse_native_answer(platform: Platform, response: isize, checkbox: isize) -> NativeAnswer {
+fn parse_native_answer(
+    platform: Platform,
+    response: isize,
+    checkbox: Option<isize>,
+) -> NativeAnswer {
     let (allow, cancel) = match platform {
         Platform::Mac => (1000, 1001), // NSAlertFirstButtonReturn, NSAlertSecondButtonReturn
         Platform::Windows => (1, 2),   // IDOK, IDCANCEL
@@ -598,7 +632,7 @@ fn parse_native_answer(platform: Platform, response: isize, checkbox: isize) -> 
     NativeAnswer {
         allowed: response == allow,
         // NSControlStateValueOn and BST_CHECKED are both 1. Only a button answer can persist.
-        remember: (response == allow || response == cancel) && checkbox == 1,
+        remember: (response == allow || response == cancel) && checkbox == Some(1),
     }
 }
 
@@ -607,14 +641,23 @@ fn parse_native_answer(platform: Platform, response: isize, checkbox: isize) -> 
 fn native_confirmation_parses_buttons_and_checkbox_on_both_platforms() {
     for (platform, allow, cancel) in [(Platform::Mac, 1000, 1001), (Platform::Windows, 1, 2)] {
         for (response, allowed) in [(allow, true), (cancel, false)] {
-            for (checkbox, remember) in [(0, false), (1, true), (-1, false), (2, false)] {
+            for (checkbox, remember) in [
+                (None, false), // The warnings-only prompt has no checkbox.
+                (Some(0), false),
+                (Some(1), true),
+                (Some(-1), false),
+                (Some(2), false),
+            ] {
                 assert_eq!(
                     parse_native_answer(platform, response, checkbox),
                     NativeAnswer { allowed, remember }
                 );
             }
         }
-        assert_eq!(parse_native_answer(platform, 0, 1), NativeAnswer::default());
+        assert_eq!(
+            parse_native_answer(platform, 0, Some(1)),
+            NativeAnswer::default()
+        );
     }
 }
 
@@ -652,7 +695,27 @@ impl NativePrompt {
             ),
             details: send_warning_details(plugin_name, warnings),
             allow: "Send",
+            remember: true,
         }
+    }
+
+    fn for_decision(
+        self,
+        remembered: bool,
+        plugin_name: &str,
+        warnings: &[String],
+    ) -> Option<Self> {
+        if !remembered {
+            return Some(self);
+        }
+        let details = send_warning_details(plugin_name, warnings);
+        (!details.is_empty()).then(|| Self {
+            title: "App handoff format warnings".into(),
+            message: "Review the warnings before continuing this handoff.".into(),
+            details,
+            allow: "Continue",
+            remember: false,
+        })
     }
 
     pub(super) fn build(
@@ -688,9 +751,11 @@ impl NativePrompt {
                 " The plugin can choose a result to open after the build.".into()
             }
             BuildOutput::WorkspaceCandidate => {
-                format!(" The plugin can open a result from the {name} workspace after the build.")
+                format!(" The plugin can open a result from ChemDraft's {plugin_name} workspace folder after the build.")
             }
-            BuildOutput::Workspace => format!(" The result is saved in the {name} workspace."),
+            BuildOutput::Workspace => {
+                format!(" The result is saved in ChemDraft's {plugin_name} workspace folder.")
+            }
             BuildOutput::None => String::new(),
         };
         Self {
@@ -700,6 +765,7 @@ impl NativePrompt {
             ),
             details,
             allow: "Build",
+            remember: true,
         }
     }
 
@@ -713,9 +779,29 @@ impl NativePrompt {
         let extra = self.details.trim_start_matches('\n');
         let separator = if extra.is_empty() { "" } else { "\n\n" };
         self.details = format!(
-            "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{separator}{extra}",
+            "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{separator}{extra}\n\n{REMEMBER_DETAILS}",
             display_text(&app_path.to_string_lossy(), usize::MAX),
         );
+    }
+}
+
+pub(super) async fn review<F: Future<Output = Result<NativeAnswer, String>>>(
+    remembered: bool,
+    plugin_name: &str,
+    warnings: &[String],
+    prepare: impl Future<Output = Result<Option<NativePrompt>, String>>,
+    show: impl FnOnce(NativePrompt) -> F,
+) -> Result<NativeAnswer, String> {
+    let Some(prompt) = prepare.await? else {
+        return Ok(NativeAnswer::default());
+    };
+    if let Some(prompt) = prompt.for_decision(remembered, plugin_name, warnings) {
+        show(prompt).await
+    } else {
+        Ok(NativeAnswer {
+            allowed: true,
+            remember: false,
+        })
     }
 }
 
@@ -755,6 +841,7 @@ pub(super) async fn native_choice(
             prompt.message,
             prompt.details,
             prompt.allow,
+            prompt.remember,
         );
         Err("App handoff confirmation is available on macOS and Windows.".into())
     }

@@ -612,6 +612,34 @@ fn confirmation_size_preflight_uses_the_private_dialog_envelope() {
 }
 
 #[test]
+fn a_fixed_combination_checks_its_rebuild_budget_without_a_chooser() {
+    let pipeline = pipeline();
+    let oversized = vec!["🧪".repeat(300); 20];
+    for (combination, warnings, rejected) in [
+        ("small", &[][..], false),
+        ("small", oversized.as_slice(), true),
+        ("large", oversized.as_slice(), false),
+    ] {
+        let result = dialogs::check_rebuild_budget(
+            &pipeline,
+            "Crystal Builder",
+            "Send to Crystal Builder",
+            combination,
+            &dialogs::BuildDetails::default(),
+            warnings,
+        );
+        if rejected {
+            assert_eq!(
+                result.unwrap_err(),
+                "The companion rebuild details and warnings exceed the native dialog limit."
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
 fn confirmation_and_result_show_the_same_sanitized_warning_lines() {
     let pipeline = pipeline();
     let warnings = dialogs::display_warnings(&[
@@ -749,6 +777,7 @@ fn native_send_and_build_keep_consent_details_out_of_the_summary() {
         assert_eq!(prompt.message, summary);
         assert!(prompt.details.contains("Handoff operation"));
         assert!(prompt.details.contains(PLUGIN));
+        assert!(prompt.details.contains("Remember this decision also applies when the assistant asks. Undo it in Plugins > Add or Remove Plugins > App handoff consents."));
     }
 }
 

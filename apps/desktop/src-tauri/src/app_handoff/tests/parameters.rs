@@ -317,11 +317,11 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
         .unwrap()
         .submission
         .unwrap();
-    assert!(proof.approve_assistant(false).is_err());
+    assert!(proof.record_consent(false).is_err());
     assert!(proof.launch(|| ()).is_err());
     proof.show_box().unwrap();
     assert!(proof.launch(|| ()).is_err());
-    proof.approve_assistant(false).unwrap();
+    proof.record_consent(false).unwrap();
     assert!(proof.launch(|| ()).is_ok());
     state.end_assistant_request("request-one");
     assert!(proof.assert_used().is_err());
@@ -455,7 +455,7 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
         .is_err());
     state.finish_assistant(&invocation);
     assert!(invalidated.has_changed().unwrap());
-    assert!(proof.approve_assistant(false).is_err());
+    assert!(proof.record_consent(false).is_err());
 }
 
 fn candidate_job() -> BuildJob {

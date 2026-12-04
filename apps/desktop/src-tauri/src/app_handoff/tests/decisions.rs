@@ -1,3 +1,4 @@
+use super::super::consent::Decision;
 use super::*;
 use crate::app_handoff::{dialogs::NativeAnswer, endpoint::resolve_consent};
 
@@ -22,13 +23,15 @@ fn submission(state: &State, assistant: bool) -> Submission {
 }
 
 #[test]
-fn remembered_assistant_approval_cannot_carry_over_to_another_submission() {
-    let state = State::default();
-    let proof = submission(&state, true);
-    let arm = proof.0.clone();
-    proof.approve_assistant(true).unwrap();
-    drop(proof);
-    assert!(arm.submit(Instant::now()).is_err());
+fn remembered_approval_consumes_the_click_without_a_box_or_launch() {
+    for assistant in [true, false] {
+        let state = State::default();
+        let proof = submission(&state, assistant);
+        let arm = proof.0.clone();
+        proof.record_consent(true).unwrap();
+        drop(proof);
+        assert!(arm.submit(Instant::now()).is_err());
+    }
 }
 
 #[tokio::test]
@@ -50,12 +53,15 @@ async fn unchecked_answers_ask_again_and_allow_only_the_current_invocation() {
                 &target,
                 "digest".into(),
                 INSTALL_ID,
-                async {
-                    let _dialog = state.begin_confirmation(PLUGIN, &proof)?;
-                    Ok(NativeAnswer {
-                        allowed,
-                        remember: false,
-                    })
+                |remembered| {
+                    assert!(!remembered);
+                    async {
+                        let _dialog = state.begin_confirmation(PLUGIN, &proof)?;
+                        Ok(NativeAnswer {
+                            allowed,
+                            remember: false,
+                        })
+                    }
                 },
             )
             .await
@@ -70,6 +76,226 @@ async fn unchecked_answers_ask_again_and_allow_only_the_current_invocation() {
             }
             assert!(store.list().unwrap().is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn one_time_build_approval_cannot_launch_after_its_consent_changes() {
+    for change in ["uninstall", "revoke", "remember allow", "remember refuse"] {
+        let dir = TestDir::new();
+        let store = Store::new(&dir.0);
+        let app_id = store.pick(PLUGIN, stored_target(false), |_| None).unwrap();
+        let target = stored_target(true);
+        let entry = || {
+            store
+                .get(PLUGIN, &app_id, Some("mofBuild"))
+                .unwrap()
+                .unwrap()
+        };
+        let old = (change == "revoke").then(|| {
+            // An existing row with a previous pipeline digest also needs a fresh confirmation.
+            store
+                .replace(&entry(), &target, "old digest".into(), INSTALL_ID)
+                .unwrap()
+        });
+        let state = State::default();
+        let proof = submission(&state, false);
+        let grant = resolve_consent(
+            &store,
+            &proof,
+            entry(),
+            &target,
+            "current digest".into(),
+            INSTALL_ID,
+            |remembered| {
+                assert!(!remembered);
+                async {
+                    let _dialog = state.begin_confirmation(PLUGIN, &proof)?;
+                    Ok(NativeAnswer {
+                        allowed: true,
+                        remember: false,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(store.with_authorization(&grant, |_| ()).unwrap().is_some());
+
+        match change {
+            "uninstall" => store.clear(PLUGIN).unwrap(),
+            "revoke" => {
+                store.revoke(PLUGIN, &old.unwrap().consent_id()).unwrap();
+            }
+            _ => {
+                let decision = if change == "remember allow" {
+                    Decision::Allow
+                } else {
+                    Decision::Refuse
+                };
+                store
+                    .remember(
+                        &entry(),
+                        &target,
+                        "current digest".into(),
+                        INSTALL_ID,
+                        decision,
+                    )
+                    .unwrap();
+            }
+        }
+        proof.assert_pending().unwrap();
+        assert!(store
+            .with_authorization(&grant, |_| proof
+                .launch(|| panic!("stale one-time approval launched after {change}")))
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn remembered_menu_build_still_reviews_the_combination_and_checks_the_dialog_budget() {
+    let dir = TestDir::new();
+    let store = Store::new(&dir.0);
+    let (_, saved) = allow_send_and_build(&store);
+    let pipeline = pipeline();
+    let details = dialogs::BuildDetails::default();
+    let target = stored_target(true);
+    let plugin_name = "Crystal Builder";
+    for (warnings, cancel) in [
+        (vec![], false),
+        (vec![], true),
+        (vec!["🧪".repeat(300); 20], false),
+    ] {
+        let state = State::default();
+        let proof = submission(&state, false);
+        let entry = store
+            .get(PLUGIN, APP_ID, Some("mofBuild"))
+            .unwrap()
+            .unwrap();
+        let chosen = Cell::new(None);
+        let prepare = async {
+            let snapshot = dialogs::confirmation_snapshot(
+                &pipeline,
+                &target.name,
+                plugin_name,
+                "small",
+                &details,
+                &warnings,
+                None,
+            )?;
+            assert_eq!(snapshot["suggestedCombination"], "small");
+            assert!(Action::Confirm {
+                combination_id: "large".into()
+            }
+            .valid_for(&snapshot));
+            proof.show_box()?;
+            if cancel {
+                return Ok(None);
+            }
+            chosen.set(Some("large"));
+            Ok(Some(dialogs::NativePrompt::build(
+                &target.name,
+                &target.path,
+                plugin_name,
+                1,
+                BuildOutput::None,
+                String::new(),
+            )))
+        };
+        let result = resolve_consent(
+            &store,
+            &proof,
+            entry,
+            &target,
+            saved.template_digest.clone(),
+            INSTALL_ID,
+            |remembered| {
+                dialogs::review(remembered, plugin_name, &warnings, prepare, |_| async {
+                    panic!("a remembered build without warnings needs only the combination chooser")
+                })
+            },
+        )
+        .await;
+        if !warnings.is_empty() {
+            assert!(result.err().unwrap().contains("native dialog limit"));
+            assert_eq!(chosen.get(), None);
+        } else if cancel {
+            assert!(result.unwrap().is_none());
+            assert_eq!(chosen.get(), None);
+        } else {
+            assert!(result.unwrap().is_some());
+            assert_eq!(chosen.get(), Some("large"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn remembered_send_with_warnings_can_continue_or_cancel_without_changing_consent() {
+    let dir = TestDir::new();
+    let store = Store::new(&dir.0);
+    let (saved, _) = allow_send_and_build(&store);
+    let target = stored_target(false);
+    let warnings = [" Layout omitted.\r\nReview before continuing. ".into()];
+    let plugin_name = "Crystal Builder Plugin";
+    for (assistant, allowed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let state = State::default();
+        let proof = submission(&state, assistant);
+        let entry = store.get(PLUGIN, APP_ID, None).unwrap().unwrap();
+        let shown = Cell::new(false);
+        let show = |prompt: dialogs::NativePrompt| {
+            assert_eq!(prompt.title, "App handoff format warnings");
+            assert_eq!(prompt.allow, "Continue");
+            assert!(!prompt.remember);
+            assert_eq!(
+                prompt.details,
+                "Plugin (Crystal Builder Plugin) warnings\nLayout omitted. Review before continuing."
+            );
+            async {
+                let _dialog = state.begin_confirmation(PLUGIN, &proof)?;
+                shown.set(true);
+                Ok(NativeAnswer {
+                    allowed,
+                    remember: false,
+                })
+            }
+        };
+        let grant = resolve_consent(
+            &store,
+            &proof,
+            entry,
+            &target,
+            saved.template_digest.clone(),
+            INSTALL_ID,
+            |remembered| {
+                let prepare = async {
+                    Ok(Some(dialogs::NativePrompt::send(
+                        &target.name,
+                        plugin_name,
+                        &warnings,
+                    )))
+                };
+                dialogs::review(remembered, plugin_name, &warnings, prepare, show)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(shown.get());
+        assert_eq!(grant.is_some(), allowed);
+        if let Some(grant) = grant {
+            assert!(store
+                .with_authorization(&grant, |_| proof.launch(|| ()))
+                .unwrap()
+                .unwrap()
+                .is_ok());
+        }
+        assert!(store
+            .get(PLUGIN, APP_ID, None)
+            .unwrap()
+            .unwrap()
+            .row
+            .same_grant(&saved));
     }
 }
 
@@ -91,12 +317,15 @@ async fn matching_assistant_and_menu_runs_reuse_the_checked_decision_until_revok
             &target,
             "digest".into(),
             INSTALL_ID,
-            async {
-                let _dialog = state.begin_confirmation(PLUGIN, &proof)?;
-                Ok(NativeAnswer {
-                    allowed,
-                    remember: true,
-                })
+            |remembered| {
+                assert!(!remembered);
+                async {
+                    let _dialog = state.begin_confirmation(PLUGIN, &proof)?;
+                    Ok(NativeAnswer {
+                        allowed,
+                        remember: true,
+                    })
+                }
             },
         )
         .await
@@ -126,8 +355,12 @@ async fn matching_assistant_and_menu_runs_reuse_the_checked_decision_until_revok
                 &target,
                 "digest".into(),
                 INSTALL_ID,
-                async {
-                    panic!("a matching decision should skip the dialog");
+                |remembered| async move {
+                    assert!(remembered && allowed);
+                    Ok(NativeAnswer {
+                        allowed: true,
+                        remember: false,
+                    })
                 },
             )
             .await;
@@ -163,9 +396,12 @@ async fn matching_assistant_and_menu_runs_reuse_the_checked_decision_until_revok
             &target,
             "digest".into(),
             INSTALL_ID,
-            async {
-                prompted.set(true);
-                Ok(NativeAnswer::default())
+            |remembered| {
+                assert!(!remembered);
+                async {
+                    prompted.set(true);
+                    Ok(NativeAnswer::default())
+                }
             },
         )
         .await
@@ -230,9 +466,12 @@ async fn changed_identity_pipeline_and_legacy_automatic_approval_all_ask_again()
             &target,
             digest.into(),
             INSTALL_ID,
-            async {
-                prompted.set(true);
-                Ok(NativeAnswer::default())
+            |remembered| {
+                assert!(!remembered);
+                async {
+                    prompted.set(true);
+                    Ok(NativeAnswer::default())
+                }
             },
         )
         .await

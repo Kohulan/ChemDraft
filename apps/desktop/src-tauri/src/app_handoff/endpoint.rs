@@ -45,32 +45,33 @@ fn send_template_digest() -> String {
 
 const REMEMBERED_REFUSAL: &str = "You chose to refuse this app handoff. To ask again, revoke the decision under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
 
-pub(super) async fn resolve_consent(
+pub(super) async fn resolve_consent<F: Future<Output = Result<NativeAnswer, String>>>(
     store: &Store,
     proof: &Submission,
     entry: Entry,
     target: &App,
     digest: String,
     install_id: &str,
-    ask: impl Future<Output = Result<NativeAnswer, String>>,
+    review: impl FnOnce(bool) -> F,
 ) -> Result<Option<Authorization>, String> {
     proof.bind_consent(entry.row.consent_id())?;
-    match entry
-        .row
-        .decision(target, entry.row.pipeline.as_deref(), &digest, install_id)
-    {
-        Some(Decision::Allow) => {
-            proof.approve_assistant(true)?;
-            return Ok(Some(entry.row.into()));
-        }
-        Some(Decision::Refuse) => return Err(REMEMBERED_REFUSAL.into()),
-        None => {}
-    }
+    let remembered =
+        match entry
+            .row
+            .decision(target, entry.row.pipeline.as_deref(), &digest, install_id)
+        {
+            Some(Decision::Allow) => true,
+            Some(Decision::Refuse) => return Err(REMEMBERED_REFUSAL.into()),
+            None => false,
+        };
 
-    let answer = ask.await?;
+    let answer = review(remembered).await?;
     proof.assert_pending()?;
     if answer.allowed {
-        proof.approve_assistant(false)?;
+        proof.record_consent(remembered)?;
+    }
+    if remembered {
+        return Ok(answer.allowed.then(|| entry.row.into()));
     }
     // A concurrent revoke or uninstall takes precedence over an in-flight confirmation.
     if answer.remember {
@@ -639,6 +640,7 @@ impl Context<'_> {
         entry: Entry,
         target: &App,
         pipeline: Option<&Pipeline>,
+        warnings: &[String],
         prepare_prompt: impl Future<Output = Result<Option<dialogs::NativePrompt>, String>>,
     ) -> Result<Option<Authorization>, String> {
         let digest = pipeline.map_or_else(send_template_digest, Pipeline::digest);
@@ -646,24 +648,26 @@ impl Context<'_> {
         if entry.row.pipeline.as_deref() != pipeline.map(|pipeline| pipeline.id.as_str()) {
             return Err("The app handoff consent operation changed.".into());
         }
-        let ask = async {
-            let Some(mut prompt) = prepare_prompt.await? else {
-                return Ok(NativeAnswer::default());
-            };
-            let operation = match pipeline {
-                Some(pipeline) => format!(
-                    "Pipeline \"{}\"\n\nCommands\n{}",
-                    pipeline.id,
-                    pipeline.describe(self.platform)?,
-                ),
-                None => "File handoff. A 3D handoff omits page layout, drawing labels, colors, and annotations. It can make implicit hydrogens explicit and place an isolated model in a vacuum box.".into(),
-            };
-            prompt.add_disclosure(
-                &target.path,
-                self.plugin_id,
-                &operation,
-                self.plugin.consent_note(),
-            );
+        let show = |mut prompt: dialogs::NativePrompt| async move {
+            if prompt.remember {
+                let operation = match pipeline {
+                    Some(pipeline) => format!(
+                        "Pipeline \"{}\"\n\nCommands\n{}",
+                        pipeline.id,
+                        pipeline.describe(self.platform)?,
+                    ),
+                    None => concat!(
+                        "File handoff. A 3D handoff omits page layout, drawing labels, colors, and annotations. ",
+                        "It can make implicit hydrogens explicit and place an isolated model in a vacuum box.",
+                    ).into(),
+                };
+                prompt.add_disclosure(
+                    &target.path,
+                    self.plugin_id,
+                    &operation,
+                    self.plugin.consent_note(),
+                );
+            }
             let state = self.app().state::<State>();
             let answer =
                 dialogs::native_choice(self.window, &state.arms, self.plugin_id, proof, prompt)
@@ -677,7 +681,25 @@ impl Context<'_> {
             }
             Ok(answer)
         };
-        resolve_consent(&self.store, proof, entry, target, digest, install_id, ask).await
+        let review = |remembered| {
+            dialogs::review(
+                remembered,
+                &self.plugin.manifest.name,
+                warnings,
+                prepare_prompt,
+                show,
+            )
+        };
+        resolve_consent(
+            &self.store,
+            proof,
+            entry,
+            target,
+            digest,
+            install_id,
+            review,
+        )
+        .await
     }
 
     async fn send(&self, proof: Submission, request: SendRequest) -> Result<SendResult, String> {
@@ -703,15 +725,16 @@ impl Context<'_> {
         let app = self.app();
         let state = app.state::<State>();
         state.clear_result(self.plugin_id, None);
+        let warnings = request.warnings.as_deref().unwrap_or_default();
         let confirmation = async {
             Ok(Some(dialogs::NativePrompt::send(
                 &target.name,
                 &self.plugin.manifest.name,
-                request.warnings.as_deref().unwrap_or_default(),
+                warnings,
             )))
         };
         let Some(grant) = self
-            .consent(&proof, entry, &target, None, confirmation)
+            .consent(&proof, entry, &target, None, warnings, confirmation)
             .await?
         else {
             return Ok(SendResult::Declined);
@@ -861,41 +884,58 @@ impl Context<'_> {
         let open_output = request.open_output.unwrap_or(false);
         let mut bad_choice = None;
         let confirmation = async {
-            if !batch && !self.arm.is_assistant() && pipeline.combinations.len() > 1 {
-                // A menu command can offer the user a combination before the native consent.
+            if !batch {
                 let details = composition.details(&pipeline, &request.input);
-                let Ok(snapshot) = dialogs::confirmation_snapshot(
-                    &pipeline,
-                    &target.name,
-                    &plugin_name,
-                    &combination,
-                    &details,
-                    &warnings,
-                    retry_notice,
-                ) else {
-                    bad_choice = Some(
-                        "The companion build choices and warnings exceed the native dialog limit."
-                            .into(),
-                    );
-                    return Ok(None);
-                };
-                let Action::Confirm { combination_id } = self
-                    .question(
-                        snapshot,
-                        proof.invalidated(),
-                        None,
-                        Duration::from_secs(600),
-                        Some(&proof),
+                let snapshot = if !self.arm.is_assistant() && pipeline.combinations.len() > 1 {
+                    dialogs::confirmation_snapshot(
+                        &pipeline,
+                        &target.name,
+                        &plugin_name,
+                        &combination,
+                        &details,
+                        &warnings,
+                        retry_notice,
                     )
-                    .await?
-                else {
-                    return Ok(None);
+                    .map(Some)
+                } else {
+                    dialogs::check_rebuild_budget(
+                        &pipeline,
+                        &target.name,
+                        &plugin_name,
+                        &combination,
+                        &details,
+                        &warnings,
+                    )
+                    .map(|()| None)
                 };
-                if let Err(message) = pipeline.validate_candidate(&combination_id, &request.input) {
-                    bad_choice = Some(message);
-                    return Ok(None);
+                match snapshot {
+                    Ok(Some(snapshot)) => {
+                        let Action::Confirm { combination_id } = self
+                            .question(
+                                snapshot,
+                                proof.invalidated(),
+                                None,
+                                Duration::from_secs(600),
+                                Some(&proof),
+                            )
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        if let Err(message) =
+                            pipeline.validate_candidate(&combination_id, &request.input)
+                        {
+                            bad_choice = Some(message);
+                            return Ok(None);
+                        }
+                        combination = combination_id;
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        bad_choice = Some(message);
+                        return Ok(None);
+                    }
                 }
-                combination = combination_id;
             }
             let details = dialogs::candidate_details(
                 &pipeline,
@@ -916,7 +956,14 @@ impl Context<'_> {
             )))
         };
         let Some(grant) = self
-            .consent(&proof, entry, &target, Some(&pipeline), confirmation)
+            .consent(
+                &proof,
+                entry,
+                &target,
+                Some(&pipeline),
+                &warnings,
+                confirmation,
+            )
             .await?
         else {
             if let Some(message) = bad_choice {

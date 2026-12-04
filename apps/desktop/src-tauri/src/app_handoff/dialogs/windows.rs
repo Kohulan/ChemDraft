@@ -78,7 +78,7 @@ fn show_modal(
     let dialog = Dialog {
         hwnd,
         invalidated,
-        checkbox: Cell::new(0),
+        checkbox: Cell::new(None),
     };
     let template = template(&prompt);
     // The template is DWORD-aligned. The modal call owns the HWND on this thread and borrows
@@ -108,7 +108,7 @@ fn show_modal(
 struct Dialog {
     hwnd: Arc<Mutex<usize>>,
     invalidated: watch::Receiver<bool>,
-    checkbox: Cell<isize>,
+    checkbox: Cell<Option<isize>>,
 }
 
 fn set_warning_icon(hwnd: HWND, dpi: u32) {
@@ -145,7 +145,10 @@ unsafe extern "system" fn dialog_proc(
             } else {
                 set_warning_icon(hwnd, unsafe { GetDpiForWindow(hwnd) });
                 unsafe {
-                    SendMessageW(GetDlgItem(hwnd, REMEMBER.into()), BM_SETCHECK, 0, 0);
+                    let checkbox = GetDlgItem(hwnd, REMEMBER.into());
+                    if !checkbox.is_null() {
+                        SendMessageW(checkbox, BM_SETCHECK, 0, 0);
+                    }
                     SetFocus(GetDlgItem(hwnd, IDCANCEL));
                 }
                 // Focus the dialog after DialogBox has made it visible.
@@ -171,10 +174,12 @@ unsafe extern "system" fn dialog_proc(
                 let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
                 if data != 0 {
                     let dialog = unsafe { &*(data as *const Dialog) };
-                    let checkbox = unsafe {
-                        SendMessageW(GetDlgItem(hwnd, REMEMBER.into()), BM_GETCHECK, 0, 0)
-                    };
-                    dialog.checkbox.set(checkbox);
+                    let checkbox = unsafe { GetDlgItem(hwnd, REMEMBER.into()) };
+                    if !checkbox.is_null() {
+                        dialog
+                            .checkbox
+                            .set(Some(unsafe { SendMessageW(checkbox, BM_GETCHECK, 0, 0) }));
+                    }
                 }
                 unsafe { EndDialog(hwnd, id as isize) };
                 return 1;

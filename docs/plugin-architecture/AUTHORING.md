@@ -217,6 +217,7 @@ app identity, and pipeline or file send. The saved approval or refusal also appl
 The user can revoke either decision under **Plugins ▸ Add or Remove Plugins ▸ App handoff consents**.
 The host authenticates the Worker relay for that invocation. One invocation can send
 one file or run one pipeline. A shown host box consumes the allowance even when cancelled.
+Using a remembered approval also consumes the allowance when no box is shown.
 
 - `context.apps.chooseApp({ purpose })` opens the native picker and returns `chosen` with an opaque
   `appId` and display name, or `cancelled`. No app path is exposed. `purpose` is at most 200 characters.
@@ -227,23 +228,27 @@ one file or run one pipeline. A shown host box consumes the allowance even when 
 - `sendFile({ appId, fileName, extension, text, warnings? })` writes a temporary UTF-8 file and
   opens it with the app. The host sanitizes the file name; extensions are `xyz`, `cif`, `mol`, `sdf`,
   `pdb`, `smi`, `csv`, `json`, or `txt`. Text is limited to 5 MiB. Warnings appear under the
-  plugin's name in the native send confirmation. The limit is 20 lines of 300 Unicode code points
-  each, up to 24,019 UTF-8 bytes including line separators and excluding the host's heading.
+  plugin's name in the native send confirmation. With a remembered approval, a native
+  **App handoff format warnings** box asks the user to continue or cancel. The limit is 20 lines
+  of 300 Unicode code points each, up to 24,019 UTF-8 bytes including line separators and excluding
+  the host's heading.
 - `runCompanion({ appId, pipeline, combination, input?, openOutput?, warnings? })` runs the complete declared
   pipeline. Input is one UTF-8 file of at most 1 MiB. Optional plain-text warnings appear in the
-  build confirmation and on a possible rebuild, under the plugin's name. Warnings accept up to 20 lines of
-  300 Unicode code points each at the API boundary. The combined budget is 3,400 UTF-8 bytes for each
-  serialized menu combination or rebuild snapshot, including the envelope, plugin name, choices,
-  composition, and JSON escaping.
+  build confirmation and on a possible rebuild, under the plugin's name. A remembered approval
+  keeps the combination chooser for single builds started from the menu and asks the user to
+  continue or cancel when there are warnings. Warnings accept up to 20 lines of 300 Unicode code
+  points each at the API boundary. Each serialized menu combination or rebuild snapshot has a
+  budget of 3,400 UTF-8 bytes, including the envelope, plugin name, choices, composition, and JSON
+  escaping.
   For Crystal Builder's two pcu/N16 choices and a C₆H₄X₂ input, the confirmation leaves 2,770 bytes
   for the JSON warning array and the rebuild preflight leaves 2,900 bytes. The confirmation limit
   fits 2,739 unescaped ASCII bytes in ten lines. Larger choices, names, or compositions can leave
   less room. The host checks both budgets before opening the menu combination dialog.
 
-The command can correct a refused request and retry before a submission box has been shown.
+The command can correct a refused request and retry while it still has its handoff allowance.
 The host keeps the refusal visible until a later call to the same capability succeeds. A
-concurrent attempt cannot clear a refusal it started before. Cancelling a consent, send, or build
-box consumes the allowance. Await every capability call before returning a command result.
+concurrent attempt cannot clear a refusal it started before. Await every capability call before
+returning a command result.
 
 For example, inside an eligible command handler:
 
@@ -436,8 +441,9 @@ if (result.status === "done" && "candidates" in result) {
 A shared assistant tool can use this capability when ChemDraft routes the call to its owning
 plugin and that plugin declares both handoff permissions. The relay is scoped to the individual
 invocation and ends on completion, cancellation, owner unload, request end, document window closure
-or reload, or after ten minutes. Stored consent never bypasses the native confirmation for a
-send or build from a shared assistant tool.
+or reload, or after ten minutes. The remembered app handoff decision also applies to a send or
+build from a shared assistant tool. A remembered approval skips the consent box, and any warnings
+for that request still require the user to continue or cancel.
 
 ### Bounded companion retry
 
