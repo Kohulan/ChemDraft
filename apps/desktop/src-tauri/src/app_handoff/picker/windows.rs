@@ -1,4 +1,5 @@
 use super::{picker_title, wait_for_pick, Picked, SetupLifetime};
+use crate::app_handoff::dialog_foreground;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -84,6 +85,7 @@ fn pick(
     owner: HWND,
     title: &str,
     dismissed: Arc<AtomicBool>,
+    setup_picker: bool,
 ) -> windows::core::Result<Option<PathBuf>> {
     // Called on the document window's UI thread. COM objects are released before the apartment.
     unsafe {
@@ -115,6 +117,10 @@ fn pick(
         if dismissed.load(Ordering::Acquire) {
             return Ok(None);
         }
+        // The system picker owns the modal foreground transition from its document window.
+        if setup_picker && !dialog_foreground::activate_owner(owner.0) {
+            dialog_foreground::flash_owner(owner.0);
+        }
         let result = dialog.Show(Some(owner));
         drop(dismissal);
         if let Err(error) = result {
@@ -140,6 +146,7 @@ pub(super) async fn platform_pick(
     let dismissed = Arc::new(AtomicBool::new(false));
     let presented = dismissed.clone();
     let owner = window.clone();
+    let setup_picker = setup.is_some();
     window
         .run_on_main_thread(move || {
             if tx.is_closed() || presented.load(Ordering::Acquire) {
@@ -149,8 +156,13 @@ pub(super) async fn platform_pick(
                 .hwnd()
                 .map_err(|_| "The native app picker has no document owner.")
                 .and_then(|owner| {
-                    pick(HWND(owner.0), &picker_title(&purpose), presented)
-                        .map_err(|_| "The native app picker could not open.")
+                    pick(
+                        HWND(owner.0),
+                        &picker_title(&purpose),
+                        presented,
+                        setup_picker,
+                    )
+                    .map_err(|_| "The native app picker could not open.")
                 });
             let _ = tx.send(picked.map_err(String::from));
         })

@@ -577,6 +577,29 @@ pub(super) struct NativePrompt {
     pub allow: &'static str,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BuildOutput {
+    Automatic,
+    Candidate,
+    WorkspaceCandidate,
+    Workspace,
+    None,
+}
+
+impl BuildOutput {
+    pub(super) fn for_request(pipeline: &Pipeline, batch: bool, open_output: bool) -> Self {
+        // A batch keeps its outputs until the plugin requests one. `open` selects the
+        // workspace file to return and does not itself trigger a launch.
+        match (batch, pipeline.open.is_some(), open_output) {
+            (true, true, _) => Self::WorkspaceCandidate,
+            (true, false, _) => Self::Candidate,
+            (false, _, true) => Self::Automatic,
+            (false, true, false) => Self::Workspace,
+            (false, false, false) => Self::None,
+        }
+    }
+}
+
 impl NativePrompt {
     pub(super) fn send(app_name: &str, plugin_name: &str, warnings: &[String]) -> Self {
         Self {
@@ -596,7 +619,7 @@ impl NativePrompt {
         app_path: &std::path::Path,
         plugin_name: &str,
         candidates: usize,
-        after_build: &str,
+        output: BuildOutput,
         details: String,
     ) -> Self {
         let name = display_text(app_name, 40);
@@ -616,6 +639,19 @@ impl NativePrompt {
         } else {
             "candidates"
         };
+        let after_build = match output {
+            BuildOutput::Automatic => {
+                format!(" The result opens in {name} when the build finishes.")
+            }
+            BuildOutput::Candidate => {
+                " The plugin can choose a result to open after the build.".into()
+            }
+            BuildOutput::WorkspaceCandidate => {
+                format!(" The plugin can open a result from the {name} workspace after the build.")
+            }
+            BuildOutput::Workspace => format!(" The result is saved in the {name} workspace."),
+            BuildOutput::None => String::new(),
+        };
         Self {
             title: format!("Build in {name}?"),
             message: format!(
@@ -633,11 +669,15 @@ impl NativePrompt {
         operation: &str,
         developer_note: &str,
         stores_grant: bool,
+        assistant: bool,
     ) {
+        if assistant {
+            self.message
+                .push_str("\n\nAssistant runs require approval each time.");
+        }
         if stores_grant {
-            self.message = format!(
-                "ChemDraft will remember this approval for future menu runs until you revoke it under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.\n\n{}",
-                self.message
+            self.message.push_str(
+                "\n\nChemDraft saves app permission for menu runs. Revoke it in Plugins ▸ Add or Remove Plugins ▸ App handoff consents.",
             );
         }
         let extra = self.details.trim_start_matches('\n');

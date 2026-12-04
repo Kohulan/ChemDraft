@@ -632,6 +632,7 @@ impl Context<'_> {
             &operation,
             self.plugin.consent_note(),
             !stored,
+            self.arm.is_assistant(),
         );
         if !self.native_choice(proof, prompt).await? {
             return Ok(None);
@@ -854,6 +855,7 @@ impl Context<'_> {
             .as_ref()
             .map(|retry| dialogs::RetryNotice::new(1 + retry.inputs.len(), &retry.when));
         let batch = request.candidates.is_some();
+        let open_output = request.open_output.unwrap_or(false);
         let native_confirmation = if batch || self.arm.is_assistant() {
             let details = dialogs::candidate_details(
                 &pipeline,
@@ -864,19 +866,12 @@ impl Context<'_> {
                 retry_notice.as_ref(),
                 batch,
             );
-            let after_build = if batch {
-                " You can choose a result to open after the build."
-            } else if request.open_output.unwrap_or(false) {
-                " The result will open in the app."
-            } else {
-                ""
-            };
             Some(dialogs::NativePrompt::build(
                 &target.name,
                 &target.path,
                 &plugin_name,
                 inputs.len(),
-                after_build,
+                dialogs::BuildOutput::for_request(&pipeline, batch, open_output),
                 details,
             ))
         } else {
@@ -940,7 +935,7 @@ impl Context<'_> {
             input: options.input.take(),
             options,
             candidates: request.candidates.unwrap_or_default().into(),
-            open_output: request.open_output.unwrap_or(false),
+            open_output,
             warnings,
             retry,
         };

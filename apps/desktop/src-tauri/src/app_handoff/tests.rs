@@ -5,7 +5,7 @@ use super::{
     catalog,
     command_line::{companion_open_command, Pipeline, Platform, Values},
     consent::{ListedConsent, Row, Store},
-    dialogs::{self, Action},
+    dialogs::{self, Action, BuildOutput},
     endpoint::{main_only, setup_call, BuildHost, BuildJob, JobError, State as Endpoint},
     identity, picker, retry,
     runner::{self, CaptureError, ChildProcess, RunFiles},
@@ -691,13 +691,19 @@ fn native_build_summary_shortens_long_paths_and_details_keep_the_full_path() {
     let short = Path::new("Crystal Builder.app");
     let long = short.join("nested".repeat(20)).join("Crystal Builder.exe");
     for path in [short, long.as_path()] {
-        let mut prompt =
-            dialogs::NativePrompt::build("Crystal Builder", path, "Plugin", 2, "", String::new());
+        let mut prompt = dialogs::NativePrompt::build(
+            "Crystal Builder",
+            path,
+            "Plugin",
+            2,
+            BuildOutput::None,
+            String::new(),
+        );
         assert_eq!(
             prompt.message.contains(path.to_str().unwrap()),
             path == short
         );
-        prompt.add_disclosure(path, PLUGIN, "Build pipeline", "", false);
+        prompt.add_disclosure(path, PLUGIN, "Build pipeline", "", false, false);
         assert!(prompt
             .details
             .starts_with(&format!("App: {}\n", path.display())));
@@ -709,30 +715,57 @@ fn native_build_summary_shortens_long_paths_and_details_keep_the_full_path() {
         &path,
         &"P".repeat(40),
         1,
-        "",
+        BuildOutput::None,
         String::new(),
     );
     assert!(!prompt.message.contains(path.to_str().unwrap()));
 }
 
 #[test]
-fn native_send_and_build_disclose_a_new_grant_on_the_first_screen() {
-    const NOTICE: &str = "ChemDraft will remember this approval for future menu runs until you revoke it under Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
+fn native_send_and_build_disclose_menu_grants_and_per_run_assistant_approval() {
+    const MENU_NOTICE: &str = "ChemDraft saves app permission for menu runs. Revoke it in Plugins ▸ Add or Remove Plugins ▸ App handoff consents.";
+    const ASSISTANT_NOTICE: &str = "Assistant runs require approval each time.";
     let path = Path::new("Crystal Builder.app");
-    for stored in [false, true] {
+    for (stores_grant, assistant, notices) in [
+        (true, false, &[MENU_NOTICE][..]),
+        (true, true, &[ASSISTANT_NOTICE, MENU_NOTICE][..]),
+        (false, false, &[][..]),
+        (false, true, &[ASSISTANT_NOTICE][..]),
+    ] {
         for mut prompt in [
             dialogs::NativePrompt::send("Crystal Builder", "Plugin", &[]),
-            dialogs::NativePrompt::build("Crystal Builder", path, "Plugin", 1, "", String::new()),
-            dialogs::NativePrompt::build("Crystal Builder", path, "Plugin", 4, "", String::new()),
+            dialogs::NativePrompt::build(
+                "Crystal Builder",
+                path,
+                "Plugin",
+                1,
+                BuildOutput::Automatic,
+                String::new(),
+            ),
+            dialogs::NativePrompt::build(
+                "Crystal Builder",
+                path,
+                "Plugin",
+                4,
+                BuildOutput::Candidate,
+                String::new(),
+            ),
         ] {
             let summary = prompt.message.clone();
-            prompt.add_disclosure(path, PLUGIN, "Handoff operation", "", !stored);
-            if stored {
-                assert_eq!(prompt.message, summary);
-            } else {
-                assert_eq!(prompt.message, format!("{NOTICE}\n\n{summary}"));
-            }
-            assert!(!prompt.details.contains(NOTICE));
+            prompt.add_disclosure(
+                path,
+                PLUGIN,
+                "Handoff operation",
+                "",
+                stores_grant,
+                assistant,
+            );
+            let expected: Vec<_> = std::iter::once(summary.as_str())
+                .chain(notices.iter().copied())
+                .collect();
+            assert_eq!(prompt.message, expected.join("\n\n"));
+            assert!(!prompt.details.contains(MENU_NOTICE));
+            assert!(!prompt.details.contains(ASSISTANT_NOTICE));
         }
     }
 }
