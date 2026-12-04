@@ -5,13 +5,14 @@ import { createContext, runInContext } from "node:vm";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginWorkerHandle, WorkerToHostMessage } from "@chemdraft/plugin-api";
+import type { PluginCommandContext, PluginWorkerHandle, WorkerToHostMessage } from "@chemdraft/plugin-api";
 import type { EventCallback } from "@tauri-apps/api/event";
 import { loadPackagedPlugin } from "./loadPackagedPlugin";
 import { TauriExternalToolsEngine } from "../externalTools/externalToolsEngine";
 import { TauriAssistantMcpEngine } from "../assistant/assistantMcpEngine";
 import { MainWindow } from "../MainWindow";
 import { createPhase4Document } from "../documentWorkflow";
+import { deferred } from "../testSupport/deferred";
 import { MemoryStorage } from "../testSupport/memoryStorage";
 
 const native = vi.hoisted(() => ({
@@ -203,12 +204,16 @@ async function command(action: () => void): Promise<void> {
   expect(native.workerSettlements.at(-1)).toMatchObject({ ok: true });
 }
 
-async function loadTestPlugin(origin: string): Promise<void> {
+async function mountDesktop(): Promise<void> {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   await act(async () => root!.render(<MainWindow initialDocument={createPhase4Document("Overlay chat")}
     initialPaletteMode="hidden" initialRulersVisible={false} nativePalette={false} />));
+}
+
+async function loadTestPlugin(origin: string): Promise<void> {
+  await mountDesktop();
   descriptor = loadPackagedPlugin({ baseUrl: `${origin}/installed-plugins/overlay-chat/`, manifest }, {
     createWorker: entryUrl => {
       expect(entryUrl.href).toBe(`${origin}/installed-plugins/overlay-chat/entry.js`);
@@ -221,6 +226,87 @@ async function loadTestPlugin(origin: string): Promise<void> {
   expect(descriptor.manifest.contributes.canvasOverlays![0]!.prompt.select).toBeUndefined();
   await act(async () => { native.runtime!.registerPlugin(descriptor!.manifest, descriptor!.options); });
 }
+
+describe("Assistant overlay request lifetime", () => {
+  it.each(["cooperative Stop", "fallback Stop", "request deadline"] as const)("returns to idle on %s after a repeated invocation", async outcome => {
+    await mountDesktop();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pluginId = "org.chemdraft.assistant";
+    const commandId = "plugin.assistant.send";
+    const stopId = "plugin.assistant.stop";
+    const overlayId = "overlay.assistant.chat";
+    const running = deferred<void>();
+    const stopSettled = deferred<void>();
+    const content = { overlayId, sections: [{ kind: "text" as const, body: "Stop command updated the overlay" }] };
+    const request = vi.fn(async ({ overlays }: PluginCommandContext) => {
+      await overlays!.setContent({ overlayId, sections: [{ kind: "actions", id: "running", buttons: [
+        { id: "duplicate", label: "Run again", commandId },
+        { id: "stop", label: "Plugin Stop", commandId: stopId }
+      ] }] });
+      await running.promise;
+    });
+    const stop = vi.fn(async ({ overlays }: PluginCommandContext) => {
+      await overlays!.setContent(content);
+      if (outcome === "cooperative Stop") running.resolve();
+      else await stopSettled.promise;
+    });
+    const invokeMenu = () => window.dispatchEvent(new CustomEvent("chemdraft:native-command", { detail: { commandId } }));
+    try {
+      await act(async () => {
+        native.runtime!.registerPlugin({
+          id: pluginId, name: "Assistant", version: "1", apiVersion: "^0.1.32", entry: "index.js", permissions: ["ui.canvas", "ui.menu"],
+          contributes: {
+            commands: [{ id: commandId, title: "Send" }, { id: stopId, title: "Stop" }],
+            menus: [{ id: "menu.assistant.send", title: "Send", location: "plugins", commandId }],
+            canvasOverlays: [{ id: overlayId, title: "Assistant", commandId, icon: "data:image/png;base64,YQ==",
+              prompt: { kind: "prompt", id: "prompt", label: "Ask", commandId } }]
+          }
+        }, { commandHandlers: { [commandId]: request, [stopId]: stop } });
+      });
+      await act(async () => overlay().querySelector<HTMLButtonElement>(".plugin-canvas-overlay-icon")!.click());
+      await act(async () => invokeMenu());
+      expect(request).toHaveBeenCalledOnce();
+      const hostStop = button("Stop");
+      expect(hostStop.closest(".plugin-canvas-overlay-header")).not.toBeNull();
+      expect(overlay().textContent).not.toContain("Plugin Stop");
+
+      await act(async () => button("Run again").click());
+      expect(container.querySelector("[data-status-message]")!.textContent).toBe("Wait for the current request to finish, or press Stop.");
+      await act(async () => invokeMenu());
+      expect(request).toHaveBeenCalledOnce();
+      expect(button("Stop")).toBe(hostStop);
+
+      const wait = outcome === "request deadline" ? 35 * 60_000 : 5_000;
+      if (outcome !== "request deadline") {
+        await act(async () => hostStop.click());
+        expect(stop).toHaveBeenCalledOnce();
+        expect(overlay().textContent).toContain("Stop command updated the overlay");
+      }
+      if (outcome !== "cooperative Stop") {
+        await act(async () => { await vi.advanceTimersByTimeAsync(wait - 1); });
+        expect(hostStop.isConnected).toBe(true);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(status().textContent).toBe(outcome === "request deadline" ? "The request timed out." : "Request stopped.");
+        if (outcome === "fallback Stop") expect(overlay().textContent).toContain("Stop command updated the overlay");
+      } else {
+        await act(async () => { await vi.advanceTimersByTimeAsync(wait); });
+        expect(status().textContent).not.toBe("Request stopped.");
+      }
+      expect(hostStop.isConnected).toBe(false);
+      expect(overlay().textContent).not.toContain("Plugin Stop");
+      expect(stop).toHaveBeenCalledTimes(outcome === "request deadline" ? 0 : 1);
+      await act(async () => invokeMenu());
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => {
+        running.resolve();
+        stopSettled.resolve();
+        if (native.runtime!.host.getPlugin(pluginId)) native.runtime!.unregisterPlugin(pluginId);
+      });
+      vi.useRealTimers();
+    }
+  });
+});
 
 async function openFromPluginsMenu(origin: string): Promise<void> {
   await loadTestPlugin(origin);

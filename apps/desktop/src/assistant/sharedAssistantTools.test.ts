@@ -6,6 +6,7 @@ import {
   type SharedAssistantToolContribution
 } from "@chemdraft/plugin-api";
 import { PluginHost, type RegisterPluginOptions } from "@chemdraft/plugin-host";
+import { deferred } from "../testSupport/deferred";
 import { createTauriAppHandoffTransport } from "../appHandoff/transport";
 import { createPluginRuntime } from "../plugins/createPluginRuntime";
 import { PluginWorkerBridge } from "../plugins/PluginWorkerBridge";
@@ -350,6 +351,34 @@ describe("shared assistant tools", () => {
       if (success) expect(s.transport).toHaveBeenCalledWith({ pluginId: crystalBuilder.id, invocationId },
         "sendFile", expect.anything());
     } finally { s.finish(); }
+  });
+
+  it.each(["endRequest", "abandonRequest"] as const)("disarms the whole request on %s before native arm replies arrive", async action => {
+    const reply = deferred<void>();
+    const arming = {
+      armAssistantToolHandoff: vi.fn<HandoffArming["armAssistantToolHandoff"]>(() => reply.promise),
+      disarmAssistantToolHandoff: vi.fn(async () => {}),
+      disarmAssistantRequestHandoffs: vi.fn(async () => {})
+    };
+    const s = setup(arming);
+    const handler = vi.fn(async () => result);
+    try {
+      register(s.host, crystalBuilder, [tool("build_framework"), tool("preview_framework")], () => ({
+        execution: "worker", onAssistantToolCall: handler
+      }), ["apps.handoff", "native.execute"]);
+      const { sessionId, requestId } = await s.open();
+      const first = s.call(sessionId, "build_framework");
+      const second = s.call(sessionId, "preview_framework");
+      await vi.waitFor(() => expect(arming.armAssistantToolHandoff).toHaveBeenCalledTimes(2));
+      if (action === "endRequest") await s.controller.endRequest(requester, { requestId });
+      else s.controller.closeAllForTab(s.tabId);
+      expect(arming.disarmAssistantRequestHandoffs).toHaveBeenCalledExactlyOnceWith(requestId);
+      expect(await first.response()).toMatchObject({ result: { isError: true } });
+      expect(await second.response()).toMatchObject({ result: { isError: true } });
+      reply.resolve();
+      await Promise.resolve();
+      expect(handler).not.toHaveBeenCalled();
+    } finally { reply.resolve(); s.finish(); }
   });
 
   it("refuses handoff-capable tools when the native armer is unavailable", async () => {

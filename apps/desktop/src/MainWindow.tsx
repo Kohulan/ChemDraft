@@ -1961,7 +1961,7 @@ function guardedClipboardPasteDecision(read: ClipboardReadPayload): GuardedClipb
   return { kind: "decided", payload, decision: tableClipboardDecisionBeforePicture(payload) };
 }
 
-const CURRENT_BUILD_STAMP = "12.03.18.44-codex";
+const CURRENT_BUILD_STAMP = "12.03.19.13-codex";
 const OVERLAY_REQUEST_TIMEOUT_MS = 35 * 60_000;
 const OVERLAY_STOP_GRACE_MS = 5_000;
 
@@ -15243,13 +15243,20 @@ export function MainWindow({
       if (perfProbe && owner?.contributes.panels.some(panel => pluginPanelOpenCommand(owner, panel.id) === commandId)) {
         perfHook(() => perfProbe?.expectSignal("window-shown", commandId));
       }
-      const analyzerOwned = owner?.contributes.analyzers.some((analyzer) => analyzer.commandId === commandId) ?? false;
-      const queueKey = analyzerOwned && owner ? `analyzer:${owner.id}` : `command:${commandId}`;
+      const overlayOwned = owner?.contributes.canvasOverlays?.some(overlay => overlay.commandId === commandId) ?? false;
+      const analyzerOwned = owner?.contributes.analyzers.some(analyzer => analyzer.commandId === commandId) ?? false;
+      const queueKey = !overlayOwned && analyzerOwned && owner ? `analyzer:${owner.id}` : `command:${commandId}`;
+      const queued = pluginCommandQueuesRef.current.get(queueKey);
+      // Keep the original overlay invocation reachable by Stop, including when reentered
+      // through a menu or an action button instead of Send.
+      if (overlayOwned && queued) {
+        setStatus(OVERLAY_BUSY_MESSAGE);
+        return;
+      }
       const generation = (pluginCommandGenerationsRef.current.get(queueKey) ?? 0) + 1;
       pluginCommandGenerationsRef.current.set(queueKey, generation);
-      const previous = pluginCommandQueuesRef.current.get(queueKey)?.completion ?? Promise.resolve();
-      const stop = owner?.contributes.canvasOverlays?.some(overlay => overlay.commandId === commandId)
-        ? new AbortController() : undefined;
+      const previous = queued?.completion ?? Promise.resolve();
+      const stop = overlayOwned ? new AbortController() : undefined;
       // Collected per invocation: the status of each write this run commits with a warning. Kept on
       // failure too, since a committed write stays on the canvas whatever the command does next.
       const writeWarningStatuses: string[] = [];
@@ -15414,6 +15421,10 @@ export function MainWindow({
     const { panelId: _panelId, ...input } = resolved.input;
     const parsed = PluginCommandInputSchema.safeParse({ ...input, source: "overlay", overlayId });
     if (!parsed.success) return { ok: false, message: "The overlay action is invalid." };
+    if (resolved.commandId === overlay.commandId && pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop) {
+      setStatus(OVERLAY_BUSY_MESSAGE);
+      return { ok: false, message: OVERLAY_BUSY_MESSAGE };
+    }
     const queueKey = `command:${resolved.commandId}`;
     // Send acknowledges acceptance immediately so the next draft stays editable. Action buttons
     // instead settle with their command: focus recovery must cover its final content replacement,

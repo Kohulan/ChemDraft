@@ -178,9 +178,11 @@ export function PluginCanvasOverlay({ overlay, viewportRef, gestureActive, statu
     () => contentSource?.getCanvasOverlayContents().get(overlay.id) ?? emptyContent, () => emptyContent);
   const draftRestore = useSyncExternalStore(contentSource?.subscribeCanvasOverlayContent ?? subscribeNever,
     () => contentSource?.getCanvasOverlayDraftRestore?.(overlay.id), () => undefined);
-  const visibleContent = requestPending && stopCommandId
+  // The Assistant's Stop command is invoked by the host button during a live request.
+  // A plugin action can remain in the content after that request has already ended.
+  const visibleContent = stopCommandId
     ? content.map(section => section.kind === "actions"
-      ? { ...section, buttons: section.buttons.filter(button => button.commandId !== stopCommandId || button.payload !== undefined) }
+      ? { ...section, buttons: section.buttons.filter(button => button.commandId !== stopCommandId) }
       : section).filter(section => section.kind !== "actions" || section.buttons.length > 0)
     : content;
   const firstActions = visibleContent.find(section => section.kind === "actions");

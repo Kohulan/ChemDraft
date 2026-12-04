@@ -1,6 +1,7 @@
 use super::{temp_files, wire::ChooseRequest};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Mutex};
+use tokio::sync::oneshot;
 
 const ENDED: &str = "This app chooser does not belong to an active plugin setup.";
 const INVALID_TOKEN: &str = "This plugin setup app chooser token is invalid or already used.";
@@ -62,7 +63,7 @@ struct Run {
 
 struct Chooser {
     token: String,
-    used: bool,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl Run {
@@ -113,21 +114,27 @@ impl Setups {
             let token = nonce()?;
             run.chooser = Some(Chooser {
                 token: token.clone(),
-                used: false,
+                cancel: None,
             });
             Ok(token)
         })
     }
 
-    pub(super) fn consume(&self, invocation: &Invocation, token: &str) -> Result<String, String> {
+    pub(super) fn consume(
+        &self,
+        invocation: &Invocation,
+        token: &str,
+    ) -> Result<(String, oneshot::Receiver<()>), String> {
         self.with_run(invocation, |run| {
             let chooser = run
                 .chooser
                 .as_mut()
-                .filter(|chooser| chooser.token == token && !chooser.used)
+                .filter(|chooser| chooser.token == token && chooser.cancel.is_none())
                 .ok_or(INVALID_TOKEN)?;
-            chooser.used = true;
-            Ok(run.install_id.clone())
+            // Dropping a setup run wakes its picker even if the user has yet to choose.
+            let (cancel, cancelled) = oneshot::channel();
+            chooser.cancel = Some(cancel);
+            Ok((run.install_id.clone(), cancelled))
         })
     }
 
@@ -142,7 +149,7 @@ impl Setups {
             if !run
                 .chooser
                 .as_ref()
-                .is_some_and(|chooser| chooser.token == token && chooser.used)
+                .is_some_and(|chooser| chooser.token == token && chooser.cancel.is_some())
             {
                 return Err(INVALID_TOKEN.into());
             }
@@ -217,7 +224,7 @@ mod tests {
         let invocation = begin(&setups);
         let token = setups.issue(&invocation).unwrap();
         assert!(setups.issue(&invocation).is_err());
-        assert_eq!(setups.consume(&invocation, &token).unwrap(), "installed");
+        assert_eq!(setups.consume(&invocation, &token).unwrap().0, "installed");
         assert!(setups.consume(&invocation, &token).is_err());
         setups
             .finish_choice(&invocation, &token, || Ok(()))

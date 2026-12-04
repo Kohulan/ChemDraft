@@ -47,7 +47,6 @@ pub(super) const REBUILD_EXPIRED: &str =
 const STOPPED: &str =
     "ChemDraft stopped the companion build because the menu command that started it ended or was replaced, or its document window closed or reloaded.";
 const RETRY_TIMEOUT: &str = "The companion attempts reached their 1200-second total time limit.";
-const SETUP_PICKER_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -384,14 +383,14 @@ pub(crate) async fn app_handoff_call(
             Platform::current(),
             call.setup,
             |id| Plugin::read(app, id),
-            |platform, purpose| async move {
+            |platform, purpose, cancelled| async move {
                 if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
                     return Err(
                         "Open the ChemDraft document window, then run setup again in Plugins."
                             .into(),
                     );
                 }
-                picker::pick(window, platform, purpose)
+                picker::pick(window, platform, purpose, Some(cancelled))
                     .await?
                     .map(|path| {
                         App::read(platform, &path, None).map_err(|error| error.message().to_owned())
@@ -446,7 +445,7 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
     platform: Result<Platform, String>,
     action: setup::Action,
     read_plugin: impl Fn(&str) -> Result<Plugin, String>,
-    pick: impl FnOnce(Platform, String) -> F,
+    pick: impl FnOnce(Platform, String, tokio::sync::oneshot::Receiver<()>) -> F,
     remember: impl FnOnce(Platform, &str, &Plugin, T) -> Result<ChooseResult, String>,
 ) -> Result<Value, String> {
     match action {
@@ -472,7 +471,7 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
         } => {
             let platform = platform?;
             request.validate()?;
-            let install_id = state.setups.consume(&invocation, &token)?;
+            let (install_id, cancelled) = state.setups.consume(&invocation, &token)?;
             let read_current = || -> Result<Plugin, String> {
                 let plugin = read_plugin(&invocation.plugin_id)?;
                 plugin.require_setup(&invocation.version)?;
@@ -483,11 +482,7 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
             };
             let chosen = async {
                 read_current()?;
-                tokio::time::timeout(SETUP_PICKER_TIMEOUT, pick(platform, request.purpose))
-                    .await
-                    .map_err(|_| {
-                        "The app picker timed out. In Plugins, run setup again.".to_owned()
-                    })?
+                pick(platform, request.purpose, cancelled).await
             }
             .await;
             wire::encode(state.setups.finish_choice(&invocation, &token, || {
@@ -559,7 +554,7 @@ impl Context<'_> {
     }
 
     async fn choose(&self, purpose: String) -> Result<ChooseResult, String> {
-        let Some(path) = picker::pick(self.window, self.platform, purpose).await? else {
+        let Some(path) = picker::pick(self.window, self.platform, purpose, None).await? else {
             return Ok(ChooseResult::Cancelled);
         };
         // The picker doesn't consume a gesture. A late picker response must not survive its gesture.

@@ -1604,7 +1604,7 @@ export class PluginHost {
   /** Check before external preparation as well as at dispatch. Setup may start between them. */
   assertPluginToolReady(pluginId: string): void {
     const refusal = this.setup.toolRefusal(this.requireRegisteredPlugin(pluginId).manifest);
-    if (refusal) throw new RequestWriteError("busy", refusal);
+    if (refusal) throw new RequestWriteError("unavailable", refusal);
   }
 
   getToolHandler(pluginId: string): PluginToolHandler | undefined {
@@ -1704,7 +1704,7 @@ export class PluginHost {
     }
     signal.throwIfAborted();
     const refusal = this.setup.toolRefusal(this.requireRegisteredPlugin(pluginId).manifest);
-    if (refusal) return pluginRequestFailure("busy", refusal);
+    if (refusal) return pluginRequestFailure("unavailable", refusal);
     const handler = execution?.handler ?? this.getToolHandler(pluginId);
     if (!handler) throw new RequestWriteError("missingHandler", "This plugin registered no tool handler.");
     const token = Symbol(call.name);
@@ -2138,6 +2138,7 @@ export class PluginHost {
             await this.overlays.setTranscript(pluginId, parsed.overlayId, parsed.entries);
           },
           setContent: async request => {
+            contextInvocation?.cancelSignal?.throwIfAborted();
             this.requirePermission(pluginId, "ui.canvas");
             // Snapshot the request directly: action payloads have a separate 4,000-character
             // contract. Leave room for 64 KiB of sections, the prompt and ownership metadata;
@@ -2213,7 +2214,7 @@ export class PluginHost {
           status: (request) => this.externalToolStatusForPlugin(pluginId, request),
           install: (request) => this.externalToolInstallForPlugin(pluginId, invocationToken, request),
           signIn: (request) => this.externalToolSignInForPlugin(pluginId, request),
-          run: (request) => this.externalToolRunForPlugin(pluginId, request),
+          run: (request) => this.externalToolRunForPlugin(pluginId, request, contextInvocation?.cancelSignal),
           poll: (request) => this.externalToolPollForPlugin(pluginId, request),
           cancel: (request) => this.externalToolCancelForPlugin(pluginId, request),
           clearConversation: (request) => this.externalToolClearConversationForPlugin(pluginId, request)
@@ -3281,10 +3282,25 @@ export class PluginHost {
     return PluginExternalToolSignInResultSchema.parse(await this.externalTools!.signIn(plugin, parsed));
   }
 
-  private async externalToolRunForPlugin(pluginId: string, request: PluginExternalToolRunRequest): Promise<PluginExternalToolRunHandle> {
+  private async externalToolRunForPlugin(pluginId: string, request: PluginExternalToolRunRequest,
+    signal?: AbortSignal): Promise<PluginExternalToolRunHandle> {
+    signal?.throwIfAborted();
     const plugin = this.externalToolsFor(pluginId);
     const parsed = PluginExternalToolRunRequestSchema.parse(request);
-    return PluginExternalToolRunHandleSchema.parse(await this.externalTools!.run(plugin, parsed));
+    const tools = this.externalTools!;
+    const run = PluginExternalToolRunHandleSchema.parse(await tools.run(plugin, parsed));
+    if (signal) {
+      const cancel = async () => {
+        try { await tools.cancel(plugin, { runId: run.runId }); } catch { /* The run may already have ended. */ }
+      };
+      // A native start can publish its handle after the overlay command has stopped.
+      if (signal.aborted) {
+        void cancel();
+        signal.throwIfAborted();
+      }
+      signal.addEventListener("abort", cancel, { once: true });
+    }
+    return run;
   }
 
   private async externalToolPollForPlugin(pluginId: string, request: PluginExternalToolPollRequest): Promise<PluginExternalToolRunPoll> {

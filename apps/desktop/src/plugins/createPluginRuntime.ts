@@ -921,14 +921,11 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       const pluginId = host.commands.get(commandId)?.pluginId;
       const owner = pluginId && host.getPlugin(pluginId);
       const overlayId = owner ? owner.manifest.contributes.canvasOverlays?.find(overlay => overlay.commandId === commandId)?.id : undefined;
-      const originalContent = overlayId && canvasOverlayContents.get(overlayId);
       const cancel = () => {
         if (!pluginId || !overlayId || host.getPlugin(pluginId) !== owner) return;
-        externalTools.cancelAllForPlugin(pluginId);
-        if (originalContent) canvasOverlayContents.set(overlayId, originalContent);
-        else canvasOverlayContents.delete(overlayId);
+        // Pending state is host-owned. The current content already holds the Send snapshot
+        // unless the plugin replaced it, including updates from the plugin's Stop command.
         canvasOverlayStatuses.set(overlayId, signal?.reason instanceof Error ? signal.reason.message : "Request stopped.");
-        notifyCanvasOverlayContent();
         notifyCanvasOverlayStatus();
       };
       armedSelectionWarnings = invokeOptions.selectionWarnings;

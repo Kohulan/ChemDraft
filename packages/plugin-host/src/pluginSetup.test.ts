@@ -53,7 +53,9 @@ describe("PluginHost setup", () => {
     } };
     host.registerPlugin(manifest, options);
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("cancelled");
-    expect(() => host.assertPluginToolReady(id)).toThrow("needs setup");
+    expect(() => host.assertPluginToolReady(id)).toThrow(expect.objectContaining({
+      code: "unavailable", message: expect.stringContaining("needs setup")
+    }));
     await expect(host.runPluginSetup(manifest, options)).resolves.toBe("unchanged");
     await expect(host.runPluginSetup(manifest, options, { force: true })).resolves.toBe("complete");
     await expect(host.runPluginSetup(manifest, options, { force: true })).resolves.toBe("cancelled");
@@ -168,7 +170,7 @@ describe("PluginHost setup", () => {
           await callTool.promise;
           await expect(binding.invoke({ name: "read", requestId, sessionId: "session", input: {} },
             new AbortController().signal, true, {})).resolves.toMatchObject({ ok: false, error: {
-              code: "busy", message: "Setup Test is still being set up. Finish setup in Plugins and try again."
+              code: "unavailable", message: "Setup Test is still being set up. Finish setup in Plugins and try again."
             } });
           return { sessionId: "session", tools: [] };
         },
@@ -194,12 +196,15 @@ describe("PluginHost setup", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it("releases setup and revokes the chooser if the picker or its cleanup never answers", async () => {
+  it("leaves picker timeouts to the native chooser and releases setup when it times out", async () => {
     vi.useFakeTimers();
     const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
-    const never = new Promise<never>(() => {});
-    const close = vi.fn(() => never);
-    const chooseApp = vi.fn(() => never);
+    const timeout = deferred();
+    const close = vi.fn(async () => {});
+    const chooseApp = vi.fn(async () => {
+      await timeout.promise;
+      throw new Error("The app picker timed out.");
+    });
     const host = new PluginHost({
       appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
       openSetupAppChooser: async () => ({ chooseApp, close })
@@ -213,6 +218,9 @@ describe("PluginHost setup", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(chooseApp).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(300_000);
+      expect(host.isPluginSetupRunning(id)).toBe(true);
+      expect(close).not.toHaveBeenCalled();
+      timeout.resolve();
       await timedOut;
       expect(close).toHaveBeenCalledOnce();
       expect(host.isPluginSetupRunning(id)).toBe(false);

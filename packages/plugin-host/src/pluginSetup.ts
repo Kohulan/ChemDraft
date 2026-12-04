@@ -4,8 +4,6 @@ import {
 } from "@chemdraft/plugin-api";
 import { untilAborted } from "./abort";
 
-const SETUP_TIMEOUT_MS = 300_000;
-
 export type PluginSetupReceipt = "complete" | "declined";
 
 export interface PluginSetupStore {
@@ -113,8 +111,6 @@ export class PluginSetupLifecycle {
     const stop = new AbortController();
     const lifetime = stop.signal;
     const abortSetup = () => stop.abort(signal?.reason);
-    const timeout = new Error(`Setup for ${manifest.name} timed out. In Plugins, run setup again.`);
-    const timer = setTimeout(() => stop.abort(timeout), SETUP_TIMEOUT_MS);
     const result = Promise.resolve().then(() => untilAborted(lifetime, async (): Promise<PluginSetupResult> => {
       const inUse = this.uses.get(id);
       if (inUse) {
@@ -200,7 +196,7 @@ export class PluginSetupLifecycle {
       await this.store.complete(id, version, lifetime, storage);
       return "complete";
     })).catch((error: unknown) => {
-      if (lifetime.aborted && lifetime.reason !== timeout) return "cancelled" as const;
+      if (lifetime.aborted) return "cancelled" as const;
       throw error;
     });
     const invocation = { stop, signal: lifetime, result };
@@ -211,7 +207,6 @@ export class PluginSetupLifecycle {
       this.onChange?.();
       return await result;
     } finally {
-      clearTimeout(timer);
       signal?.removeEventListener("abort", abortSetup);
       if (this.running.get(id) === invocation) {
         this.running.delete(id);

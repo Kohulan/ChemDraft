@@ -7,12 +7,13 @@ use super::{
     consent::{ListedConsent, Row, Store},
     dialogs::{self, Action},
     endpoint::{main_only, setup_call, BuildHost, BuildJob, JobError, State as Endpoint},
-    identity, retry,
+    identity, picker, retry,
     runner::{self, CaptureError, ChildProcess, RunFiles},
     setup,
     temp_files::{self, TempFiles},
     wire::{
-        Call, Extension, Input, Request, Retry, RetryCondition, RunCode, RunResult, StepResult,
+        Call, ChooseResult, ChosenApp, Extension, Input, Request, Retry, RetryCondition, RunCode,
+        RunResult, StepResult,
     },
     workspace,
 };
@@ -918,7 +919,9 @@ fn provenance_follows_the_native_build_identifier() {
 }
 
 #[tokio::test]
-async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_is_open() {
+async fn setup_saves_only_a_live_choice_and_dismisses_the_picker_on_timeout_or_finish() {
+    use tokio::sync::oneshot;
+
     let dir = TestDir::new();
     let version = "1.0.0";
     let package = dir.0.join("installed-plugins").join(PLUGIN);
@@ -945,7 +948,7 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
             platform,
             action,
             read,
-            |_, _| async { Ok(None::<()>) },
+            |_, _, _| async { Ok(None::<()>) },
             |_, _, _, ()| panic!("no picker should be saved"),
         )
     };
@@ -958,11 +961,19 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
             },
         )
     };
-    for (finished, message) in [
-        (false, "The plugin installation changed during setup."),
+    for (scenario, error) in [
+        ("choose", None),
         (
-            true,
-            "This app chooser does not belong to an active plugin setup.",
+            "reinstall",
+            Some("The plugin installation changed during setup."),
+        ),
+        (
+            "timeout",
+            Some("The app picker timed out. In Plugins, run setup again."),
+        ),
+        (
+            "finish",
+            Some("This app chooser does not belong to an active plugin setup."),
         ),
     ] {
         install(INSTALL_ID);
@@ -989,8 +1000,19 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
                 },
             )
         };
-        let (opened, opened_rx) = tokio::sync::oneshot::channel();
-        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        let (opened, opened_rx) = oneshot::channel();
+        let (reply, reply_rx) = oneshot::channel();
+        let reply = RefCell::new(Some(reply));
+        let saved = Cell::new(false);
+        let dismissed = Cell::new(false);
+        let submit_choice = || {
+            reply
+                .borrow_mut()
+                .take()
+                .unwrap()
+                .send(Ok(Some(PathBuf::from("Chosen app"))))
+                .unwrap();
+        };
         let choose = setup_call(
             &endpoint,
             Ok(Platform::Mac),
@@ -1002,26 +1024,54 @@ async fn setup_call_rejects_a_choice_after_reinstall_or_finish_while_the_picker_
                 },
             },
             read,
-            |_, _| async move {
+            |_, _, cancelled| async {
                 opened.send(()).unwrap();
-                reply_rx.await.unwrap();
-                Ok(Some(()))
+                let timeout = if scenario == "timeout" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(60)
+                };
+                picker::wait_for_pick(reply_rx, Some(cancelled), timeout, || {
+                    dismissed.set(true);
+                    // Model a selection racing with the platform closing its dialog.
+                    submit_choice();
+                })
+                .await
             },
-            |_, _, _, ()| panic!("a stale choice must not be saved"),
+            |_, _, _, path| {
+                assert_eq!(path, PathBuf::from("Chosen app"));
+                saved.set(true);
+                Ok(ChooseResult::Chosen {
+                    app: ChosenApp {
+                        app_id: APP_ID.into(),
+                        display_name: "Chosen app".into(),
+                    },
+                })
+            },
         );
         let invalidate = async {
             opened_rx.await.unwrap();
-            if finished {
-                assert_eq!(finish().await.unwrap(), Value::Null);
-                assert!(issue().await.is_err());
-                assert!(begin().await.is_ok());
-            } else {
-                install("reinstalled-while-open");
+            match scenario {
+                "finish" => {
+                    assert_eq!(finish().await.unwrap(), Value::Null);
+                    assert!(issue().await.is_err());
+                }
+                "timeout" => {}
+                "reinstall" => {
+                    install("reinstalled-while-open");
+                    submit_choice();
+                }
+                _ => submit_choice(),
             }
-            reply.send(()).unwrap();
         };
         let (result, ()) = tokio::join!(choose, invalidate);
-        assert_eq!(result.unwrap_err(), message);
+        if let Some(error) = error {
+            assert_eq!(result.unwrap_err(), error);
+        } else {
+            assert_eq!(result.unwrap()["app"]["appId"], APP_ID);
+        }
+        assert_eq!(saved.get(), scenario == "choose");
+        assert_eq!(dismissed.get(), matches!(scenario, "timeout" | "finish"));
         // In particular, repeating a finish after a lost IPC acknowledgement is harmless.
         assert_eq!(finish().await.unwrap(), Value::Null);
     }
