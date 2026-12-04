@@ -11,6 +11,7 @@ use super::{
         self, Candidate, CandidateResult, ChooseResult, ChosenApp, OpenResult, Request, RunCode,
         RunRequest, RunResult, SendCode, SendRequest, SendResult, Sequence, StatusResult,
     },
+    workspace,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -1171,11 +1172,12 @@ impl Context<'_> {
     }
 }
 
-/// What an approved build needs from ChemDraft: its cache folder, the quit flag, the launch-time
+/// What an approved build needs from ChemDraft: its data folders, the quit flag, the launch-time
 /// checks, and the two kinds of process launch. The document window provides it in the app; the
 /// tests provide a stand-in that runs the stub companion.
 pub(super) trait BuildHost {
     fn cache(&self) -> Result<PathBuf, String>;
+    fn app_data(&self) -> Result<PathBuf, String>;
     fn stopped(&self) -> &AtomicBool;
     /// Calls `launch` with the freshly verified app only while consent, the plugin install, the
     /// menu command and the app and companion identity all still allow `job`.
@@ -1198,6 +1200,13 @@ pub(super) trait BuildHost {
 impl BuildHost for WebviewWindow {
     fn cache(&self) -> Result<PathBuf, String> {
         cache(self.app_handle())
+    }
+
+    fn app_data(&self) -> Result<PathBuf, String> {
+        self.app_handle()
+            .path()
+            .app_data_dir()
+            .map_err(|_| "ChemDraft's companion workspace folder is unavailable.".into())
     }
 
     fn stopped(&self) -> &AtomicBool {
@@ -1262,7 +1271,7 @@ impl BuildHost for WebviewWindow {
     }
 
     fn open(&self, current: &App, platform: Platform, file: &Path) -> io::Result<Opening> {
-        current.open(platform, file)
+        current.open_companion(platform, file)
     }
 }
 
@@ -1306,8 +1315,23 @@ struct Attempt {
     completed: runner::Completed,
 }
 
+struct BuildFolders {
+    cache: PathBuf,
+    workspace: Option<PathBuf>,
+}
+
+impl BuildFolders {
+    fn run_files<'a>(&'a self, temp: &'a TempFiles) -> runner::RunFiles<'a> {
+        runner::RunFiles {
+            temp,
+            workspace: self.workspace.as_deref(),
+        }
+    }
+}
+
 pub(super) struct CandidateOutputs {
     job: BuildJob,
+    workspace: Option<PathBuf>,
     outputs: Vec<Option<(TempFiles, PathBuf)>>,
 }
 
@@ -1329,10 +1353,12 @@ impl CandidateOutputs {
             .ok_or("The selected companion candidate has no output to open.")?;
         let opened = self
             .job
-            .open_output(host, proof, &files, &output)
+            .open_output(host, proof, &files, self.workspace.as_deref(), &output)
             .map_err(|error| error.message)?;
         if opened {
-            files.keep_for_open_app();
+            if self.job.pipeline.open.is_none() {
+                files.keep_for_open_app();
+            }
             return Ok(OpenResult::Opened);
         }
         Ok(OpenResult::Failed {
@@ -1343,21 +1369,53 @@ impl CandidateOutputs {
 }
 
 impl BuildJob {
+    fn folders(&self, host: &impl BuildHost) -> Result<BuildFolders, JobError> {
+        let cache = host.cache().map_err(JobError::Refused)?;
+        let workspace = if self.pipeline.uses_workspace() {
+            let app_data = host.app_data().map_err(JobError::Refused)?;
+            Some(
+                workspace::prepare(&app_data, &self.grant.plugin_id, &self.pipeline.id).map_err(
+                    |_| {
+                        JobError::failed(runner::Failure::new(
+                            RunCode::WriteFailed,
+                            "ChemDraft could not prepare the companion workspace.",
+                        ))
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+        Ok(BuildFolders { cache, workspace })
+    }
+
     fn open_output(
         &self,
         host: &impl BuildHost,
         proof: &Submission,
         files: &TempFiles,
+        workspace_dir: Option<&Path>,
         output: &Path,
     ) -> Result<bool, runner::Failure> {
         let opening = host
             .authorized(self, |current| {
-                let verified = runner::verified_output(&files.root, output);
                 proof.relaunch_build(&self.build, || {
-                    verified.then(|| host.open(current, self.platform, output))
+                    if let Some(open) = &self.pipeline.open {
+                        let verified = workspace_dir
+                            .and_then(|directory| workspace::output(directory, output, open.extension).ok());
+                        if verified.as_deref() != Some(output) {
+                            return Err(runner::Failure::new(
+                                RunCode::BadOutput,
+                                "The verified companion workspace output changed before it could be opened.",
+                            ));
+                        }
+                    } else if !runner::verified_output(&files.root, output) {
+                        return Ok(None);
+                    }
+                    Ok(Some(host.open(current, self.platform, output)))
                 })
             })?
-            .map_err(|_| stopped())?;
+            .map_err(|_| stopped())??;
         Ok(opening.is_some_and(|opening| opening.and_then(Opening::accepted).is_ok()))
     }
 
@@ -1367,18 +1425,18 @@ impl BuildJob {
         proof: &Submission,
         deadline: Instant,
     ) -> Result<RunResult, JobError> {
-        let cache = host.cache().map_err(JobError::Refused)?;
+        let folders = self.folders(host)?;
         let values = Values {
             combination: &self.build.combination,
             parameters: None,
         };
         let preflight_files = self
-            .candidate_files(&cache, None, &Candidate::default())
+            .candidate_files(&folders.cache, None, &Candidate::default())
             .map_err(JobError::failed)?;
         runner::run_range(
             &self.pipeline,
             values,
-            &preflight_files,
+            folders.run_files(&preflight_files),
             |args, cwd, first, deadline| {
                 self.candidate_step(host, proof, (args, cwd, first, deadline))
             },
@@ -1392,7 +1450,9 @@ impl BuildJob {
         let mut outputs = Vec::new();
         for (index, candidate) in self.build.candidates.iter().enumerate() {
             let outcome = runner::check_launch_time(deadline, host.stopped())
-                .and_then(|()| self.candidate_files(&cache, candidate.input.as_ref(), candidate))
+                .and_then(|()| {
+                    self.candidate_files(&folders.cache, candidate.input.as_ref(), candidate)
+                })
                 .map_err(|error| (Vec::new(), error))
                 .and_then(|files| {
                     let values = Values {
@@ -1402,7 +1462,7 @@ impl BuildJob {
                     let completed = runner::run_range(
                         &self.pipeline,
                         values,
-                        &files,
+                        folders.run_files(&files),
                         |args, cwd, first, deadline| {
                             self.candidate_step(host, proof, (args, cwd, first, deadline))
                         },
@@ -1433,7 +1493,11 @@ impl BuildJob {
             }
         }
         proof
-            .retain_candidate_outputs(CandidateOutputs { job: self, outputs })
+            .retain_candidate_outputs(CandidateOutputs {
+                job: self,
+                workspace: folders.workspace,
+                outputs,
+            })
             .map_err(JobError::Refused)?;
         Ok(RunResult::Candidates {
             candidates: results,
@@ -1493,7 +1557,7 @@ impl BuildJob {
         host: &impl BuildHost,
         proof: &Submission,
     ) -> Result<RunResult, JobError> {
-        let cache = host.cache().map_err(JobError::Refused)?;
+        let folders = self.folders(host)?;
         let retry = self.build.retry.as_ref();
         let deadline = Instant::now() + retry::SEQUENCE_LIMIT;
         let (attempts, outcome) = retry::run_sequence(
@@ -1505,7 +1569,7 @@ impl BuildJob {
                 } else {
                     Ok(())
                 }
-                .and_then(|()| self.attempt(host, proof, &cache, index, deadline, &launched));
+                .and_then(|()| self.attempt(host, proof, &folders, index, deadline, &launched));
                 (launched.get(), outcome)
             },
             |attempt: &Attempt| {
@@ -1521,9 +1585,9 @@ impl BuildJob {
         if self.build.open_output {
             if let Some(output) = completed.output {
                 opened = self
-                    .open_output(host, proof, &files, &output)
+                    .open_output(host, proof, &files, folders.workspace.as_deref(), &output)
                     .map_err(|failure| JobError::Failed(failure, sequence))?;
-                if opened {
+                if opened && self.pipeline.open.is_none() {
                     files.keep_for_open_app();
                 }
             }
@@ -1556,19 +1620,23 @@ impl BuildJob {
         &self,
         host: &impl BuildHost,
         proof: &Submission,
-        cache: &Path,
+        folders: &BuildFolders,
         index: usize,
         deadline: Instant,
         launched: &Cell<bool>,
     ) -> Result<Attempt, JobError> {
         let files = self
-            .candidate_files(cache, self.build.variant(index), &self.build.options)
+            .candidate_files(
+                &folders.cache,
+                self.build.variant(index),
+                &self.build.options,
+            )
             .map_err(JobError::failed)?;
         let mut refused = None;
         let run = runner::run(
             &self.pipeline,
             &self.build,
-            &files,
+            folders.run_files(&files),
             |args, cwd, first, step_deadline| {
                 host.authorized(self, |current| {
                     let start = || host.spawn(current, args, cwd, step_deadline);

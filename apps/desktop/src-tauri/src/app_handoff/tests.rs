@@ -3,17 +3,18 @@ use super::identity::App;
 use super::{
     arming::{ApprovedBuild, ApprovedRetry, ResultSession, State, Submission, RACE},
     catalog,
-    command_line::{open_command, Pipeline, Platform},
+    command_line::{companion_open_command, Pipeline, Platform, Values},
     consent::{ListedConsent, Row, Store},
     dialogs::{self, Action},
     endpoint::{main_only, setup_call, BuildHost, BuildJob, JobError, State as Endpoint},
     identity, retry,
-    runner::{self, CaptureError, ChildProcess},
+    runner::{self, CaptureError, ChildProcess, RunFiles},
     setup,
     temp_files::{self, TempFiles},
     wire::{
         Call, Extension, Input, Request, Retry, RetryCondition, RunCode, RunResult, StepResult,
     },
+    workspace,
 };
 use serde_json::{json, Value};
 use std::{
@@ -31,6 +32,7 @@ use std::{
 
 mod launch_race;
 mod parameters;
+mod workspaces;
 
 const PLUGIN: &str = "org.chemdraft.handoff.crystalBuilder";
 const COMMAND: &str = "plugin.crystalBuilder.build";
@@ -130,10 +132,7 @@ fn both_platform_command_lines_preserve_one_argument_per_template_slot() {
         pipeline.tool_path(Platform::Windows).unwrap(),
         Path::new("bin").join("XTAL~1.exe")
     );
-    for (platform, directory) in [
-        (Platform::Mac, Path::new("/tmp/A β")),
-        (Platform::Windows, Path::new(r"C:\Users\DEVNAM~1\A β")),
-    ] {
+    for directory in [Path::new("/tmp/A β"), Path::new(r"C:\Users\DEVNAM~1\A β")] {
         let args = pipeline
             .render(&pipeline.steps[1], "small", directory, "cdx_example", None)
             .unwrap();
@@ -160,30 +159,6 @@ fn both_platform_command_lines_preserve_one_argument_per_template_slot() {
                 "--json".into()
             ]
         );
-        let (program, args) = open_command(
-            platform,
-            Path::new("Mol.app"),
-            Path::new("Mol.exe"),
-            &output,
-        );
-        match platform {
-            Platform::Mac => {
-                assert_eq!(program, Path::new("/usr/bin/open"));
-                assert_eq!(
-                    args,
-                    [
-                        "-a".into(),
-                        "Mol.app".into(),
-                        "--".into(),
-                        output.into_os_string()
-                    ]
-                );
-            }
-            Platform::Windows => {
-                assert_eq!(program, Path::new("Mol.exe"));
-                assert_eq!(args, [output.into_os_string()]);
-            }
-        }
     }
 }
 
@@ -1118,7 +1093,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         runner::run(
             &pipeline(),
             &build(name),
-            &files,
+            RunFiles {
+                temp: &files,
+                workspace: None,
+            },
             |args, cwd, _, deadline| {
                 ChildProcess::spawn_before(rust_stub(), args, cwd, deadline, &stopped)
             },
@@ -3076,13 +3054,13 @@ fn every_accepted_retry_label_survives_report_redaction() {
     ] {
         assert!(accepted(label), "{label}");
         let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
-        let redacted = runner::parse_output(report.to_string().as_bytes()).unwrap();
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         assert_eq!(redacted, report, "{label}");
     }
     for rewritten in ["Width (/ right)", "/x", "x\\y", "file:x", "C:/x"] {
         assert!(!accepted(rewritten), "{rewritten}");
         let report = json!({"tables": [{"rows": [{"label": rewritten, "value": "6"}]}]});
-        let redacted = runner::parse_output(report.to_string().as_bytes()).unwrap();
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         let label = redacted["tables"][0]["rows"][0]["label"].as_str().unwrap();
         assert_ne!(label, rewritten);
         assert!(!accepted(label), "{label}");
@@ -3238,7 +3216,10 @@ fn stub_sequence(
                 let completed = runner::run(
                     pipeline,
                     approved,
-                    &files,
+                    RunFiles {
+                        temp: &files,
+                        workspace: None,
+                    },
                     |args, cwd, _, step_deadline| {
                         let child = launch(index, &mut || {
                             ChildProcess::spawn_before(
@@ -3590,6 +3571,10 @@ impl<'a> StubHost<'a> {
 impl BuildHost for StubHost<'_> {
     fn cache(&self) -> Result<PathBuf, String> {
         Ok(self.cache.clone())
+    }
+
+    fn app_data(&self) -> Result<PathBuf, String> {
+        Ok(self.cache.join("data"))
     }
 
     fn stopped(&self) -> &AtomicBool {

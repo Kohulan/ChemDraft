@@ -141,7 +141,7 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.31`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.32`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -154,6 +154,7 @@ API 0.1.28 adds [app handoff](#app-handoff), selection connection points, and ha
 API 0.1.29 adds an optional [bounded companion retry](#bounded-companion-retry) to `runCompanion`.
 API 0.1.30 adds [companion parameters, named inputs, candidate batches, and shared-tool handoff](#0130).
 API 0.1.31 adds [installed plugin setup](#plugin-setup).
+API 0.1.32 adds [persistent companion workspaces and JSON output selection](#companion-workspaces).
 API 0.1.26 adds [request-bound plugin tools](#request-bound-plugin-tools), depiction, and document-change notifications.
 API 0.1.27 adds optional machine-readable [refusal fields](#refusal-reasons-and-details), `reason` and
 `details`, beside a refused call's code and message.
@@ -185,6 +186,7 @@ it declares.
 | --- | --- | --- |
 | 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
 | 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
+| 0.1.32 | Companion workspaces and JSON output selection | `apps.handoff` and `native.execute` |
 | 0.1.31 | Optional installed plugin setup hook | `plugin.storage` for settings, plus `apps.handoff` and `native.execute` for the app chooser |
 | 0.1.28 | App handoff and companion pipelines, warnings and success status; host identity; selection connection points and atom IDs; handoff chemistry graphs, graph input to `embed3d`, and connection point writes | `apps.handoff` and `native.execute` for handoff; `selection.read` and `chemistry.compute` for handoff chemistry; `document.write` for connection point writes |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
@@ -314,6 +316,44 @@ optional bounded diagnostic. Handle cancellation and failure explicitly; failure
 changed apps, launch or write failures, and companion version, timeout, exit, or output errors.
 Invalid requests and unauthorized calls can also reject. Do not treat a declined or failed operation
 as success.
+
+### Companion workspaces
+
+Declare `apiVersion: "^0.1.32"` and both handoff permissions. Use `{workspaceDir}` as a whole
+argument or after a fixed `key=` prefix. ChemDraft creates the directory on demand in its app
+data. Each plugin ID and companion pipeline ID has its own directory, which survives restarts and
+handoff cache cleanup. The companion app may write files there. Use distinct output paths for
+candidate builds so each result remains available until the user chooses one.
+
+Set `open` on the pipeline to select a file reported by a step after preflight. The named step or
+an earlier step must receive `{workspaceDir}`. The step prints one JSON object within the 1 MiB
+stdout limit. Its `jsonField` is a top-level key containing an absolute file path. The host checks
+that the file exists, resolves inside this pipeline's workspace, and matches the declared
+`extension` from the handoff allowlist. Paths through symlinks or Windows junctions are refused.
+Local paths are redacted in reports returned to the plugin.
+
+```json
+{
+  "id": "buildStructure",
+  "tool": { "macos": "Contents/MacOS/structure-cli", "windows": "structure-cli.exe" },
+  "testedVersions": ["1.0.0"],
+  "steps": [
+    { "id": "preflight", "args": ["capabilities", "--json"], "timeoutSeconds": 5 },
+    {
+      "id": "build",
+      "args": ["build", "--workspace", "{workspaceDir}", "--json"],
+      "timeoutSeconds": 120
+    }
+  ],
+  "combinations": { "default": {} },
+  "open": { "step": "build", "jsonField": "filed", "extension": "cif" }
+}
+```
+
+For a single build, pass `openOutput: true` to open the verified result. For a batch, use
+`apps.openCompanionOutput({ candidate: index })` in the same invocation. `{outputFile:ext}` and
+`{previousOutput}` still control temporary pipeline files. Pipelines that omit `open` continue
+to select their last declared temporary output.
 
 ### 0.1.30
 

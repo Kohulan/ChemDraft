@@ -43,6 +43,20 @@ pub(super) struct Pipeline {
     pub combinations: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<Parameter>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional"
+    )]
+    pub open: Option<OpenOutput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OpenOutput {
+    pub step: String,
+    pub json_field: String,
+    pub extension: Extension,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,7 +193,19 @@ fn parameter(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
 }
 
+impl Step {
+    pub(super) fn uses_workspace(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| matches!(argument(arg), Ok(Arg::Placeholder(_, "workspaceDir"))))
+    }
+}
+
 impl Pipeline {
+    pub(super) fn uses_workspace(&self) -> bool {
+        self.steps.iter().any(Step::uses_workspace)
+    }
+
     pub(super) fn tool_path(&self, platform: Platform) -> Result<PathBuf, String> {
         let (path, separators) = match platform {
             Platform::Mac => (&self.tool.macos, &['/'][..]),
@@ -300,6 +326,22 @@ impl Pipeline {
         if time > 600 {
             return Err("Companion timeouts exceed 600 seconds for the pipeline.".into());
         }
+        if let Some(open) = &self.open {
+            if open.json_field.len() > 64
+                || !parameter(&open.json_field)
+                || matches!(open.json_field.as_str(), "constructor" | "prototype")
+            {
+                return Err("A companion output needs a safe top-level JSON field name.".into());
+            }
+            let index = self
+                .steps
+                .iter()
+                .position(|step| step.id == open.step && step.id != "preflight")
+                .ok_or("A companion output must name a declared step after preflight.")?;
+            if !self.steps[..=index].iter().any(Step::uses_workspace) {
+                return Err("Use {workspaceDir} at or before the companion output step.".into());
+            }
+        }
         for (combo, values) in &self.combinations {
             if !id(combo) {
                 return Err("Invalid companion combination ID.".into());
@@ -405,6 +447,7 @@ impl Pipeline {
                 Path::new("handoff"),
                 "cdx_input",
                 previous.as_deref(),
+                Some(Path::new("workspace")),
             )?;
             if rendered.args.first().is_some_and(|arg| arg == "inspect")
                 && (!rendered.reads_previous
@@ -439,6 +482,7 @@ impl Pipeline {
             directory,
             stem,
             previous,
+            None,
         )
     }
 
@@ -449,6 +493,7 @@ impl Pipeline {
         directory: &Path,
         stem: &str,
         previous: Option<&Path>,
+        workspace: Option<&Path>,
     ) -> Result<RenderedStep, String> {
         if !self.valid_combination(values.combination) {
             return Err("Choose a declared companion combination.".into());
@@ -473,6 +518,9 @@ impl Pipeline {
                     arg.push(directory)
                 }
                 "inputStem" if self.input_extension().is_some() => arg.push(stem),
+                "workspaceDir" => {
+                    arg.push(workspace.ok_or("The companion workspace is unavailable.")?);
+                }
                 _ if name.strip_prefix("inputStem.").is_some_and(|stem| {
                     self.named_inputs()
                         .is_some_and(|inputs| inputs.iter().any(|input| input.name == stem))
@@ -549,17 +597,50 @@ impl Pipeline {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OpenRoute {
+    Document,
+    StartupArgument,
+}
+
+pub(super) fn companion_open_command(
+    platform: Platform,
+    app: &Path,
+    executable: &Path,
+    file: &Path,
+    running: impl FnOnce() -> bool,
+) -> (PathBuf, Vec<OsString>) {
+    let route = if running() {
+        OpenRoute::Document
+    } else {
+        OpenRoute::StartupArgument
+    };
+    open_command(platform, app, executable, file, route)
+}
+
 pub(super) fn open_command(
     platform: Platform,
     app: &Path,
     executable: &Path,
     file: &Path,
+    route: OpenRoute,
 ) -> (PathBuf, Vec<OsString>) {
     match platform {
         Platform::Mac => (
             PathBuf::from("/usr/bin/open"),
-            vec!["-a".into(), app.into(), "--".into(), file.into()],
+            vec![
+                "-a".into(),
+                app.into(),
+                match route {
+                    OpenRoute::Document => "--",
+                    OpenRoute::StartupArgument => "--args",
+                }
+                .into(),
+                file.into(),
+            ],
         ),
+        // The verified executable receives the file in both cases. A running single-instance
+        // Windows app uses its own open-document forwarding for the second invocation.
         Platform::Windows => (executable.to_owned(), vec![file.into()]),
     }
 }

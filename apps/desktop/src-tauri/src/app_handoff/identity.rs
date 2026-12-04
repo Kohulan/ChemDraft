@@ -1,5 +1,5 @@
 use super::{
-    command_line::{self, Pipeline, Platform},
+    command_line::{self, OpenRoute, Pipeline, Platform},
     temp_files,
 };
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -242,8 +243,61 @@ impl App {
     /// Starts opening `file` in this app. Only starting it belongs in a click's launch boundary;
     /// read the receipt with `Opening::accepted` after leaving it.
     pub(super) fn open(&self, platform: Platform, file: &Path) -> io::Result<Opening> {
-        let (program, args) =
-            command_line::open_command(platform, &self.path, &self.identity.main.path, file);
+        Self::start_open(
+            platform,
+            command_line::open_command(
+                platform,
+                &self.path,
+                &self.identity.main.path,
+                file,
+                OpenRoute::Document,
+            ),
+        )
+    }
+
+    pub(super) fn open_companion(&self, platform: Platform, file: &Path) -> io::Result<Opening> {
+        Self::start_open(
+            platform,
+            command_line::companion_open_command(
+                platform,
+                &self.path,
+                &self.identity.main.path,
+                file,
+                || self.is_running(),
+            ),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_running(&self) -> bool {
+        use objc2_app_kit::NSRunningApplication;
+        use objc2_foundation::NSString;
+
+        self.identity.bundle_id.as_deref().is_some_and(|id| {
+            objc2::rc::autoreleasepool(|_| {
+                NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+                    id,
+                ))
+                .iter()
+                .any(|app| !app.isTerminated())
+            })
+        })
+    }
+
+    #[cfg(windows)]
+    fn is_running(&self) -> bool {
+        super::windows_process::is_running(&self.identity.main.path)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn is_running(&self) -> bool {
+        false
+    }
+
+    fn start_open(
+        platform: Platform,
+        (program, args): (PathBuf, Vec<OsString>),
+    ) -> io::Result<Opening> {
         let mut command = Command::new(program);
         command
             .args(args)

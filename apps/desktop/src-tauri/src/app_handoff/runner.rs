@@ -3,6 +3,7 @@ use super::{
     command_line::{Pipeline, Values},
     temp_files::{self, TempFiles},
     wire::{Diagnostic, RunCode, StepResult, INPUT_BYTES, STDERR_BYTES, STDERR_TAIL_BYTES},
+    workspace,
 };
 #[cfg(unix)]
 use crate::local_engine::platform;
@@ -64,6 +65,12 @@ pub(super) struct Completed {
     pub output: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RunFiles<'a> {
+    pub temp: &'a TempFiles,
+    pub workspace: Option<&'a Path>,
+}
+
 pub(super) const PIPELINE_LIMIT: Duration = Duration::from_secs(600);
 
 /// Run every declared step once. `deadline` is at most `PIPELINE_LIMIT` from the start; a retry
@@ -71,7 +78,7 @@ pub(super) const PIPELINE_LIMIT: Duration = Duration::from_secs(600);
 pub(super) fn run(
     pipeline: &Pipeline,
     build: &ApprovedBuild,
-    files: &TempFiles,
+    files: RunFiles<'_>,
     start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
     stopped: &AtomicBool,
     deadline: Instant,
@@ -97,7 +104,7 @@ pub(super) fn run(
 pub(super) fn run_range(
     pipeline: &Pipeline,
     values: Values<'_>,
-    files: &TempFiles,
+    files: RunFiles<'_>,
     start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
     stopped: &AtomicBool,
     deadline: Instant,
@@ -125,7 +132,7 @@ pub(super) fn run_range(
 fn execute_steps(
     pipeline: &Pipeline,
     values: Values<'_>,
-    files: &TempFiles,
+    files: RunFiles<'_>,
     mut start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
     stopped: &AtomicBool,
     deadline: Instant,
@@ -133,16 +140,25 @@ fn execute_steps(
 ) -> Result<Option<PathBuf>, Failure> {
     let mut previous = None;
     let mut final_output = None;
+    let mut selected_output = None;
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
     for index in range {
         let step = &pipeline.steps[index];
+        let temp = files.temp;
         let rendered = pipeline
-            .render_with(step, values, &files.root, &files.stem, previous.as_deref())
+            .render_with(
+                step,
+                values,
+                &temp.root,
+                &temp.stem,
+                previous.as_deref(),
+                files.workspace,
+            )
             .map_err(|error| Failure::new(RunCode::BadParam, error))?;
         if rendered.reads_previous
             && previous
                 .as_deref()
-                .is_none_or(|path| !verified_output(&files.root, path))
+                .is_none_or(|path| !verified_output(&temp.root, path))
         {
             return Err(Failure::new(RunCode::BadOutput, "The preceding companion step did not create a regular output file in the handoff folder."));
         }
@@ -156,8 +172,14 @@ fn execute_steps(
                 "The declared companion output file already exists.",
             ));
         }
+        if step.uses_workspace() && !files.workspace.is_some_and(workspace::is_current) {
+            return Err(Failure::new(
+                RunCode::WriteFailed,
+                "The companion workspace changed before the step could run.",
+            ));
+        }
         check_launch_time(deadline, stopped)?;
-        let mut child = start_step(&rendered.args, &files.root, index == 0, deadline)?;
+        let mut child = start_step(&rendered.args, &temp.root, index == 0, deadline)?;
         let remaining = Duration::from_secs(step.timeout_seconds)
             .min(deadline.saturating_duration_since(Instant::now()));
         let captured = child.capture(remaining, stopped).map_err(|error| {
@@ -181,15 +203,21 @@ fn execute_steps(
                 &[],
             )
         })?;
-        let json = parse_output(&captured.stdout);
+        let open = pipeline.open.as_ref().filter(|open| open.step == step.id);
+        let parsed = parse_output(&captured.stdout, open.map(|open| open.json_field.as_str()));
         if !captured.status.success() {
             return Err(Failure::new(
                 RunCode::ExitNonzero,
                 format!("Companion step \"{}\" exited unsuccessfully.", step.id),
             )
-            .step(&step.id, captured.status.code(), json, &captured.stderr));
+            .step(
+                &step.id,
+                captured.status.code(),
+                parsed.map(|(json, _)| json),
+                &captured.stderr,
+            ));
         }
-        let json = json.ok_or_else(|| {
+        let (json, reported_path) = parsed.ok_or_else(|| {
             Failure::new(
                 RunCode::BadOutput,
                 format!(
@@ -224,9 +252,31 @@ fn execute_steps(
                 &captured.stderr,
             ));
         }
+        if let Some(open) = open {
+            let result = reported_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .ok_or("must contain a nonempty file path string")
+                .and_then(|path| {
+                    workspace::output(
+                        files.workspace.ok_or("requires a companion workspace")?,
+                        Path::new(path),
+                        open.extension,
+                    )
+                });
+            selected_output = Some(result.map_err(|reason| {
+                Failure::new(
+                    RunCode::BadOutput,
+                    format!(
+                        "Companion step \"{}\" JSON field \"{}\" {reason}.",
+                        step.id, open.json_field
+                    ),
+                )
+            })?);
+        }
         previous = rendered.output;
         if let Some(path) = &previous {
-            if !verified_output(&files.root, path) {
+            if !verified_output(&temp.root, path) {
                 return Err(Failure::new(
                     RunCode::BadOutput,
                     format!(
@@ -242,7 +292,11 @@ fn execute_steps(
             json,
         });
     }
-    Ok(final_output)
+    Ok(if pipeline.open.is_some() {
+        selected_output
+    } else {
+        final_output
+    })
 }
 
 pub(super) fn check_launch_time(deadline: Instant, stopped: &AtomicBool) -> Result<(), Failure> {
@@ -620,11 +674,21 @@ fn drain(
     Ok(output)
 }
 
-pub(super) fn parse_output(bytes: &[u8]) -> Option<Value> {
-    let mut value = serde_json::from_slice(bytes).ok()?;
+pub(super) fn parse_output(
+    bytes: &[u8],
+    path_field: Option<&str>,
+) -> Option<(Value, Option<String>)> {
+    if bytes.len() > INPUT_BYTES {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    let mut path = None;
+    if let Some(Value::String(text)) = path_field.and_then(|field| value.get_mut(field)) {
+        path = Some(std::mem::replace(text, REDACTED_PATH.into()));
+    }
     let mut nodes = 0;
     (redact(&mut value, 0, &mut nodes) && serde_json::to_vec(&value).ok()?.len() <= INPUT_BYTES)
-        .then_some(value)
+        .then_some((value, path))
 }
 
 fn redact(value: &mut Value, depth: usize, nodes: &mut usize) -> bool {

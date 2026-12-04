@@ -71,6 +71,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * 0.1.30 adds declared companion parameters, named XYZ and CGD inputs and consented candidate batches,
  *   plus shared assistant tools with the `assistant.tools.share` permission.
  * 0.1.31 adds opt-in worker setup with scoped plugin storage and the native app chooser.
+ * 0.1.32 adds persistent companion workspaces and manifest-declared JSON output paths.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -80,7 +81,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * local structure recognition, `^0.1.7` for structure naming, `^0.1.8` for external tools), which this host satisfies and an
  * older one correctly does not.
  */
-export const PluginApiVersion = "0.1.31" as const;
+export const PluginApiVersion = "0.1.32" as const;
 
 // The public manifest extends the original handoff grammar. The native host compiles the
 // declarations and re-checks every request against the installed manifest before showing consent.
@@ -157,7 +158,8 @@ export const PluginCompanionPipelineSchema = legacyCompanionPipeline.innerType()
   }));
   const legacy = legacyCompanionPipeline.safeParse({
     id: pipeline.id, tool: pipeline.tool, testedVersions: pipeline.testedVersions, steps: legacySteps,
-    combinations: Object.keys(combinations).length ? combinations : { parameterized: {} }
+    combinations: Object.keys(combinations).length ? combinations : { parameterized: {} },
+    open: pipeline.open
   });
   if (!legacy.success) {
     for (const issue of legacy.error.issues) ctx.addIssue(issue);

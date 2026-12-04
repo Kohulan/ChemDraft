@@ -1,5 +1,108 @@
+use std::path::Path;
+
 #[cfg(windows)]
 pub(super) struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
+
+pub(super) fn is_running(executable: &Path) -> bool {
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        path::PathBuf,
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::{
+            Diagnostics::ToolHelp::*,
+            Threading::{
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+
+    // Both the snapshot and process handles are owned and closed by their guards.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    let mut buffer = vec![0u16; 32_768];
+    while found != 0 {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
+        if !raw.is_null() {
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut length = buffer.len() as u32;
+            // The API writes at most length UTF-16 units to the initialized buffer.
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    handle.as_raw_handle(),
+                    0,
+                    buffer.as_mut_ptr(),
+                    &mut length,
+                )
+            } != 0
+            {
+                let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
+                if relative_path(executable, &path).is_some_and(|tail| tail.as_os_str().is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    false
+}
+
+/// Compare Win32 paths with or without the verbatim prefix, without opening either path.
+pub(super) fn relative_path<'a>(directory: &Path, path: &'a Path) -> Option<&'a Path> {
+    use std::{
+        ffi::OsStr,
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
+    };
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+    let same = |a: &OsStr, b: &OsStr| {
+        let a: Vec<u16> = a.encode_wide().collect();
+        let b: Vec<u16> = b.encode_wide().collect();
+        // CompareStringOrdinal reads exactly the supplied UTF-16 lengths.
+        unsafe {
+            CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                == CSTR_EQUAL
+        }
+    };
+    let mut parts = path.components();
+    for expected in directory.components() {
+        let matches = match (expected, parts.next()?) {
+            (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+                (
+                    Prefix::Disk(a) | Prefix::VerbatimDisk(a),
+                    Prefix::Disk(b) | Prefix::VerbatimDisk(b),
+                ) => a.eq_ignore_ascii_case(&b),
+                (
+                    Prefix::UNC(a, b) | Prefix::VerbatimUNC(a, b),
+                    Prefix::UNC(c, d) | Prefix::VerbatimUNC(c, d),
+                ) => same(a, c) && same(b, d),
+                _ => a == b,
+            },
+            (Component::Normal(a), Component::Normal(b)) => same(a, b),
+            (a, b) => a == b,
+        };
+        if !matches {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
 #[cfg(windows)]
 pub(super) fn resume_windows_child(child: &std::process::Child) -> std::io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
