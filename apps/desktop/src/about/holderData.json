@@ -352,6 +352,15 @@
         "windows"
       ]
     },
+    "cargo:windows@0.61.3": {
+      "holders": [
+        "Copyright (c) Microsoft Corporation"
+      ],
+      "from": "license file",
+      "platforms": [
+        "windows"
+      ]
+    },
     "cargo:zbus@5.19.0": {
       "holders": [
         "Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors"
