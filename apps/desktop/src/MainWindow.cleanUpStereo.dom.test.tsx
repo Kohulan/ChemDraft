@@ -188,6 +188,120 @@ describe("Clean Up 2D stereo guard in the window", () => {
     }
   }, 20_000);
 
+  it("refuses a stalled OpenChemLib import for a fused layout and succeeds on retry", async () => {
+    const document = createEmptyDocument();
+    const drawn = scuff(molecule(document, "Cc1ccc2ccccc2c1", 520));
+    expect(workflow.moleculeHasFusedRingSystem(drawn)).toBe(true);
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+    await render(document);
+    const before = current();
+    const snapshot = structuredClone(before);
+    const adapter = deferred<typeof ocl>();
+    const load = vi.fn(() => adapter.promise);
+    vi.doMock("@chemdraft/ocl-adapter", load);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await cleanUp();
+      await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+      expect(status()).toBe("Cleaning up selected structure…");
+      await act(async () => vi.advanceTimersByTimeAsync(CLEAN_UP_STEREO_LOAD_TIMEOUT_MS));
+      const refusal = "Clean Up could not check stereochemistry: OpenChemLib did not finish loading";
+      expect(status()).toBe(refusal);
+      expect(current()).toBe(before);
+      expect(current()).toEqual(snapshot);
+      expect(canUndo()).toBe("false");
+
+      await act(async () => { adapter.resolve(ocl); await vi.dynamicImportSettled(); });
+      expect(status()).toBe(refusal);
+      expect(current()).toBe(before);
+      expect(canUndo()).toBe("false");
+
+      await cleanUp();
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(status()).toBe("Cleaned up selected structure");
+      expect(objects()[0]!.atoms).not.toEqual(drawn.atoms);
+      expect(canUndo()).toBe("true");
+      expect(await exported(objects()[0]!)).toBe(await exported(drawn));
+      await act(async () => window.dispatchEvent(new CustomEvent(DOM_COMMAND_EVENT, { detail: { commandId: "edit.undo" } })));
+      expect(current()).toEqual(snapshot);
+      expect(canUndo()).toBe("false");
+    } finally {
+      vi.useRealTimers();
+      adapter.resolve(ocl);
+      vi.doUnmock("@chemdraft/ocl-adapter");
+    }
+  }, 20_000);
+
+  it("refuses a stalled RDKit alternate layout load without committing a prepared layout", async () => {
+    const document = createEmptyDocument();
+    const fused = scuff(molecule(document, "Cc1ccc2ccccc2c1", 220));
+    const ordinary = ordinaryMolecule(document);
+    document.pages[0]!.objects.push(fused, ordinary);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [fused.id, ordinary.id] };
+    vi.spyOn(ocl, "relayoutMolfile2D").mockImplementation(() => { throw new Error("Primary layout failed"); });
+    const alternates = deferred<readonly workflow.NativeMoleculeRelayoutEngine[]>();
+    const load = vi.fn(() => alternates.promise);
+    vi.doMock("@chemdraft/rdkit-adapter/depiction", () => ({ createRdkit2DRelayouts: load }));
+    await render(document);
+    const before = current();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await cleanUp();
+      await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+      expect(status()).toBe("Cleaning up selected structures…");
+      await act(async () => vi.advanceTimersByTimeAsync(CLEAN_UP_STEREO_LOAD_TIMEOUT_MS));
+      expect(status()).toBe("Clean Up could not check stereochemistry: RDKit did not finish loading");
+      expect(current()).toBe(before);
+      expect(canUndo()).toBe("false");
+    } finally {
+      vi.useRealTimers();
+      await act(async () => { alternates.resolve([]); });
+      vi.doUnmock("@chemdraft/rdkit-adapter/depiction");
+    }
+  }, 20_000);
+
+  it.each(["resolves", "times out"] as const)("keeps delayed Clean Up status in the starting tab when the checker %s", async outcome => {
+    const document = createEmptyDocument();
+    const drawn = placedByElement(molecule(document, "F[C@](Cl)(Br)I", 220), "center", CLEANABLE_CENTER, "C", { F: "hashed", Cl: "wedge" });
+    document.pages[0]!.objects.push(drawn);
+    document.selection = { pageId: document.pages[0]!.id, objectIds: [drawn.id] };
+
+    resetCommitStereoEngineForTests();
+    const checker = deferred<typeof ocl>();
+    const load = loadCommitStereoEngine(() => checker.promise);
+    const layout = vi.spyOn(workflow, "cleanUpNativeMolecules2dGuarded");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await render(document);
+      const before = current();
+      await cleanUp();
+      await act(async () => { expect(await layout.mock.results[0]!.value).not.toBe(before); });
+      expect(status()).toBe("Cleaning up selected structure…");
+
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="New tab"]')!.click());
+      const otherStatus = status();
+      expect(otherStatus).toBe("Blank native document");
+      if (outcome === "resolves") {
+        await act(async () => { checker.resolve(ocl); await load; });
+      } else {
+        await act(async () => vi.advanceTimersByTimeAsync(CLEAN_UP_STEREO_LOAD_TIMEOUT_MS));
+      }
+      expect(status()).toBe(otherStatus);
+
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')!.click());
+      expect(status()).toBe(outcome === "resolves" ? "Clean up canceled because the document changed"
+        : "Clean Up could not check stereochemistry: OpenChemLib did not finish loading");
+      expect(current()).toEqual(before);
+      expect(canUndo()).toBe("false");
+    } finally {
+      vi.useRealTimers();
+      await act(async () => { checker.resolve(ocl); await load; });
+    }
+  }, 20_000);
+
   it("keeps a molecule that would flip exactly as drawn, says so, and adds no undo entry", async () => {
     const document = createEmptyDocument();
     const { molecule: breaking, status: skip } = await breakingMolecule(document);

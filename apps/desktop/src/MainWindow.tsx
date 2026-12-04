@@ -5085,7 +5085,9 @@ export function MainWindow({
       : placementStatus);
   }, [commitDocumentChange, selectedNativeMoleculePart]);
 
-  const cleanUpSelectedStructure = useCallback(() => {
+  const cleanUpSelectedStructure = useCallback((setTabStatus: (tabId: string, message: string) => void) => {
+    const tabId = activeDocumentTabIdRef.current;
+    const reportStatus = (message: string) => setTabStatus(tabId, message);
     const currentDocument = documentRef.current;
     const selectedParts = selectedNativeMoleculePartsRef.current;
     const selectedPage = currentDocument.pages.find(page => page.id === currentDocument.selection.pageId) ?? currentDocument.pages[0];
@@ -5098,7 +5100,7 @@ export function MainWindow({
       ])
     ];
     if (targetObjectIds.length === 0) {
-      setStatus("No selected structure to clean up");
+      reportStatus("No selected structure to clean up");
       return;
     }
 
@@ -5148,7 +5150,7 @@ export function MainWindow({
     const reportCleanupFailure = (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       const refusal = /^(Clean Up:|Clean Up Selection:|Clean Up refused:|Clean Up could not check stereochemistry:)/.test(message);
-      setStatus(refusal ? message : `Clean up failed: ${message}`);
+      reportStatus(refusal ? message : `Clean up failed: ${message}`);
     };
 
     // The polygon+tree pass idealises single-ring components in place. Anything with more than
@@ -5166,13 +5168,14 @@ export function MainWindow({
     });
     const nativeTargetIds = targetObjectIds.filter((targetId) => !engineTargetIds.includes(targetId) && !partialIds.has(targetId));
     resetCleanupChrome();
-    setStatus(`Cleaning up selected ${targetLabel}…`);
+    reportStatus(`Cleaning up selected ${targetLabel}…`);
     return (async () => {
       try {
         // The engines load on first use: OpenChemLib for the engine re-layout and Clean Up
         // Selection, RDKit to verify every proposed layout before committing it.
         const ocl = engineTargetIds.length > 0 || partialSelections.length > 0
-          ? cachedOclAdapter = await import("@chemdraft/ocl-adapter") : undefined;
+          ? cachedOclAdapter = await waitForCleanUpStereoEngine(import("@chemdraft/ocl-adapter"), "OpenChemLib")
+          : undefined;
         const { reader, loadError } = await waitForCleanUpStereoEngine(cleanUpStereoReader(), "RDKit");
         const stereoGuard = {
           stereoReader: reader,
@@ -5181,12 +5184,12 @@ export function MainWindow({
         };
         const warnings: string[] = [];
         let alternatePromise: Promise<readonly NativeMoleculeRelayoutEngine[]> | undefined;
-        const loadAlternates = () => alternatePromise ??= (async () => {
+        const loadAlternates = () => alternatePromise ??= waitForCleanUpStereoEngine((async () => {
           const { registerRdkitWasmLoader } = await import("./rdkitWasmLoader");
           registerRdkitWasmLoader();
           const { createRdkit2DRelayouts } = await import("@chemdraft/rdkit-adapter/depiction");
           return createRdkit2DRelayouts();
-        })();
+        })(), "RDKit");
         let prepared = await cleanUpNativeMolecules2dGuarded(currentDocument, nativeTargetIds, stereoGuard);
         if (ocl && partialSelections.length) {
           prepared = await cleanUpMoleculeSelections2dGuarded(prepared, partialSelections, {
@@ -5211,8 +5214,9 @@ export function MainWindow({
         }
         // Never replace edits made while preparing the layout or waiting for the stereo check.
         const cleanupIsCurrent = () => {
-          if (documentRef.current === currentDocument && selectedNativeMoleculePartsRef.current === selectedParts) return true;
-          setStatus("Clean up canceled because the document changed");
+          if (activeDocumentTabIdRef.current === tabId && documentRef.current === currentDocument &&
+              selectedNativeMoleculePartsRef.current === selectedParts) return true;
+          reportStatus("Clean up canceled because the document changed");
           return false;
         };
         if (!cleanupIsCurrent()) return;
@@ -5259,7 +5263,7 @@ export function MainWindow({
               }
             }
           } : assertMembership);
-        setStatus(cleanedStatus(changed, warnings, stereoGuard.skipped, loadError));
+        reportStatus(cleanedStatus(changed, warnings, stereoGuard.skipped, loadError));
       } catch (error) {
         reportCleanupFailure(error);
       }
@@ -13128,7 +13132,7 @@ export function MainWindow({
         }
 
         if (tool.id === structureCleanupCommandId) {
-          return cleanUpSelectedStructure();
+          return cleanUpSelectedStructure(setTabStatus);
         }
 
         if (tool.id === structureSpin3dCommandId) {
@@ -13443,6 +13447,7 @@ export function MainWindow({
     clearDocumentInteractionState,
     cleanUpSelectedStructure3d,
     cleanUpSelectedStructure,
+    setTabStatus,
     startSpin3d,
     commitDocumentChange,
     commitDocumentChangeWithPageFit,

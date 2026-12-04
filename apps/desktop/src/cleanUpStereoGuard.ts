@@ -63,6 +63,8 @@ export const CLEAN_UP_STEREO_READER_UNAVAILABLE =
 // Match the 2D depiction worker's startup deadline.
 export const CLEAN_UP_STEREO_LOAD_TIMEOUT_MS = 10_000;
 
+export class CleanUpStereoEngineTimeoutError extends Error {}
+
 /** Give each Clean Up attempt its own deadline while the shared engine load continues. */
 export async function waitForCleanUpStereoEngine<T>(
   load: Promise<T>, engine: "RDKit" | "OpenChemLib", timeoutMs = CLEAN_UP_STEREO_LOAD_TIMEOUT_MS
@@ -71,7 +73,7 @@ export async function waitForCleanUpStereoEngine<T>(
   try {
     return await Promise.race([load, new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new Error(`Clean Up could not check stereochemistry: ${engine} did not finish loading`));
+        reject(new CleanUpStereoEngineTimeoutError(`Clean Up could not check stereochemistry: ${engine} did not finish loading`));
       }, timeoutMs);
     })]);
   } finally {
