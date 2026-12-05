@@ -505,6 +505,21 @@ export function stereoPerceptionMolfile(molecule: MoleculeObject, warnings?: str
   }).contents;
 }
 
+/** Allow one V2000 coordinate unit, with slack only for rounding in the subtraction. */
+export function molfileHasDepth(atoms: readonly { z?: number }[]): boolean {
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const { z } of atoms) {
+    if (z === undefined || !Number.isFinite(z)) continue;
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+  }
+  if (minZ === Infinity) return false;
+  const spread = maxZ - minZ;
+  const rounding = Number.EPSILON * Math.max(Math.abs(minZ), Math.abs(maxZ), 0.0001);
+  return spread > 0.0001 + rounding;
+}
+
 export function scaleParsedMolfileAtoms(
   graph: ParsedMolfileGraph,
   point: PagePoint,
