@@ -1687,7 +1687,10 @@ function joinV3000ContinuationLines(rawLines: readonly string[]): string[] {
   let pending: string | undefined;
   for (const raw of rawLines) {
     const isBlockLine = /^M  V30(\s|$)/.test(raw);
-    const body = raw.replace(/^M  V30\s+/, "").trim();
+    // A continuation's leading whitespace may separate fields across the wrap.
+    const body = pending !== undefined && isBlockLine
+      ? raw.replace(/^M  V30 ?/, "").trimEnd()
+      : raw.replace(/^M  V30\s+/, "").trim();
     if (pending !== undefined) {
       if (!isBlockLine) {
         // A continuation must be followed by another block line; anything else means the file is
@@ -1725,7 +1728,12 @@ function parseV3000Molfile(molfile: string, includeZ: boolean): ParsedMolfileGra
   let section: "atom" | "bond" | undefined;
   const atoms: ParsedClipboardAtom[] = [];
   const bonds: ParsedClipboardBond[] = [];
-  const bondEnds: { number: number; fromIndex: number; toIndex: number }[] = [];
+  const bondEnds: {
+    number: number;
+    fromIndex: number;
+    toIndex: number;
+    endpoints?: { text: string; atoms: number[] | undefined };
+  }[] = [];
   // Why an atom line with a readable atom number was skipped, so a bond naming that atom says the
   // line could not be read instead of calling the atom missing (C-00 C5).
   const unreadAtoms = new Map<number, string>();
@@ -1847,6 +1855,21 @@ function parseV3000Molfile(molfile: string, includeZ: boolean): ParsedMolfileGra
         continue;
       }
 
+      const endptsMatch = line.match(/\bENDPTS=\(([^)]*)\)/i) ?? line.match(/\bENDPTS=\S*/i);
+      if (endptsMatch) {
+        const values = endptsMatch[1]?.trim().split(/\s+/) ?? [];
+        const valid = values.length >= 3 && Number(values[0]) === values.length - 1
+          && values.every((value) => /^-?\d+$/.test(value));
+        const endpoints = { text: endptsMatch[0], atoms: valid ? values.slice(1).map(Number) : undefined };
+        bondEnds.push({ number: index, fromIndex, toIndex, endpoints });
+        continue;
+      }
+      const attachMatch = line.match(/\bATTACH=\S*/i);
+      if (attachMatch) {
+        bondEnds.push({ number: index, fromIndex, toIndex, endpoints: { text: attachMatch[0], atoms: [] } });
+        continue;
+      }
+
       const cfgMatch = line.match(/\bCFG=(\d+)/);
       const cfg = cfgMatch ? Number(cfgMatch[1]) : 0;
       // Type 9 is a coordination (dative) bond: it reads back as a single bond with the dashed
@@ -1878,10 +1901,18 @@ function parseV3000Molfile(molfile: string, includeZ: boolean): ParsedMolfileGra
       ? `${bond} refers to atom ${end}, but atom ${end}'s line could not be read: ${unread}.`
       : `${bond} refers to atom ${end}, but the molfile has no atom ${end} (it has ${atoms.length} atoms).`);
   };
-  for (const { number, fromIndex, toIndex } of bondEnds) {
+  for (const { number, fromIndex, toIndex, endpoints } of bondEnds) {
     for (const end of [fromIndex, toIndex]) checkAtom(`V3000 bond ${number}`, end);
     if (fromIndex === toIndex) {
       throw new Error(`V3000 bond ${number} joins atom ${fromIndex} to itself.`);
+    }
+    if (endpoints) {
+      const { text, atoms: endpointAtoms } = endpoints;
+      if (endpointAtoms === undefined) {
+        throw new Error(`V3000 bond ${number} has an invalid ENDPTS list ("${text}").`);
+      }
+      for (const end of endpointAtoms) checkAtom(`V3000 bond ${number} ("${text}")`, end);
+      throw new Error(`V3000 bond ${number} is a bond with several end points ("${text}"), which ChemDraft cannot represent.`);
     }
   }
 

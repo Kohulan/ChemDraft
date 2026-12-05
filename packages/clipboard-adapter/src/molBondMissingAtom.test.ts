@@ -211,9 +211,10 @@ describe("MOL quoted V3000 fields, round 3 (C-00 C5)", () => {
   });
 });
 
-// Round 4: the round-2 tokenizer, atom-list and ENDPTS scope is rolled back to base 744d045f4.
-// Each "as base" expectation below was checked by running the same input through base's reader.
+// Round 4 keeps the round-2 tokenizer and atom-list scope rolled back to base 744d045f4.
+// The two ENDPTS tests below now require refusal of the molfile.
 const ethanolAtoms = ["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0"];
+const haptoAtoms = ["1 Fe 0 0 0 0", "2 C 1 1 0 0", "3 C 1.299 0.75 0 0", "4 * 0.6 0.6 0 0"];
 
 function bondEnds(graph: ReturnType<typeof parseMolfileGraph>): string[][] {
   return graph.bonds.map((bond) => [bond.id, bond.fromAtomId, bond.toAtomId, bond.order]);
@@ -265,33 +266,73 @@ describe("MOL quoted fields and base equivalence, round 4 (C-00 C5)", () => {
     ]);
   });
 
-  it("reads a lowercase Endpts= bond as base does: an ordinary bond between its atom fields", () => {
-    const graph = parseMolfileGraph(v3000Atoms(
-      ["1 Fe 0 0 0 0", "2 C 1 1 0 0", "3 C 1.299 0.75 0 0", "4 * 0.6 0.6 0 0"],
-      ["1 1 2 3", "2 1 1 4 Endpts=(2 2 3) ATTACH=ALL"]
-    ));
-    expect(bondEnds(graph)).toEqual([
-      ["bond_001", "atom_002", "atom_003", "single"], ["bond_002", "atom_001", "atom_004", "single"]
-    ]);
+  it("refuses a lowercase Endpts= bond instead of reading it as an ordinary bond", () => {
+    const molfile = v3000Atoms(haptoAtoms, ["1 1 2 3", "2 1 1 4 Endpts=(2 2 3) ATTACH=ALL"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow(new Error('V3000 bond 2 is a bond with several end points ("Endpts=(2 2 3)"), which ChemDraft cannot represent.'));
   });
 
-  it("reads a continued ENDPTS bond line as base does: the joined line is skipped with a warning", () => {
-    const molfile = v3000Atoms(
-      ["1 Fe 0 0 0 0", "2 C 1 1 0 0", "3 C 1.299 0.75 0 0", "4 * 0.6 0.6 0 0"],
-      ["1 1 2 3", "2 1 1 4-", " ENDPTS=(2 2 3) ATTACH=ALL"]
-    );
+  it("keeps the space of a continued ENDPTS bond line and refuses the bond", () => {
+    const bondLines = ["1 1 2 3", "2 1 1 4-", " ENDPTS=(2 2 3) ATTACH=ALL"];
+    const molfile = v3000Atoms(haptoAtoms, bondLines);
     expect(molfile).toContain("M  V30 2 1 1 4-\nM  V30  ENDPTS=(2 2 3) ATTACH=ALL\n");
-    const graph = parseMolfileGraph(molfile);
-    expect(bondEnds(graph)).toEqual([["bond_001", "atom_002", "atom_003", "single"]]);
-    expect(graph.warnings).toContainEqual({
-      code: "clipboard.v3000_bond_skipped",
-      message: "Skipped unsupported V3000 bond line: 2 1 1 4ENDPTS=(2 2 3) ATTACH=ALL"
-    });
+    const refusal = new Error('V3000 bond 2 is a bond with several end points ("ENDPTS=(2 2 3)"), which ChemDraft cannot represent.');
+    expect.soft(() => parseMolfileGraph(molfile)).toThrow(refusal);
+    expect(() => parseMolfileGraph(v3000Atoms(haptoAtoms, bondLines, "\r\n"))).toThrow(refusal);
   });
 
   it("reads the 100-atom V2000 bond '   100  1  0  0  0  0' as base does: atom 100 to atom 1", () => {
     const graph = parseMolfileGraph(hundredAtomV2000("   100  1  0  0  0  0"));
     expect(graph.bonds.map((bond) => [bond.fromAtomId, bond.toAtomId])).toEqual([["atom_100", "atom_001"]]);
+  });
+});
+
+describe("V3000 bonds with several end points and wrapped fields", () => {
+  it("refuses an inline ENDPTS bond", () => {
+    const molfile = v3000Atoms(haptoAtoms, ["1 1 2 3", "2 1 1 4 ENDPTS=(2 2 3) ATTACH=ALL"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow(new Error('V3000 bond 2 is a bond with several end points ("ENDPTS=(2 2 3)"), which ChemDraft cannot represent.'));
+  });
+
+  it("names a missing atom in an ENDPTS list", () => {
+    const molfile = v3000Atoms(haptoAtoms, ["1 1 2 3", "2 1 1 4 ENDPTS=(2 2 99) ATTACH=ALL"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow(new Error('V3000 bond 2 ("ENDPTS=(2 2 99)") refers to atom 99, but the molfile has no atom 99 (it has 4 atoms).'));
+  });
+
+  it.each([
+    ["ENDPTS=(3 2 3) ATTACH=ALL", "ENDPTS=(3 2 3)"],
+    ["ENDPTS=(2 2 3", "ENDPTS=(2"]
+  ])("refuses a malformed ENDPTS list in %s", (properties, quotedText) => {
+    const molfile = v3000Atoms(haptoAtoms, ["1 1 2 3", `2 1 1 4 ${properties}`]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow(new Error(`V3000 bond 2 has an invalid ENDPTS list ("${quotedText}").`));
+  });
+
+  it("reads a charge property wrapped inside a field", () => {
+    const graph = parseMolfileGraph(v3000Atoms(["1 C 0 0 0 0", "2 O 1.299 0.75 0 0 CH-", "G=-1"], ["1 1 1 2"]));
+    expect(graph.atoms[1]).toMatchObject({ id: "atom_002", element: "O", formalCharge: -1 });
+    expect(graph.bonds).toHaveLength(1);
+  });
+
+  it("refuses an ATTACH bond without ENDPTS", () => {
+    const molfile = v3000Atoms(haptoAtoms, ["1 1 2 3", "2 1 1 4 ATTACH=ALL"]);
+    expect(() => parseMolfileGraph(molfile))
+      .toThrow(new Error('V3000 bond 2 is a bond with several end points ("ATTACH=ALL"), which ChemDraft cannot represent.'));
+  });
+
+  it("keeps a field separator before a continued atom charge property", () => {
+    const graph = parseMolfileGraph(v3000Atoms(["1 C 0 0 0 0", "2 O 1.299 0.75 0 0-", " CHG=-1"], ["1 1 1 2"]));
+    expect(graph.atoms[1]).toMatchObject({ id: "atom_002", element: "O", formalCharge: -1 });
+  });
+
+  it("skips a continued bond line with no field separator and warns", () => {
+    const graph = parseMolfileGraph(v3000Atoms(haptoAtoms, ["1 1 2 3", "2 1 1 4-", "ENDPTS=(2 2 3) ATTACH=ALL"]));
+    expect(bondEnds(graph)).toEqual([["bond_001", "atom_002", "atom_003", "single"]]);
+    expect(graph.warnings).toContainEqual({
+      code: "clipboard.v3000_bond_skipped",
+      message: "Skipped unsupported V3000 bond line: 2 1 1 4ENDPTS=(2 2 3) ATTACH=ALL"
+    });
   });
 });
 
