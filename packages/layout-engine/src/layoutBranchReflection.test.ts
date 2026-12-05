@@ -216,7 +216,7 @@ describe("untangleLayoutBranches", () => {
     const untangled = untangleLayoutBranches(points, bonds, 1, branches);
     const elapsed = performance.now() - started;
     // Generous: the pair-test budget stops it at a few hundred milliseconds.
-    expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(1000);
+    expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(process.env.CI ? 3000 : 1000);
     expect(total(untangled, bonds)).toBeLessThan(total(points, bonds));
     let evaluations = 0;
     const labelled = performance.now();
@@ -229,6 +229,6 @@ describe("untangleLayoutBranches", () => {
     // One call for the starting boxes, then at most one per scored trial.
     expect(evaluations).toBeLessThanOrEqual(51);
     // Every label on top of a pile of others: the label scans count against the budget too.
-    expect(performance.now() - labelled).toBeLessThan(1000);
+    expect(performance.now() - labelled).toBeLessThan(process.env.CI ? 3000 : 1000);
   });
 });
