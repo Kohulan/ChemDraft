@@ -1,8 +1,8 @@
 // Fusing a benzene ring onto a bond (the ring tool clicked on a bond, or the benzene hotkey on a
-// hovered bond) must build an aromatic ring there and leave every other ring of the molecule as
-// it was. It used to re-choose the double bonds of every six-membered carbon ring with two or more
-// double bonds anywhere in the molecule, turning cyclohexadienes into benzenes, rearranging
-// quinones and dienones into pentavalent carbons, and so on.
+// hovered bond) may re-pair double bonds in the aromatic system it joins or completes. Other
+// existing rings keep their bond orders. Fusion used to re-choose double bonds in every
+// six-membered carbon ring with two or more double bonds, turning cyclohexadienes into benzenes
+// and overfilling carbonyl carbons in quinones and dienones.
 import { beforeAll, describe, expect, it } from "vitest";
 import type { ChemDraftDocument, MoleculeBond, MoleculeObject } from "@chemdraft/chem-core";
 import { moleculeSmiles } from "@chemdraft/document-workflow-core";
@@ -80,8 +80,9 @@ function butylEndBond(molecule: MoleculeObject): MoleculeBond {
 }
 
 /** An isopropyl CH–CH3 bond: a methyl whose neighbour carries a second methyl. */
-function isopropylMethylBond(molecule: MoleculeObject): MoleculeBond {
+function isopropylMethylBond(molecule: MoleculeObject, excludedBondId?: string): MoleculeBond {
   const bond = molecule.bonds.find((candidate) => {
+    if (candidate.id === excludedBondId) return false;
     const methyl = [candidate.fromAtomId, candidate.toAtomId].find((id) => degree(molecule, id) === 1);
     const other = methyl === candidate.fromAtomId ? candidate.toAtomId : candidate.fromAtomId;
     return methyl !== undefined &&
@@ -126,24 +127,37 @@ function fuse(route: Route, document: ChemDraftDocument, molecule: MoleculeObjec
   return { refused: false, document: next, fused: moleculeById(next, molecule.id) };
 }
 
+function expectExistingBondOrdersKept(
+  before: MoleculeObject,
+  after: MoleculeObject,
+  aromaticBondIds: ReadonlySet<string> = new Set(),
+  mayBecomeDouble: ReadonlySet<string> = new Set()
+) {
+  before.bonds.forEach((bond) => {
+    if (aromaticBondIds.has(bond.id)) return;
+    const order = after.bonds.find((candidate) => candidate.id === bond.id)?.order;
+    if (mayBecomeDouble.has(bond.id) && bond.order === "single" && order === "double") return;
+    expect(order, `bond ${bond.id}`).toBe(bond.order);
+  });
+}
+
 /**
- * Every bond that existed before keeps its order, and the new ring is a Kekulé benzene: each of
- * its atoms carries one double bond (at least one where `overfilled`, for a fusion atom that
- * already had its own and is flagged instead). Where `overfilled`, an existing single bond
- * between two atoms of the new ring may become one of its double bonds.
+ * Existing bond orders are preserved except for Kekulé re-pairing in `aromaticBondIds` and
+ * single bonds in `mayBecomeDouble` that become double. Each new-ring atom carries one double
+ * bond. With `overfilled`, fusion atoms can carry more than one and valence diagnostics are
+ * left to the caller.
  */
 function expectOnlyNewRingAdded(
   before: MoleculeObject,
   after: MoleculeObject,
   target: MoleculeBond,
-  aromaticBondIds = new Set<string>(),
-  overfilled = false
+  aromaticBondIds: ReadonlySet<string> = new Set(),
+  options: { overfilled?: boolean; mayBecomeDouble?: ReadonlySet<string> } = {}
 ) {
   const newAtomIds = new Set(after.atoms.filter((atom) => !before.atoms.some((old) => old.id === atom.id)).map((atom) => atom.id));
   // Four new atoms, or three when the ring closed onto an existing atom.
   expect([3, 4]).toContain(newAtomIds.size);
-  // Every atom of the new ring (the new atoms and the existing atoms they bond to) carries
-  // exactly one double bond.
+  // Fusion atoms include the two endpoints of the clicked bond and any atom the ring closes on.
   const fusionAtomIds = new Set([
     target.fromAtomId,
     target.toAtomId,
@@ -153,29 +167,39 @@ function expectOnlyNewRingAdded(
       .filter((id) => !newAtomIds.has(id))
   ]);
   expect(fusionAtomIds.size).toBe(6 - newAtomIds.size);
-  before.bonds.forEach((bond) => {
-    if (aromaticBondIds.has(bond.id)) return;
-    const order = after.bonds.find((candidate) => candidate.id === bond.id)?.order;
-    if (overfilled && bond.order === "single" && order === "double" &&
-      fusionAtomIds.has(bond.fromAtomId) && fusionAtomIds.has(bond.toAtomId)) return;
-    expect(order, `bond ${bond.id}`).toBe(bond.order);
-  });
+  expectExistingBondOrdersKept(before, after, aromaticBondIds, options.mayBecomeDouble);
   [...newAtomIds, ...fusionAtomIds].forEach((atomId) => {
     const doubles = after.bonds.filter((bond) =>
       bond.order === "double" && (bond.fromAtomId === atomId || bond.toAtomId === atomId)
     );
-    if (overfilled && fusionAtomIds.has(atomId)) {
+    if (options.overfilled && fusionAtomIds.has(atomId)) {
       expect(doubles.length, `atom ${atomId} double bonds`).toBeGreaterThanOrEqual(1);
     } else {
       expect(doubles, `atom ${atomId} double bonds`).toHaveLength(1);
     }
   });
-  if (!overfilled) {
+  if (!options.overfilled) {
     expect(nativeMoleculeInvalidAtomStates(after)).toEqual([]);
   }
 }
 
 const routes: Route[] = ["tool", "hotkey"];
+
+it("rejects a doubled cyclohexadiene fusion bond even when overfill is allowed", () => {
+  const { document, molecule } = fromSmiles("C1=CC=CCC1");
+  const alkeneAtomIds = new Set(molecule.bonds.filter((bond) => bond.order === "double")
+    .flatMap((bond) => [bond.fromAtomId, bond.toAtomId]));
+  const target = molecule.bonds.find((bond) => bond.order === "single" &&
+    alkeneAtomIds.has(bond.fromAtomId) && alkeneAtomIds.has(bond.toAtomId))!;
+  const { fused } = fuse("tool", document, molecule, target);
+  expect(fused).toBeDefined();
+  const changed: MoleculeObject = {
+    ...fused!,
+    bonds: fused!.bonds.map((bond) => bond.id === target.id ? { ...bond, order: "double" } : bond)
+  };
+  expect(() => expectOnlyNewRingAdded(molecule, changed, target, new Set(), { overfilled: true }))
+    .toThrow(`bond ${target.id}`);
+});
 
 describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
   const sideChainRows = [
@@ -234,8 +258,11 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
     expect(fused.chemistry?.formula).toBe("C13H14");
     // The closure reused the CH–CH3 bond to the other methyl; it becomes one of the new ring's
     // double bonds. Every other existing bond keeps its order.
-    expectOnlyNewRingAdded(molecule, fused, target, new Set(), true);
-    expect(nativeMoleculeInvalidAtomStates(fused)).toEqual([]);
+    const reusedBond = isopropylMethylBond(molecule, target.id);
+    const mayBecomeDouble = new Set([reusedBond.id]);
+    expectOnlyNewRingAdded(molecule, fused, target, new Set(), { mayBecomeDouble });
+    expect(fused.bonds.find((bond) => bond.id === reusedBond.id)?.order).toBe("double");
+    expect(fused.bonds.find((bond) => bond.id === target.id)?.order).toBe("single");
   });
 
   it("fuses benzene onto each 1,3-cyclohexadiene ring bond without rewriting the diene", async () => {
@@ -268,11 +295,84 @@ describe.each(routes)("benzene fused onto a bond (%s route)", (route) => {
         // bonds. The diene keeps its bonds; the new ring stays aromatic and the overfilled
         // fusion atom is flagged, as for any overfilled ring placement.
         expect(result.refused, `bond ${bond.id}`).toBe(false);
-        expectOnlyNewRingAdded(molecule, result.fused!, bond, new Set(), true);
+        expectOnlyNewRingAdded(molecule, result.fused!, bond, new Set(), { overfilled: true });
         expect(nativeMoleculeInvalidAtomStates(result.fused!).length, `bond ${bond.id}`).toBeGreaterThan(0);
         expect(await canonical(result.fused!)).not.toBe(naphthalene.smiles);
       }
     }
+  });
+
+  it.each([
+    {
+      name: "o-benzoquinone",
+      smiles: "O=C1C(=O)C=CC=C1",
+      doubleBondProduct: "O=C1C(=O)c2ccccc2C=C1",
+      betweenDoubleBondsProduct: "O=C1C(=O)C=C2C=CC=CC2=C1"
+    },
+    {
+      name: "p-benzoquinone",
+      smiles: "O=C1C=CC(=O)C=C1",
+      doubleBondProduct: "O=C1C=CC(=O)c2ccccc12",
+      betweenDoubleBondsProduct: undefined
+    }
+  ])("fuses benzene onto each $name ring bond without rewriting the quinone", async (row) => {
+    const { document, molecule } = fromSmiles(row.smiles);
+    const ringBonds = molecule.bonds.filter((bond) =>
+      atomElement(molecule, bond.fromAtomId) === "C" && atomElement(molecule, bond.toAtomId) === "C"
+    );
+    expect(ringBonds).toHaveLength(6);
+    const alkeneAtomIds = new Set(ringBonds.filter((bond) => bond.order === "double")
+      .flatMap((bond) => [bond.fromAtomId, bond.toAtomId]));
+
+    for (const bond of ringBonds) {
+      const result = fuse(route, document, molecule, bond);
+      const fused = result.fused ?? moleculeById(result.document, molecule.id);
+      const betweenDoubleBonds = alkeneAtomIds.has(bond.fromAtomId) && alkeneAtomIds.has(bond.toAtomId);
+      const product = bond.order === "double" ? row.doubleBondProduct
+        : betweenDoubleBonds ? row.betweenDoubleBondsProduct : undefined;
+      if (product === undefined) {
+        expectExistingBondOrdersKept(molecule, fused);
+        continue;
+      }
+      const smiles = await canonical(fused);
+      const invalidAtoms = nativeMoleculeInvalidAtomStates(fused);
+      const context = `bond ${bond.id} ${JSON.stringify({ smiles, formula: fused.chemistry?.formula, invalidAtoms })}`;
+      expect(result.refused, context).toBe(false);
+      expect(smiles, context).toBe((await canonicalOfSmiles(product)).smiles);
+      expect(fused.chemistry?.formula, context).toBe("C10H6O2");
+      expect(invalidAtoms, context).toEqual([]);
+      expectOnlyNewRingAdded(molecule, fused, bond);
+    }
+  });
+
+  it("closes benzene onto octahydronaphthalene without giving its alkene carbon a second double bond", async () => {
+    const { document, molecule } = fromSmiles("C1=CCCC2CCCCC12");
+    const alkene = molecule.bonds.find((bond) => bond.order === "double")!;
+    const alkeneAtomIds = new Set([alkene.fromAtomId, alkene.toAtomId]);
+    const targets = molecule.bonds.filter((bond) => {
+      const ends = [bond.fromAtomId, bond.toAtomId];
+      return ends.some((id) => alkeneAtomIds.has(id) && degree(molecule, id) === 2) &&
+        ends.some((id) => degree(molecule, id) === 3);
+    });
+    expect(targets).toHaveLength(1);
+    const target = targets[0]!;
+    const alkeneCarbon = alkeneAtomIds.has(target.fromAtomId) ? target.fromAtomId : target.toAtomId;
+    const result = fuse(route, document, molecule, target);
+    expect(result.refused).toBe(false);
+    const fused = result.fused!;
+    const newAtoms = fused.atoms.length - molecule.atoms.length;
+    const doubles = fused.bonds.filter((bond) => bond.order === "double" &&
+      (bond.fromAtomId === alkeneCarbon || bond.toAtomId === alkeneCarbon));
+    const smiles = await canonical(fused);
+    const invalidAtoms = nativeMoleculeInvalidAtomStates(fused);
+    const observed = { newAtoms, smiles, formula: fused.chemistry?.formula, invalidAtoms, doubleBondsAtAlkeneCarbon: doubles.length };
+    const context = JSON.stringify(observed);
+    expect(newAtoms, context).toBe(3);
+    expect(doubles, context).toHaveLength(1);
+    expect(invalidAtoms, context).toEqual([]);
+    expect(smiles, context).toBe((await canonicalOfSmiles("C1=C2C=CC=C3CCCC(CC1)C23")).smiles);
+    expect(fused.chemistry?.formula, context).toBe("C13H16");
+    expectExistingBondOrdersKept(molecule, fused);
   });
 
   it("still fuses benzene onto benzene as naphthalene", async () => {
@@ -338,13 +438,26 @@ function isRingBond(molecule: MoleculeObject, bond: MoleculeBond): boolean {
  * Canonical SMILES of the rings the molecule had before the fusion, as `graph` draws them: every
  * ring bond of `before` (and its atoms), with the bond orders of `graph`.
  */
-function existingRingsSmiles(before: MoleculeObject, graph: MoleculeObject): Promise<string> {
+async function existingRingsSmiles(before: MoleculeObject, graph: MoleculeObject): Promise<string> {
   const ringBondIds = new Set(before.bonds.filter((bond) => isRingBond(before, bond)).map((bond) => bond.id));
   const bonds = graph.bonds.filter((bond) => ringBondIds.has(bond.id));
   const atomIds = new Set(bonds.flatMap((bond) => [bond.fromAtomId, bond.toAtomId]));
   const { chemistry: _chemistry, ...rest } = graph;
-  return canonical({ ...rest, atoms: graph.atoms.filter((atom) => atomIds.has(atom.id)), bonds } as MoleculeObject);
+  const smiles = await canonical({
+    ...rest,
+    structure: "",
+    atoms: graph.atoms.filter((atom) => atomIds.has(atom.id)),
+    bonds
+  });
+  if (!smiles) throw new Error("existingRingsSmiles: empty SMILES");
+  return smiles;
 }
+
+it("rejects an empty ring projection even when the whole molecule has stored SMILES", async () => {
+  const { molecule } = fromSmiles("CCC");
+  const graph: MoleculeObject = { ...molecule, structure: "CCC", structureFormat: "smiles" };
+  await expect(existingRingsSmiles(molecule, graph)).rejects.toThrow("existingRingsSmiles: empty SMILES");
+});
 
 function atomElement(molecule: MoleculeObject, atomId: string): string | undefined {
   return molecule.atoms.find((atom) => atom.id === atomId)?.element;

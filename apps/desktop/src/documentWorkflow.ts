@@ -4207,6 +4207,7 @@ interface NativeAromaticRingCycle {
 interface NativeAromaticMatching {
   bondIds: string[];
   matchedAtoms: number;
+  keptDoubleAtomsMatched: number;
   existingDoubleBonds: number;
   sharedDoubleBonds: number;
 }
@@ -4308,8 +4309,10 @@ function normalizeFusedBenzeneRingBonds(
       !rewritableBondIds.has(bond.id) && newRingBondIds.has(bond.id) && bond.order === "double"
     )
   ));
-  // A fusion atom whose π electrons already belong to a conjugated ring as drawn (a pyridine's
-  // C=C, or aromatic bond orders) contributes them to the new ring without a second double bond.
+  // A fusion atom whose π electrons already belong to a conjugated ring contributes them to the
+  // new ring without a second double bond. This includes pyridine and quinone: fusion onto the
+  // single bond between the two C=C bonds of o-benzoquinone gives naphthalene-2,3-dione with two
+  // double bonds in the new ring and valid valences.
   const conjugatedAtomIds = new Set(ringAtomIds.filter((atomId) => {
     const kept = bondsAtAtom(before, atomId).filter((bond) => !rewritableBondIds.has(bond.id));
     return kept.filter((bond) => bond.order === "aromatic").length >= 2 ||
@@ -4356,8 +4359,11 @@ function normalizeFusedBenzeneRingBonds(
       const bond = fused.bonds.find((candidate) => candidate.id === bondId);
       return Boolean(bond && matchableAtomIds.has(bond.fromAtomId) && matchableAtomIds.has(bond.toAtomId));
     });
+    const keptDoubleAtomIds = new Set([...matchableAtomIds].filter((atomId) =>
+      bondsAtAtom(fused, atomId).some((bond) => bond.order === "double" && !rewritable.has(bond.id))
+    ));
     const doubleBondIds = new Set(
-      chooseNativeAromaticDoubleBondIds(fused, matchableAtomIds, candidateBondIds, penalizedBondIds)
+      chooseNativeAromaticDoubleBondIds(fused, matchableAtomIds, candidateBondIds, penalizedBondIds, keptDoubleAtomIds)
     );
     const nextBonds = fused.bonds.map((bond) => {
       if (!rewritable.has(bond.id)) {
@@ -4378,18 +4384,18 @@ function normalizeFusedBenzeneRingBonds(
       return nativeBondWithOrderAndDoubleSide(bond, "double", side);
     });
     const next: MoleculeObject = { ...fused, bonds: nextBonds };
+    // Any double bond counts toward coverage, including one outside the new ring.
     return { next, covered: systemAtomIdList.filter((atomId) => hasRingPi(next, atomId)).length };
   };
 
-  // A fusion atom that already carries a C=C or C=O outside any aromatic ring, or is saturated,
-  // still takes a double bond in the new ring: the new benzene stays aromatic and the overfilled
-  // atom is flagged by the atom-state diagnostics, as for any overfilled ring placement, rather
-  // than the ring quietly becoming non-aromatic or another ring being rewritten. A fusion atom
-  // whose π electrons already sit in a conjugated ring (a pyridine) is left at its valence unless
-  // that leaves more of the system without a double bond. Odd systems (a phenalene closure) keep
-  // one atom without a double bond, as drawn chemistry requires. Each later attempt is taken only
-  // if it gives more atoms of the system a double bond. Every bond outside the new ring and the
-  // aromatic system keeps its order.
+  // A fusion atom with a kept C=C or C=O outside any fully conjugated ring can still take a
+  // double bond in the new ring if it gives a larger matching. Between equal-size matchings,
+  // prefer leaving such atoms with their kept double bonds alone. Saturated fusion atoms can
+  // also take a ring double bond. Atom-state diagnostics flag any overfilled atoms. A fusion atom
+  // whose π electrons already sit in a conjugated ring can take a second double bond in a later
+  // attempt if it gives more atoms of the system a double bond. Odd systems (a phenalene closure)
+  // keep one atom without a double bond. Every bond outside the new ring and the aromatic system
+  // keeps its order.
   const attempts = [
     () => kekulize(new Set([...sharedDoubleAtomIds, ...conjugatedAtomIds])),
     ...(conjugatedAtomIds.size > 0 ? [() => kekulize(sharedDoubleAtomIds)] : []),
@@ -4424,10 +4430,22 @@ function benzenoidNativeCarbonRings(molecule: MoleculeObject): {
   benzenoid: NativeAromaticRingCycle[];
   oddSystems: NativeAromaticRingCycle[][];
 } {
+  const bondsByAtom = new Map<string, MoleculeBond[]>();
+  for (const bond of molecule.bonds) {
+    const atomIds = bond.fromAtomId === bond.toAtomId ? [bond.fromAtomId] : [bond.fromAtomId, bond.toAtomId];
+    for (const atomId of atomIds) {
+      const bonds = bondsByAtom.get(atomId);
+      if (bonds) {
+        bonds.push(bond);
+      } else {
+        bondsByAtom.set(atomId, [bond]);
+      }
+    }
+  }
   // Each atom's one double bond; null when it has none; absent when it cannot be aromatic here.
   const doubleBondByAtom = new Map<string, MoleculeBond | null>();
   molecule.atoms.forEach((atom) => {
-    const bonds = molecule.bonds.filter((bond) => bond.fromAtomId === atom.id || bond.toAtomId === atom.id);
+    const bonds = bondsByAtom.get(atom.id) ?? [];
     const doubles = bonds.filter((bond) => bond.order === "double");
     const plain = bonds.every((bond) => bond.order === "single" || bond.order === "double");
     if (atom.element === "C" && (atom.formalCharge ?? 0) === 0 && !atom.markRadicals && plain && doubles.length <= 1) {
@@ -4482,7 +4500,10 @@ function benzenoidNativeCarbonRings(molecule: MoleculeObject): {
   return { benzenoid, oddSystems };
 }
 
-/** Whether a double bond lies in a ring (up to eight atoms) where every atom has exactly one double bond. */
+/**
+ * Whether a double bond lies in a ring of up to eight atoms where each atom has exactly one
+ * double bond. An atom's double bond can point out of the ring, so a quinone ring qualifies.
+ */
 function nativeBondInFullyConjugatedRing(molecule: MoleculeObject, bond: MoleculeBond): boolean {
   const doubleCount = new Map<string, number>();
   molecule.bonds.forEach((candidate) => {
@@ -4646,7 +4667,8 @@ function chooseNativeAromaticDoubleBondIds(
   molecule: MoleculeObject,
   aromaticAtomIds: ReadonlySet<string>,
   candidateBondIds: readonly string[],
-  sharedBondIds: ReadonlySet<string> = new Set()
+  sharedBondIds: ReadonlySet<string> = new Set(),
+  keptDoubleAtomIds: ReadonlySet<string> = new Set()
 ): string[] {
   const candidateBonds = candidateBondIds
     .map((bondId) => molecule.bonds.find((bond) => bond.id === bondId))
@@ -4667,7 +4689,7 @@ function chooseNativeAromaticDoubleBondIds(
     }
 
     if (unmatchedAtomIds.length === 0) {
-      return { bondIds: [], matchedAtoms: 0, existingDoubleBonds: 0, sharedDoubleBonds: 0 };
+      return { bondIds: [], matchedAtoms: 0, keptDoubleAtomsMatched: 0, existingDoubleBonds: 0, sharedDoubleBonds: 0 };
     }
 
     const unmatched = new Set(unmatchedAtomIds);
@@ -4684,6 +4706,8 @@ function chooseNativeAromaticDoubleBondIds(
       const candidate: NativeAromaticMatching = {
         bondIds: [bond.id, ...next.bondIds],
         matchedAtoms: next.matchedAtoms + 2,
+        keptDoubleAtomsMatched: next.keptDoubleAtomsMatched +
+          Number(keptDoubleAtomIds.has(atomId)) + Number(keptDoubleAtomIds.has(otherAtomId)),
         existingDoubleBonds: next.existingDoubleBonds + (bond.order === "double" ? 1 : 0),
         sharedDoubleBonds: next.sharedDoubleBonds + (sharedBondIds.has(bond.id) ? 1 : 0)
       };
@@ -4700,12 +4724,15 @@ function chooseNativeAromaticDoubleBondIds(
 }
 
 function nativeAromaticMatchingIsBetter(candidate: NativeAromaticMatching, current: NativeAromaticMatching): boolean {
-  // Cover the most carbons first (a perfect matching = every carbon gets one double bond), then
-  // use the FEWEST shared/fusion double bonds (so cata-condensed systems keep single fusion
-  // bonds and peri-fused systems use only the shared doubles they truly need), then prefer
-  // keeping existing double bonds for stability across incremental fusions, then a stable order.
+  // Prefer the largest matching first. For equal sizes, prefer matching fewer carbons that
+  // already have a kept double bond, then use the fewest shared double bonds. This keeps fusion
+  // bonds single in cata-condensed systems and uses only the shared doubles peri-fused systems
+  // need. Next prefer keeping existing double bonds, then use a stable order.
   if (candidate.matchedAtoms !== current.matchedAtoms) {
     return candidate.matchedAtoms > current.matchedAtoms;
+  }
+  if (candidate.keptDoubleAtomsMatched !== current.keptDoubleAtomsMatched) {
+    return candidate.keptDoubleAtomsMatched < current.keptDoubleAtomsMatched;
   }
   if (candidate.sharedDoubleBonds !== current.sharedDoubleBonds) {
     return candidate.sharedDoubleBonds < current.sharedDoubleBonds;
