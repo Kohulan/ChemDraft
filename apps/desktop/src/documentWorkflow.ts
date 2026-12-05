@@ -5870,12 +5870,14 @@ function checkMolPasteSourceJson(json: RdkitJson, adapter: MolPasteRdkit): void 
   const graph = json.molecules[0] as (RdkitJson["molecules"][number] & {
     stereoGroups?: { type: string }[];
     substanceGroups?: { properties?: { TYPE?: string } }[];
-    extensions?: { name?: string }[];
   }) | undefined;
   if (!graph || json.molecules.length !== 1) throw new Error(molPaste3dUnverifiable);
   if (graph.stereoGroups?.some(group => group.type !== "abs")) throw new Error(molPaste3dEnhanced);
   if (graph.substanceGroups?.some(group => graphChangingMolfileGroup(group.properties?.TYPE ?? ""))) throw new Error(molPaste3dGroups);
-  if (graph.extensions?.some(extension => extension.name === "rdkitQueries")) throw new Error(molPaste3dQueries);
+  if (graph.extensions?.some(extension => {
+    if (extension == null) throw new TypeError("Invalid RDKit extension");
+    return typeof extension === "object" && "name" in extension && extension.name === "rdkitQueries";
+  })) throw new Error(molPaste3dQueries);
   if (adapter.rdkitHasIndeterminateBonds(json)) throw new Error(molPaste3dUnknown);
 }
 

@@ -999,8 +999,8 @@ function readV2000PasteTable(lines: string[]): MolfilePasteTable {
   const first = (counts?.index ?? -1) + 1;
   const end = lines.findIndex((line, index) => index >= first && line.trim() === "M  END");
   const fallback = counts?.error === undefined ? undefined : v2000CountsReadings(lines[counts.index]!)[0];
-  const atomCount = counts?.atomCount ?? fallback?.atomCount ?? 0;
-  const bondCount = counts?.bondCount ?? fallback?.bondCount ?? 0;
+  const atomCount = (counts?.error === undefined ? counts?.atomCount : undefined) ?? fallback?.atomCount ?? 0;
+  const bondCount = (counts?.error === undefined ? counts?.bondCount : undefined) ?? fallback?.bondCount ?? 0;
   const records = lines.slice(first, end === -1 ? undefined : end);
   const atomLines = records.slice(0, atomCount);
   const bondLines = records.slice(atomCount, atomCount + bondCount);
