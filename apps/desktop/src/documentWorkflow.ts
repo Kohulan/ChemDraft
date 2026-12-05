@@ -300,6 +300,7 @@ import {
   nativeAtomLabelFreeValence,
   nativeAtomLabelContextInMolecule,
   type LabelOnBondedAtomDecision,
+  nativeAtomChargeSupportsValence,
   nativeAtomFormalChargeForValence,
   nativeAtomValence,
   nativeAtomValidationState,
@@ -5504,7 +5505,7 @@ function pastedAtomNumber(atom: Pick<MoleculeAtom, "id">): string {
  * A stated hydrogen count on a pasted atom, as the CDXML import keeps `NumHydrogens` on an ordinary
  * atom (`keepStatedHydrogens`): kept only where it disagrees with the count the atom derives from
  * its bonds, charge and radicals (`atomDerivedHydrogenCount`, the one copy the label, formula and
- * SMILES share), so an atom whose source count agrees stays free to follow later edits. A kept
+ * SMILES share), or where an explicit zero is needed to preserve the file's valence. A kept conflicting
  * count is counted everywhere and the atom is badged by the validation state; this returns one
  * compatibility warning naming those atoms. A hydrogen atom keeps only a stated 0 (the reader has
  * already refused any other count with a warning). A label that names no element (a generic label
@@ -5527,7 +5528,13 @@ function keepPastedStatedHydrogens(atoms: MoleculeAtom[], bonds: readonly Molecu
     if (stated === undefined) continue;
     const derived = atomDerivedHydrogenCount(unstored[index]!, bonds, unstored, resolution);
     const hydrogenAtom = atom.element === "H" || atom.element === "D" || atom.element === "T";
-    if (derived === stated && !(hydrogenAtom && stated === 0)) {
+    const element = nativeElementFromAtomLabel(atom.element);
+    const valenceUsed = (resolution.bondOrderUsage.get(atom.id) ?? 0) + (atom.markRadicals ?? 0);
+    // The derived count floors at zero even for unsupported valences (e.g. neutral S with three
+    // single bonds). Keep the stated zero so a MOL reader never has to infer its own count.
+    const keepZero = stated === 0 && (hydrogenAtom ||
+      (element !== undefined && !nativeAtomChargeSupportsValence(element, valenceUsed, atom.formalCharge)));
+    if (derived === stated && !keepZero) {
       delete atom.hydrogenCount;
     } else if (derived !== undefined && derived !== stated) {
       kept.push({ atom, stated, derived });
@@ -23396,13 +23403,11 @@ export async function copyAsSmiles(document: ChemDraftDocument, warningsOut?: st
 }
 
 /**
- * The copy scope as one merged molfile. A group label whose bonds fit it is written out as its atoms
- * inside a superatom (`SUP`) S-group carrying the label. `warningsOut` receives the writer's
- * lossy-emission notes (V2000 flattens dative bonds to single; any other label — a placeholder,
- * unrecognized text, a flagged group, a bonded "Ar" — writes as a dummy atom) — V3000 keeps dative
- * bonds as coordination type 9 and stays silent about them.
- * Serialization only: clipboard commands use copyAsMolfileForExport to verify the final bytes.
- * External copies default to Angstrom units; identifier computation requests raw coordinates.
+ * The copy scope as one merged molfile. Expanded groups carry their label in a superatom (`SUP`)
+ * S-group. Labels spelling one heavy atom and its hydrogens use the element and an explicit valence.
+ * `warningsOut` reports labels written as dummy atoms and dative bonds flattened to single in V2000.
+ * Clipboard commands use copyAsMolfileForExport to verify the final bytes. External copies default
+ * to Angstrom units, and identifier computation requests raw coordinates.
  */
 export function copyAsMolfile(
   document: ChemDraftDocument,
@@ -23419,6 +23424,13 @@ export function copyAsMolfile(
   // Valid group labels are written as their atoms, each wrapped in a superatom S-group carrying
   // the label, so a reader that contracts abbreviations still shows "OMe".
   const { molecule: merged, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(scoped);
+  for (const atom of merged.atoms) {
+    if ((atom.markRadicals ?? 0) <= 0 || placeholderAtoms.has(atom.id)) continue;
+    const spelled = nativeSingleHeavyElementLabelValence(atom.element);
+    if (spelled && spelled.element !== atom.element) {
+      placeholderAtoms.set(atom.id, "it carries radical electrons, so its stated hydrogen count cannot be preserved");
+    }
+  }
   const writerWarnings: string[] = [];
   const repeatWarnings: ExportWarning[] = [];
   const repeatUnitGroups = repeatUnitMolfileGroups(document, molecules, repeatWarnings, { merged: true, expansions });
@@ -23442,6 +23454,7 @@ export function copyAsMolfile(
     kekuleBondOrders: nativeBondOrderResolution(merged.atoms, merged.bonds).kekuleOrders,
     superatomGroups: expansions,
     repeatUnitGroups,
+    spellLabel: nativeSingleHeavyElementLabelValence,
     placeholderAtoms
   };
   try {
