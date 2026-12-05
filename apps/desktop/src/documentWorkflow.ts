@@ -23396,13 +23396,11 @@ export async function copyAsSmiles(document: ChemDraftDocument, warningsOut?: st
 }
 
 /**
- * The copy scope as one merged molfile. A group label whose bonds fit it is written out as its atoms
- * inside a superatom (`SUP`) S-group carrying the label. `warningsOut` receives the writer's
- * lossy-emission notes (V2000 flattens dative bonds to single; any other label — a placeholder,
- * unrecognized text, a flagged group, a bonded "Ar" — writes as a dummy atom) — V3000 keeps dative
- * bonds as coordination type 9 and stays silent about them.
- * Serialization only: clipboard commands use copyAsMolfileForExport to verify the final bytes.
- * External copies default to Angstrom units; identifier computation requests raw coordinates.
+ * The copy scope as one merged molfile. Expanded groups carry their label in a superatom (`SUP`)
+ * S-group. Labels spelling one heavy atom and its hydrogens use the element and an explicit valence.
+ * `warningsOut` reports labels written as dummy atoms and dative bonds flattened to single in V2000.
+ * Clipboard commands use copyAsMolfileForExport to verify the final bytes. External copies default
+ * to Angstrom units, and identifier computation requests raw coordinates.
  */
 export function copyAsMolfile(
   document: ChemDraftDocument,
@@ -23419,6 +23417,13 @@ export function copyAsMolfile(
   // Valid group labels are written as their atoms, each wrapped in a superatom S-group carrying
   // the label, so a reader that contracts abbreviations still shows "OMe".
   const { molecule: merged, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(scoped);
+  for (const atom of merged.atoms) {
+    if ((atom.markRadicals ?? 0) <= 0 || placeholderAtoms.has(atom.id)) continue;
+    const spelled = nativeSingleHeavyElementLabelValence(atom.element);
+    if (spelled && spelled.element !== atom.element) {
+      placeholderAtoms.set(atom.id, "it carries radical electrons, so its stated hydrogen count cannot be preserved");
+    }
+  }
   const writerWarnings: string[] = [];
   const repeatWarnings: ExportWarning[] = [];
   const repeatUnitGroups = repeatUnitMolfileGroups(document, molecules, repeatWarnings, { merged: true, expansions });
@@ -23442,6 +23447,7 @@ export function copyAsMolfile(
     kekuleBondOrders: nativeBondOrderResolution(merged.atoms, merged.bonds).kekuleOrders,
     superatomGroups: expansions,
     repeatUnitGroups,
+    spellLabel: nativeSingleHeavyElementLabelValence,
     placeholderAtoms
   };
   try {
