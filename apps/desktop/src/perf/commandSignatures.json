@@ -644,7 +644,7 @@
     "name": "resize_toolset_window",
     "async": false,
     "generics": "",
-    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64,",
+    "parameters": "window: tauri::WebviewWindow, width: f64, height: f64, physical_size: Option<tauri::PhysicalSize<u32>>,",
     "returnType": "Result<Option<tauri::PhysicalSize<u32>>, String>"
   },
   {
@@ -845,7 +845,7 @@
     "async": false,
     "generics": "",
     "parameters": "window: tauri::WebviewWindow,",
-    "returnType": "Option<LogicalBounds>"
+    "returnType": "Option<WindowLogicalWorkArea>"
   },
   {
     "file": "monitor_query.rs",

@@ -1195,14 +1195,16 @@ export async function setCurrentWindowLogicalSize(size: ToolsetWindowSize): Prom
   await getCurrentWindow().setSize(new LogicalSize(size.width, size.height));
 }
 
+type CurrentWindowLogicalWorkArea = MonitorLogicalBounds & { physicalHeight?: number };
+
 /** Use the destination monitor's work area and scale, including taskbar/Dock exclusions.
  * Never use this webview's height: content-fit windows would shrink their own cap on every resize. */
-export async function currentWindowLogicalWorkArea(): Promise<MonitorLogicalBounds> {
+export async function currentWindowLogicalWorkArea(): Promise<CurrentWindowLogicalWorkArea> {
   if (isDesktopRuntime()) {
     // Native command, not `currentMonitor()`: the plugin builds monitors off the main thread, which
     // crashes GTK/X11 builds (see monitor_query.rs).
     const { invoke } = await import("@tauri-apps/api/core");
-    const area = await invoke<MonitorLogicalBounds | null>("current_window_logical_work_area").catch(() => null);
+    const area = await invoke<CurrentWindowLogicalWorkArea | null>("current_window_logical_work_area").catch(() => null);
     if (area) {
       return area;
     }
@@ -1238,11 +1240,22 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
   await invoke("clamp_current_inspector_frame");
 }
 
+/** Convert a page measurement to whole device pixels that cover it. */
+export function contentPhysicalSize(size: ToolsetWindowSize, pixelRatio: number): ToolsetWindowSize {
+  const ratio = Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
+  const coveringExtent = (length: number) => Math.max(length > 0 ? 1 : 0, Math.ceil(length * ratio));
+  return { width: coveringExtent(size.width), height: coveringExtent(size.height) };
+}
+
 /** Request a fit and get the physical client size to verify, or null if the window is minimized. */
-export async function fitCurrentPaletteWindow(size: ToolsetWindowSize, area: MonitorLogicalBounds): Promise<ToolsetWindowSize | null> {
+export async function fitCurrentPaletteWindow(
+  size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number }
+): Promise<ToolsetWindowSize | null> {
   if (!isDesktopRuntime()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<ToolsetWindowSize | null>("resize_toolset_window", {
+  return invoke<ToolsetWindowSize | null>("resize_toolset_window", windowsSizing ? {
+    width: size.width, height: size.height, physicalSize: contentPhysicalSize(size, windowsSizing.pixelRatio)
+  } : {
     width: size.width, height: Math.min(size.height, area.bottom - area.top)
   });
 }

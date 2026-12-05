@@ -262,13 +262,25 @@ fn logical_area_containing(
     area_containing(monitors, x, y, PointSpace::Global)
 }
 
-/// The calling window's monitor work area, in logical coordinates. `None` when there is no monitor.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowLogicalWorkArea {
+    #[serde(flatten)]
+    bounds: LogicalBounds,
+    physical_height: u32,
+}
+
+/// The calling window's monitor work area in logical coordinates, with its physical height.
+/// `None` when there is no monitor.
 #[tauri::command]
 pub(crate) fn current_window_logical_work_area(
     window: tauri::WebviewWindow,
-) -> Option<LogicalBounds> {
+) -> Option<WindowLogicalWorkArea> {
     let monitor = current_monitor(&window).ok().flatten()?;
-    Some(MonitorGeometry::of(&monitor).logical_work_area())
+    Some(WindowLogicalWorkArea {
+        bounds: MonitorGeometry::of(&monitor).logical_work_area(),
+        physical_height: monitor.work_area().size.height,
+    })
 }
 
 /// The logical bounds and work area of the monitor under the logical point (x, y), if any. With

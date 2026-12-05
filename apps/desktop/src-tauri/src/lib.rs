@@ -7793,6 +7793,7 @@ fn resize_toolset_window(
     window: tauri::WebviewWindow,
     width: f64,
     height: f64,
+    physical_size: Option<tauri::PhysicalSize<u32>>,
 ) -> Result<Option<tauri::PhysicalSize<u32>>, String> {
     let app = window.app_handle();
     let toolset_id = toolset_id_for_window_label(app, window.label());
@@ -7802,6 +7803,7 @@ fn resize_toolset_window(
     if ![width, height]
         .into_iter()
         .all(|n| n.is_finite() && n > 0.0)
+        || physical_size.is_some_and(|size| size.width == 0 || size.height == 0)
     {
         return Err("Tool palette dimensions must be positive and finite.".into());
     }
@@ -7826,6 +7828,7 @@ fn resize_toolset_window(
         return Ok(Some(size.to_physical(scale)));
     }
     let scale = monitor.scale_factor();
+    let physical_size = if cfg!(windows) { physical_size } else { None };
     #[cfg(not(target_os = "macos"))]
     let window_scale = window.scale_factor().unwrap_or(scale);
     let position = window.outer_position().map_err(|error| error.to_string())?;
@@ -7848,7 +7851,8 @@ fn resize_toolset_window(
             ))
         })
         .unwrap_or(origin);
-    let mut placement = toolset_content_placement(source, (width, height), scale, area);
+    let mut placement =
+        toolset_content_placement(source, (width, height), scale, area, physical_size);
     // The monitor under most of the palette can differ from the one under its grip rail.
     if placement.position != source
         && monitor_query::available_monitors(app)
@@ -7966,29 +7970,42 @@ fn toolset_content_placement(
     size: (f64, f64),
     scale: f64,
     area: ScreenRect,
+    physical_size: Option<tauri::PhysicalSize<u32>>,
 ) -> panel_window_frame::Placement {
     let position =
         logical_toolset_position_from_physical(f64::from(position.0), f64::from(position.1), scale);
-    let height = size.1.min(area.height);
-    // A fixed palette keeps its measured width on every platform, even one wider than the work
-    // area (owner decision, 1.2.3): on Linux the Main toolbar is not narrowed to the screen or
-    // given a sideways scrollbar. It may run off the screen's edge, and the user drags it.
-    let width = size.0;
+    let (width, height, size) = if let Some(physical) = physical_size {
+        // Windows content arrives in device pixels at the webview's ratio. The monitor scale
+        // is still the conversion for placement. Cap against the current monitor in case it
+        // changed since the page measured the work area.
+        let height = physical.height.min((area.height * scale).round() as u32);
+        (
+            f64::from(physical.width) / scale,
+            f64::from(height) / scale,
+            (physical.width, height),
+        )
+    } else {
+        // A fixed palette keeps its measured width on every platform, even one wider than the work
+        // area (owner decision, 1.2.3): on Linux the Main toolbar is not narrowed to the screen or
+        // given a sideways scrollbar. It may run off the screen's edge, and the user drags it.
+        let (width, height) = (size.0, size.1.min(area.height));
+        // Linux: round the physical size up, never to nearest. At a fractional scale rounding could
+        // leave the window a fraction of a CSS pixel smaller than the content it was asked to fit,
+        // and WebKitGTK then shows a scrollbar (GitHub #304, 150%).
+        #[cfg(target_os = "linux")]
+        let physical = (
+            physical_extent_covering(width, scale),
+            physical_extent_covering(height, scale),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let physical = {
+            let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+            (size.width, size.height)
+        };
+        (width, height, physical)
+    };
     let position = toolset_position_in_work_area(position, width, height, area);
     let position = tauri::LogicalPosition::new(position.x, position.y).to_physical::<i32>(scale);
-    // Linux: round the physical size up, never to nearest. At a fractional scale rounding could
-    // leave the window a fraction of a CSS pixel smaller than the content it was asked to fit, and
-    // WebKitGTK then shows a scrollbar (GitHub #304, 150%). macOS and Windows are unchanged.
-    #[cfg(target_os = "linux")]
-    let size = (
-        physical_extent_covering(width, scale),
-        physical_extent_covering(height, scale),
-    );
-    #[cfg(not(target_os = "linux"))]
-    let size = {
-        let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
-        (size.width, size.height)
-    };
     panel_window_frame::Placement {
         position: (position.x, position.y),
         size,
@@ -15129,6 +15146,45 @@ mod tests {
     }
 
     #[test]
+    fn palette_content_fit_uses_webview_physical_size() {
+        let origin = (160, 104);
+        let area = ScreenRect::new(0.0, 24.0, 3000.0, 1440.0);
+        let css = (1306.0, 60.0);
+        for (scale, page_ratio, width, height) in [
+            (1.0, 1.0, 1306, 60),
+            (1.0, 1.25, 1633, 75),
+            (1.0, 1.5, 1959, 90),
+            (1.25, 1.5625, 2041, 94),
+            (1.25, 1.875, 2449, 113),
+            (2.0, 2.0, 2612, 120),
+        ] {
+            let measured = tauri::PhysicalSize::new(width, height);
+            let fit = toolset_content_placement(origin, css, scale, area, Some(measured));
+            assert_eq!(fit.size, (width, height), "page ratio {page_ratio}");
+            assert_eq!(fit.position, origin);
+            assert_eq!(fit.scale, scale);
+        }
+
+        let scale = 1.25;
+        let work_area = ScreenRect::new(0.0, 24.0, 3000.0, 1000.0 / scale);
+        let fit = toolset_content_placement(
+            origin,
+            (1306.0, 921.0),
+            scale,
+            work_area,
+            Some(tauri::PhysicalSize::new(2041, 1440)),
+        );
+        assert_eq!(fit.size, (2041, 1000));
+        assert_eq!(fit.position, origin);
+        assert_eq!(fit.scale, scale);
+
+        let legacy = toolset_content_placement(origin, css, 2.0, area, None);
+        assert_eq!(legacy.size, (2612, 120));
+        assert_eq!(legacy.position, origin);
+        assert_eq!(legacy.scale, 2.0);
+    }
+
+    #[test]
     fn palette_content_fit_recovers_the_grip_rail_and_keeps_a_reachable_dragged_origin() {
         let area = ScreenRect::new(0.0, 24.0, 950.0, 636.0);
         for scale in [1.0, 1.5, 2.0] {
@@ -15142,7 +15198,8 @@ mod tests {
                 (940.0, 110.0),
                 (310.0, 640.0),
             ] {
-                let fit = toolset_content_placement(physical(origin), (940.0, 200.0), scale, area);
+                let fit =
+                    toolset_content_placement(physical(origin), (940.0, 200.0), scale, area, None);
                 assert_ne!(fit.position, physical(origin));
                 assert!(area.contains_grip_rail(
                     f64::from(fit.position.0) / scale,
@@ -15158,7 +15215,7 @@ mod tests {
                 (936.0, 110.0),
             ] {
                 let dragged = physical(origin);
-                let fit = toolset_content_placement(dragged, (940.0, 660.0), scale, area);
+                let fit = toolset_content_placement(dragged, (940.0, 660.0), scale, area, None);
                 assert_eq!(fit.position, dragged);
                 assert_eq!(fit.size, ((940.0 * scale) as u32, (636.0 * scale) as u32));
             }
@@ -15395,7 +15452,7 @@ mod tests {
         // The content fit moves it too, at every scale.
         for scale in [1.0, 1.5, 2.0] {
             let origin = ((saved.x * scale) as i32, (saved.y * scale) as i32);
-            let fit = toolset_content_placement(origin, (300.0, 60.0), scale, area);
+            let fit = toolset_content_placement(origin, (300.0, 60.0), scale, area, None);
             assert_eq!(fit.position, (0, (200.0 * scale) as i32));
         }
         // And so does the Windows clamp in virtual-desktop pixels.
@@ -17548,7 +17605,7 @@ mod tests {
         let area = ScreenRect::new(0.0, 24.0, 950.0, 636.0);
         for scale in [1.0, 1.5, 2.0] {
             let origin = ((160.0 * scale) as i32, (104.0 * scale) as i32);
-            let fit = toolset_content_placement(origin, (60.0, 54.0), scale, area);
+            let fit = toolset_content_placement(origin, (60.0, 54.0), scale, area, None);
             assert_eq!(fit.position, origin);
             assert_eq!(fit.size, ((60.0 * scale) as u32, (54.0 * scale) as u32));
         }
@@ -17563,16 +17620,16 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let physical = |(x, y): (f64, f64)| ((x * scale) as i32, (y * scale) as i32);
             let origin = physical((88.0, 154.0));
-            let fit = toolset_content_placement(origin, (1311.0, 85.0), scale, area);
+            let fit = toolset_content_placement(origin, (1311.0, 85.0), scale, area, None);
             let size = ((1311.0 * scale).ceil() as u32, (85.0 * scale).ceil() as u32);
             assert_eq!(fit.size, size);
             assert_eq!(fit.position, origin);
             // About 1400 px, the Main toolbar with the zoom widget: still its natural width.
-            let fit = toolset_content_placement(origin, (1400.0, 85.0), scale, area);
+            let fit = toolset_content_placement(origin, (1400.0, 85.0), scale, area, None);
             assert_eq!(fit.size, ((1400.0 * scale) as u32, size.1));
             assert_eq!(fit.position, origin);
             // A palette that fits keeps its frame on every platform.
-            let fit = toolset_content_placement(origin, (1180.0, 85.0), scale, area);
+            let fit = toolset_content_placement(origin, (1180.0, 85.0), scale, area, None);
             assert_eq!(fit.size, ((1180.0 * scale) as u32, size.1));
             assert_eq!(fit.position, origin);
         }

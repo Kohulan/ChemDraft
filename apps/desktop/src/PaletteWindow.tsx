@@ -202,11 +202,19 @@ function fitLinuxPaletteHorizontalOverflow(
 const PALETTE_FIT_ATTEMPTS = 3;
 const PALETTE_FIT_SETTLE_MS = 50;
 
-function paletteClientSizeMatches(live: ToolsetWindowSize | undefined, target: ToolsetWindowSize): boolean {
+function readPalettePageRatio(): number {
+  const ratio = window.devicePixelRatio;
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+}
+
+function paletteClientSizeMatches(
+  live: ToolsetWindowSize | undefined, target: ToolsetWindowSize, mustCover: boolean
+): boolean {
   // Native size conversions can round either dimension by one physical pixel.
   return live !== undefined
     && Math.abs(live.width - target.width) <= 1
-    && Math.abs(live.height - target.height) <= 1;
+    && Math.abs(live.height - target.height) <= 1
+    && (!mustCover || (live.width >= target.width && live.height >= target.height));
 }
 
 export function PaletteWindow({
@@ -628,10 +636,13 @@ export function PaletteWindow({
       try {
         const area = await currentWindowLogicalWorkArea();
         if (disposed) return;
+        const pageRatio = platform === "windows" ? readPalettePageRatio() : undefined;
+        if (pageRatio !== undefined) watchResolution(pageRatio);
         // Cap the shared body, not individual inspector sections. The grip rail sits beside the body,
         // not above it, so the body may use the full work-area height. Measure only after applying
         // the monitor-based cap (never a vh feedback loop).
-        const availableHeight = Math.floor(area.bottom - area.top);
+        const availableHeight = Math.floor(pageRatio !== undefined && area.physicalHeight !== undefined
+          ? area.physicalHeight / pageRatio : area.bottom - area.top);
         if (bodyRef.current) bodyRef.current.style.maxHeight = `${Math.max(0, availableHeight)}px`;
         // Fit the window to the palette's own content in BOTH dimensions. The shell is
         // width/height:max-content (see CSS), so its measured box is the natural content size:
@@ -662,7 +673,7 @@ export function PaletteWindow({
             console.log(`[palette-size] ${toolset.id}: content ${contentWidth}x${contentHeight} -> window ${width}x${height}`);
           }
         }
-        const placementKey = workAreaPlacementKey(area);
+        const placementKey = workAreaPlacementKey(area, pageRatio);
         if (!isDesktopRuntime()) {
           fittedPaletteWidthRef.current = width;
           handledPlacementKey = placementKey;
@@ -671,15 +682,25 @@ export function PaletteWindow({
         const sizeKey = `${width}x${height}`;
         const placedKey = `${sizeKey}:${placementKey}`;
         // A Linux cap depends on the monitor's work area and scale.
-        const key = platform === "linux" ? placedKey : sizeKey;
+        const key = platform === "linux" ? placedKey : pageRatio === undefined ? sizeKey : `${sizeKey}@${pageRatio}`;
         // An exhausted fit stops only for its own placement: a new monitor, scale or work area
         // gets fresh attempts on every platform.
         if (placedKey === failedKey) return;
+        const pageFits = () => pageRatio === undefined || (window.innerWidth >= width && window.innerHeight >= height);
+        const queueIfRatioChanged = () => {
+          if (pageRatio === undefined || readPalettePageRatio() === pageRatio) return false;
+          pending = true;
+          return true;
+        };
         if (verifiedFit?.key === key) {
           const capChanged = platform === "linux"
             && viewportWidth !== verifiedFit.viewportWidth && viewportWidth !== fittedPaletteWidthRef.current;
           // A later native resize can overwrite a verified fit without changing the measured shell.
-          if (!capChanged && paletteClientSizeMatches(await readClientSize(), verifiedFit.target)) return;
+          if (!capChanged) {
+            const live = await readClientSize();
+            if (disposed || queueIfRatioChanged()) return;
+            if (paletteClientSizeMatches(live, verifiedFit.target, pageRatio !== undefined) && pageFits()) return;
+          }
         }
         if (disposed) return;
         verifiedFit = undefined;
@@ -687,10 +708,12 @@ export function PaletteWindow({
 
         let target: ToolsetWindowSize | undefined;
         let live: ToolsetWindowSize | undefined;
+        let nativeFits = false;
         let resizeError: string | undefined;
+        const windowsSizing = pageRatio === undefined ? undefined : { pixelRatio: pageRatio };
         for (let attempt = 0; attempt < PALETTE_FIT_ATTEMPTS; attempt += 1) {
           try {
-            const requested = await fitCurrentPaletteWindow({ width, height }, area);
+            const requested = await fitCurrentPaletteWindow({ width, height }, area, windowsSizing);
             if (!requested) return; // Minimized. A restore or work-area event can try again.
             target = requested;
             resizeError = undefined;
@@ -702,8 +725,9 @@ export function PaletteWindow({
           await new Promise(resolve => window.setTimeout(resolve, PALETTE_FIT_SETTLE_MS));
           if (disposed) return;
           live = await readClientSize();
-          if (disposed) return;
-          if (target && paletteClientSizeMatches(live, target)) {
+          if (disposed || queueIfRatioChanged()) return;
+          nativeFits = target !== undefined && paletteClientSizeMatches(live, target, pageRatio !== undefined);
+          if (target && nativeFits && pageFits()) {
             verifiedFit = { key, target, viewportWidth };
             fittedPaletteWidthRef.current = width;
             handledPlacementKey = placementKey;
@@ -713,7 +737,7 @@ export function PaletteWindow({
         failedKey = placedKey;
         handledPlacementKey = placementKey;
         const targetSize = target ? `${target.width}x${target.height} physical px` : `${width}x${height} CSS px`;
-        const liveSize = live ? `${live.width}x${live.height} physical px` : `${window.innerWidth}x${window.innerHeight} CSS px (webview)`;
+        const liveSize = live && !nativeFits ? `${live.width}x${live.height} physical px` : `${window.innerWidth}x${window.innerHeight} CSS px (webview)`;
         console.error(`[palette-size] ${toolset.id} failed to fit after ${PALETTE_FIT_ATTEMPTS} attempts (target ${targetSize}, live ${liveSize})${resizeError ? `: ${resizeError}` : ""}`);
       } finally {
         sizing = false;
@@ -734,6 +758,22 @@ export function PaletteWindow({
         void applySize().catch(() => undefined);
       });
     };
+    let resolution: MediaQueryList | undefined;
+    let watchedRatio: number | undefined;
+    const watchResolution = (ratio: number) => {
+      if (ratio === watchedRatio) return;
+      resolution?.removeEventListener("change", onResolutionChange);
+      watchedRatio = ratio;
+      resolution = window.matchMedia?.(`(resolution: ${ratio}dppx)`);
+      resolution?.addEventListener("change", onResolutionChange);
+    };
+    const onResolutionChange = () => {
+      const ratio = readPalettePageRatio();
+      if (ratio === watchedRatio) return;
+      watchResolution(ratio);
+      scheduleSize();
+    };
+    if (platform === "windows") watchResolution(readPalettePageRatio());
     void applySize().catch(() => undefined);
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(scheduleSize);
     if (shell) observer?.observe(shell);
@@ -751,6 +791,7 @@ export function PaletteWindow({
     return () => {
       disposed = true;
       observer?.disconnect();
+      resolution?.removeEventListener("change", onResolutionChange);
       stopAreaPoll?.();
       unlisten?.();
       if (sizeAnimationFrameRef.current !== undefined) {
