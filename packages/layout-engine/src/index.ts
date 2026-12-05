@@ -5954,8 +5954,9 @@ function svgFlattenedMarkerFragments(
 
   if (marker.kind === "half-arrow") {
     // Fishhook: a single-sided barb whose inner point sits back along the shaft. Same geometry the
-    // canvas draws (MainWindow's marker renderer) — without this branch it fell through to the bar
-    // fallback below and every fishhook/equilibrium head exported as a perpendicular crossbar.
+    // canvas draws (`reactSvgFlattenedMarker` in `apps/desktop/src/documentWindow/canvas/GraphicGlyph.tsx`) —
+    // without this branch it fell through to the bar fallback below and every fishhook/equilibrium
+    // head exported as a perpendicular crossbar.
     return [elementFragment("path", id, {
       ...attrs,
       d: markerPath([tip, markerPoint(size, -half), markerPoint(size * 0.4, 0)]),
