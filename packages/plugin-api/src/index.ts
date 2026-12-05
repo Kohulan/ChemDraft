@@ -48,6 +48,9 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * 0.1.26 adds optional request-bound document access, tool sessions, chemistry and depiction, and document-change events.
  * 0.1.27 adds optional machine-readable refusal fields, `reason` and `details`, on PluginWorkerErrorPayload,
  * PluginWorkerCapabilityError and PluginRequestError (first reason: `hydrogen_count_unrepresentable`).
+ * 0.1.28 changes no plugin-facing type. It restores the 0.1.26 insert-then-edit contract for an embedder
+ * that omits `onCommitted` and answers `getActiveDocument` with a promise: the host awaits that read once,
+ * right after the write, and pins the command's insertion by the identity it holds there.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -57,7 +60,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * local structure recognition, `^0.1.7` for structure naming, `^0.1.8` for external tools), which this host satisfies and an
  * older one correctly does not.
  */
-export const PluginApiVersion = "0.1.27" as const;
+export const PluginApiVersion = "0.1.28" as const;
 
 export const pluginPermissions = [
   "document.read",

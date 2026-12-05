@@ -49,24 +49,63 @@ async function mount(document: ChemDraftDocument, shortcutPlatform?: "macos" | "
 const current = () => window.__CHEMDRAFT_AGENT__!.snapshot();
 const molecule = () => current().document.pages[0]!.objects.find(o => o.id === target.objectId) as MoleculeObject;
 const badge = () => container.querySelector<SVGGElement>(`[data-invalid-atom-id="${target.atomId}"]`)!;
-describe.each(["macos", "windows"] as const)("problem marker keyboard propagation (%s)", platform => {
-  it("lets only platform undo and redo reach the canvas", async () => {
-    Object.defineProperty(navigator, "platform", { configurable: true, value: platform === "macos" ? "MacIntel" : "Win32" });
-    const received: string[] = [];
-    await act(async () => root.render(createElement("svg", { onKeyDown: event => received.push(event.key) },
-      createElement(AtomProblemMarker, { target, x: 0, y: 0, invoke: () => {} }))));
-    const marker = badge();
-    for (const [key, modifiers] of [["z", platform === "macos" ? { metaKey: true } : { ctrlKey: true }],
-      ["Z", platform === "macos" ? { metaKey: true, shiftKey: true } : { ctrlKey: true, shiftKey: true }],
-      ...(platform === "windows" ? [["y", { ctrlKey: true }]] as const : []),
-      ["z", platform === "macos" ? { ctrlKey: true } : { metaKey: true }],
-      ["z", { ctrlKey: true, metaKey: true }], ["y", { metaKey: true }], ["Y", { ctrlKey: true, shiftKey: true }],
-      ["r", { ctrlKey: true }], ["r", { metaKey: true }], ["F5", {}],
-      ["ArrowLeft", {}], ["Escape", {}]] as const) {
-      marker.dispatchEvent(new KeyboardEvent("keydown", { key, ...modifiers, bubbles: true }));
+describe.each(["macos", "windows", "linux"] as const)("problem marker keyboard propagation (%s)", platform => {
+  it("lets command-key chords reach the window and stops bare keys", async () => {
+    const received: object[] = [];
+    await act(async () => root.render(createElement("svg", { onKeyDown: event => received.push({
+      key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey, altKey: event.altKey
+    }) }, createElement(AtomProblemMarker, { target, x: 0, y: 0, invoke: () => {}, platform }))));
+    const primary = platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+    const allowed = [
+      ["e", primary], [">", { ...primary, shiftKey: true }], ["a", primary], ["z", primary],
+      ["Z", { ...primary, shiftKey: true }], ["x", { ...primary, altKey: true }],
+      ...(platform === "macos" ? [["e", { ...primary, ctrlKey: true }]] as const : [["y", primary]] as const)
+    ] as const;
+    const blocked = [
+      ["e", {}], ["1", {}], ["Delete", {}], ["Backspace", {}], ["ArrowLeft", {}], ["Escape", {}],
+      ["F2", {}], ["F5", {}], ["F5", primary], ["BrowserRefresh", primary], ["e", { altKey: true }],
+      ["r", primary], ["R", { ...primary, shiftKey: true }],
+      ["z", platform === "macos" ? { ctrlKey: true } : { metaKey: true }]
+    ] as const;
+    for (const [key, modifiers] of [...allowed, ...blocked]) {
+      badge().dispatchEvent(new KeyboardEvent("keydown", { key, ...modifiers, bubbles: true }));
     }
-    expect(received).toEqual(["z", "Z", ...(platform === "windows" ? ["y"] : [])]);
+    expect(received).toEqual(allowed.map(([key, modifiers]) => ({
+      key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...modifiers
+    })));
   });
+});
+describe.each(["macos", "windows"] as const)("focused problem marker shortcuts (%s)", platform => {
+  it("a command-key chord on a focused badge runs its shortcut; a bare key does not", async () => {
+    await mount(problemDocument(), platform);
+    const objects = current().document.pages[0]!.objects;
+    const primary = platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+    await act(async () => { badge().focus(); badge().dispatchEvent(new KeyboardEvent("keydown", { key: "a", ...primary, bubbles: true, cancelable: true })); });
+    expect(current().selection.objectIds).toEqual(["problem_molecule"]);
+    // Selecting remounts the badge (MainWindow's chrome layer), which drops its focus; focus the new badge before the bare key.
+    // Known limitation, ledger 1.2.5: "badge remount drops keyboard focus after a selection change".
+    await act(async () => { badge().focus(); badge().dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true })); });
+    expect(current().document.pages[0]!.objects).toEqual(objects);
+    expect(document.activeElement).toBe(badge());
+  });
+});
+it("a pointer press does not leave keyboard focus on the badge", async () => {
+  await mount(problemDocument());
+  const event = new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 169, clientY: 151 });
+  Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true } });
+  await act(async () => badge().dispatchEvent(event));
+  expect(document.activeElement).toBe(container.querySelector(".canvas-region"));
+  expect(document.activeElement).not.toBe(badge());
+});
+it("a standalone badge pointer press preserves existing focus", async () => {
+  await act(async () => root.render(createElement("div", null, createElement("button", null, "Outside"),
+    createElement("svg", null, createElement(AtomProblemMarker, { target, x: 0, y: 0, invoke: () => {} })))));
+  const button = container.querySelector("button")!;
+  button.focus();
+  const event = new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 });
+  Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true } });
+  await act(async () => badge().dispatchEvent(event));
+  expect(document.activeElement).toBe(button);
 });
 describe.each(["macos", "windows"] as const)("reload on a focused problem marker (%s)", platform => {
   // The badge must follow the window's platform override even when host detection disagrees.

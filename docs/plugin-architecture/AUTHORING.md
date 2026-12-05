@@ -141,7 +141,7 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.27`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.28`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -153,6 +153,9 @@ and binary CDX import/export (#316). API 0.1.25 adds optional bracketUsage, repe
 API 0.1.26 adds [request-bound plugin tools](#request-bound-plugin-tools), depiction, and document-change notifications.
 API 0.1.27 adds optional machine-readable [refusal fields](#refusal-reasons-and-details), `reason` and
 `details`, beside a refused call's code and message.
+API 0.1.28 changes nothing a plugin sees. It restores the 0.1.26 contract that a command may edit its
+own insertion when the embedding host omits `onCommitted` and returns the committed document
+asynchronously (see [Embedding hosts: object identity](#embedding-hosts-object-identity-123)).
 API 0.1.20 adds optional `tableStyle.autoColumnMinEm`, the minimum auto column width in em. API 0.1.19 bounds panel reports: strings, collection sizes, aggregate work and UTF-8 JSON
 size are validated before a report is forwarded to the renderer (see [Panel report limits](#panel-report-limits)).
 API 0.1.17 adds optional `MoleculeBond.stereo: "either"` for an E/Z-unspecified double bond.
@@ -174,11 +177,12 @@ API 0.1.7 adds host-owned `context.chemistry.structureToName`; plugins that use 
 use it should declare `^0.1.6`. API 0.1.5 added command-scoped `context.images.requestImage`, 0.1.4 added
 `context.documents.applyPatch`, and 0.1.3 added the host-owned `context.dialogs.promptText`
 capability. API 0.1.9 adds `context.assistant` for request-scoped tools and MCP sessions.
-Existing `^0.1.0` through `^0.1.26` packages remain compatible, each on a host at or above the version
+Existing `^0.1.0` through `^0.1.27` packages remain compatible, each on a host at or above the version
 it declares.
 
 | API version | Additive capability | Permission |
 | --- | --- | --- |
+| 0.1.28 | No plugin-facing change: an embedder that omits `onCommitted` and returns the committed document asynchronously again lets a command edit its own insertion | No new permission |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
 | 0.1.26 | Request lifecycle, pinned document reads and patches, session-local tools, chemistry and depiction, and document-change notifications | Existing permissions, listed below |
 | 0.1.25 | Optional bracketUsage, repeatCount and crossingBondIds (scoped objectId/bondId references); legacy repeatUnit remains supported | No new permission |
@@ -1026,6 +1030,16 @@ The refusal details contain `moleculeId`, `atomId`, `element` (the atom label), 
   including 0 on an abbreviation or a label naming no element. Proposal acceptance can also allow
   a dropped count if the embedding application verifies that the resulting chemistry matches.
   To set a count that would otherwise be dropped, update it after editing the atom or its bonds.
+- In a `batch`, a stated count stays requested until the batch ends. A later operation that writes
+  the molecule's atoms again without `hydrogenCount` on that atom (a move, say), or that changes
+  only bonds, does not withdraw it: the whole batch is refused unless the count is kept or one of
+  the allowances above applies. Stating a count on the atom again replaces the request. The request
+  ends, with no refusal, when a later operation removes the atom or the molecule, or changes what
+  the atom is (its element, typed label, charge, isotope, radical marks or scheme abbreviation)
+  without stating a count.
+- A lone `H`, `D` or `T` atom that states no count is a radical (H•). Stating 0 on such an atom in
+  the write that removes its last bond is refused on both write paths, because the dropped 0 would
+  commit the radical. Omit the count to commit the radical on purpose.
 
 ```ts
 try {
@@ -1068,8 +1082,33 @@ second write to the same object still resolves. For that, the embedder:
 - calls `retainObjectIdentity(before, after)` from `@chemdraft/chem-core` for each object value it
   edits itself instead of through chem-core's patches (only a same-id, same-type value continues an
   object);
-- reports the document each write committed through the request's `onCommitted`, so the write's
-  insertions are granted by the identity of the objects actually inserted.
+- reports the document each write committed through the request's `onCommitted`, called as the
+  write commits, so the write's insertions are granted by the identity of the objects actually
+  inserted. Prefer this: it names the committed state itself, and no later edit can be mistaken for it.
+
+An embedder that omits `onCommitted` gets one fallback, for an ordinary command only (restored in API
+0.1.28). Immediately after `applyDocumentPatch` returns, the host calls `getActiveDocument` once. The
+embedder must supply the document this write committed **when that read is invoked**. It may settle
+the read later, through a promise, but the value must be the state of this commit, captured at the
+call: under each inserted id, the host pins the one object in that snapshot that the write made new,
+by its identity. A provider that waits and then samples whichever document or object is current is
+not sufficient: by then a paste, an undo or another insert may have installed a different object
+under the inserted id, and that object would be taken for the insertion. The document key cannot
+catch this. It names a document, not one state of it, so the host's key checks before and after the
+read tell a tab switch or File > Open apart from this commit, but not this commit from a later edit
+of the same document. An embedder that lets another write replace the committed document before the
+read can capture it needs `onCommitted`. That includes the interval between committing, settling
+`applyDocumentPatch`, and the host resuming after it.
+
+That read grants nothing when the key differs from the command's before or after the read, when the
+command ends or its plugin unregisters while it is pending (the host stops waiting at once and ignores
+a late answer), when the read throws, rejects or returns no document, and when the snapshot holds no
+single new object under an inserted id. The grant is unavailable, nothing more: the write committed,
+`applyPatch` returns its receipt unchanged, and only a later write to that insertion is refused as out
+of scope. A refused or rolled-back commit is different: `applyPatch` rejects and the document is
+unchanged. A synchronous answer is used at once, with no extra wait. The legacy assistant tool path
+uses only a synchronous answer or `onCommitted`, request overrides read their own document and never
+make this read, and a bound request records its insertions itself.
 
 The first copy publishes only if the global property can be defined: it publishes the runtime as a
 fixed, hidden property that cannot be replaced. It exposes only what chem-core already exports: read an object's identity, test one, and

@@ -19,6 +19,7 @@ import { pluginItemsForNativeMenu } from "./plugins/nativePluginMenu";
 import { VIBE_CODE_STARTER_COMMAND_ID } from "./commands/vibeCodeStarter";
 import { nativeStylePresetCommandId } from "./commands";
 import { WINDOW_ACTION_EVENT, windowCommandIds } from "./windowCommands";
+import { readMainWindowSources } from "./testSupport/mainWindowSources";
 
 const EMPTY_CONTEXT: AppMenuContext = {
   rulersVisible: true,
@@ -84,7 +85,7 @@ describe("Linux Window menu", () => {
     expect(click).toMatch(/let command_id = linux_menu_command_id\(command_id\);\s*if \(is_routed_menu_command\(command_id\)/);
     expect(native.split("fn is_routed_menu_command")[1]!.split("\n}\n")[0])
       .toContain('(cfg!(target_os = "linux") && LINUX_WINDOW_COMMAND_IDS.contains(&command_id))');
-    const main = readFileSync(new URL("./MainWindow.tsx", import.meta.url), "utf8");
+    const main = readMainWindowSources();
     expect(main).toContain("for (const command of windowCommands({ isDesktop: isDesktopRuntime(), platform: detectDesktopShortcutPlatform() })) {");
   });
 
@@ -180,7 +181,7 @@ describe("app menu model", () => {
     const click = source.split(".on_menu_event(")[1]?.split(".on_window_event(")[0];
     expect(click).toContain("is_core_routed_dynamic_menu_command(command_id, &current_plugin_menu_items(app))");
     expect(click).toContain("emit_menu_command(app, command_id)");
-    const main = readFileSync("apps/desktop/src/MainWindow.tsx", "utf8");
+    const main = readMainWindowSources();
     expect(main).toContain("for (const commandId of [PLUGIN_MANAGER_COMMAND_ID, PLUGIN_UPDATES_COMMAND_ID]) register(");
     expect(main).not.toContain("plugin.runtime.showUpdates");
   });
