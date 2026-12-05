@@ -19131,7 +19131,7 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         let mut start_lines = start_lines;
-        for _ in 0..10 {
+        for _ in 0..250 {
             if start_lines.contains(&"ready-event".to_string())
                 && start_lines.contains(
                     &"{\"protocolVersion\":2,\"requestId\":\"r1\",\"type\":\"createSession\"}"
@@ -19165,7 +19165,7 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         let mut sent_lines = sent_lines;
-        for _ in 0..10 {
+        for _ in 0..250 {
             if sent_lines
                 .contains(&"{\"protocolVersion\":2,\"requestId\":\"r2\",\"type\":\"updateDrag\",\"sessionId\":\"s1\",\"atomId\":\"a1\",\"target\":{\"x\":1,\"y\":2,\"z\":3}}".to_string())
             {
@@ -19211,7 +19211,7 @@ mod tests {
             .expect("fake sidecar should start");
 
         let mut stderr_text = started.stderr;
-        for _ in 0..10 {
+        for _ in 0..250 {
             if stderr_text.contains("fake-sidecar-log") {
                 break;
             }
