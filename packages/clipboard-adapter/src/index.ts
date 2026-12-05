@@ -946,11 +946,25 @@ export function parseMolfileGraph(molfile: string, { includeZ = false } = {}): P
     : parseV2000Molfile(normalized, includeZ);
 }
 
-function parseMolfileDepth(field: string | undefined, atomNumber: number): number {
+function readMolfileDepth(field: string | undefined): number | undefined {
+  if (!field?.trim() || field === '""') return undefined;
   const z = Number(field);
-  if (field !== undefined && field.trim() !== "" && field !== '""' && Number.isFinite(z)) return z;
+  return Number.isFinite(z) ? z : undefined;
+}
+
+function parseMolfileDepth(field: string | undefined, atomNumber: number): number {
+  const z = readMolfileDepth(field);
+  if (z !== undefined) return z;
   const reason = field === undefined ? "missing" : field.trim() === "" || field === '""' ? "blank" : "nonfinite";
   throw new Error(`3D MOL paste refused: atom ${atomNumber} has ${reason} depth.`);
+}
+
+function v3000DepthField(field: string | undefined, mapField: string | undefined): string | undefined {
+  // In a short row a lone integer after y could be the atom-map number.
+  if (field?.includes("=") || ((mapField === undefined || mapField.includes("=")) && /^[+-]?\d+$/.test(field ?? ""))) {
+    return undefined;
+  }
+  return field;
 }
 
 interface MolfilePasteAtomRow {
@@ -973,7 +987,7 @@ interface MolfilePasteTable {
   format: ClipboardMolfileFormat;
   atoms: MolfilePasteAtomRow[];
   bonds: MolfilePasteBondRow[];
-  unexpectedAtoms?: { z: number }[];
+  unexpectedAtoms?: { z?: number }[];
   groupTypes: string[];
   enhancedStereo: boolean;
   atomLists: boolean;
@@ -1011,14 +1025,16 @@ function readV2000PasteTable(lines: string[]): MolfilePasteTable {
     return {
       number: index + 1,
       element,
-      z: misplacedBondRows[index] ? undefined : Number(depthField),
+      z: misplacedBondRows[index] ? undefined : readMolfileDepth(depthField),
       mapped: nonzeroMolfileField(line.length >= 34 ? line.slice(60, 63) : line.trim().split(/\s+/)[13])
     };
   });
   const bonds = bondLines.map((line, index) => ({ number: index + 1, ...parseV2000BondLine(line) }));
   const groupTypes = records.flatMap(line => {
     const [m, tag, , ...fields] = line.trim().split(/\s+/);
-    return m === "M" && tag === "STY" ? fields.filter((_field, index) => index % 2 === 1) : [];
+    if (m !== "M" || tag !== "STY") return [];
+    const types = fields.filter((_field, index) => index % 2 === 1);
+    return types.length ? types : [""];
   });
   const countsLine = counts && (counts.error === undefined || fallback) ? lines[counts.index] : undefined;
   const source = countsLine ? pasteMolfileHeader("3D") + [countsLine, ...records, "M  END", ""].join("\n") : undefined;
@@ -1043,7 +1059,7 @@ function readV2000PasteTable(lines: string[]): MolfilePasteTable {
     source, atoms, bonds, groupTypes, countMismatch, unreadRecords, format: "molfile-v2000", enhancedStereo: false,
     // A bad counts line can put a depth-bearing atom outside the declared atom rows.
     unexpectedAtoms: unreadRecords ? records.slice(atomCount).filter(isV2000AtomLine)
-      .map(line => ({ z: Number(parseV2000AtomLine(line).depthField) })) : undefined,
+      .map(line => ({ z: readMolfileDepth(parseV2000AtomLine(line).depthField) })) : undefined,
     atomLists: records.some(line => /^M {2}ALS\b/.test(line)),
     stereoWitness(wedgeRow) {
       const planar = wedgeRow !== undefined;
@@ -1117,7 +1133,8 @@ function readV3000PasteTable(lines: string[]): MolfilePasteTable {
       const [id, type] = line.split(/\s+/);
       const fields = line.slice(match?.[0].length ?? 0).trim().split(/\s+/);
       const [x, y, z, map, ...properties] = fields;
-      atoms.push({ number: Number(id), element: (quoted?.type ?? type ?? "").trim(), z: Number(z),
+      atoms.push({ number: Number(id), element: (quoted?.type ?? type ?? "").trim(),
+        z: readMolfileDepth(v3000DepthField(z, map)),
         mapped: nonzeroMolfileField(map) || nonzeroMolfileField(/\bAAMAP\s*=\s*([+-]?\d+)/i.exec(quoted?.rest ?? line)?.[1]) });
       if (!match || (!quoted && type?.startsWith('"')) || !/^\d+$/.test(id ?? "") ||
         ![x, y].every(field => field !== undefined && field !== "" && Number.isFinite(Number(field))) ||
@@ -1142,6 +1159,7 @@ function readV3000PasteTable(lines: string[]): MolfilePasteTable {
   const countMismatch = !counts ||
     Number(counts?.[1]) !== atoms.length || Number(counts?.[2]) !== bonds.length || Number(counts?.[3]) !== groupTypes.length;
   unreadRecords ||= countMismatch || !sections.has("ATOM") || section !== undefined || body.at(-1) !== "END CTAB";
+  if (!groupTypes.length && (sections.has("SGROUP") || Number(counts?.[3]) > 0)) groupTypes.push("");
   return {
     source, atoms, bonds, groupTypes, countMismatch, unreadRecords, atomLists: false, format: "molfile-v3000",
     enhancedStereo: body.some(line => /^MDLV30\/STER(?:EL|AC)/.test(line)),
@@ -1732,9 +1750,7 @@ function parseV3000Molfile(molfile: string, includeZ: boolean): ParsedMolfileGra
       const fields = line.split(/\s+/);
       const index = Number(fields[0]);
       let element = fields[1] ?? "C";
-      let xField = fields[2];
-      let yField = fields[3];
-      let depthField = fields[4];
+      let coordinateFields = fields.slice(2);
       // Only a quoted atom type is read differently from base; the properties are then read from
       // the rest of the line, so text inside the quotes is never taken for CHG=, MASS= and so on.
       let properties = line;
@@ -1747,18 +1763,17 @@ function parseV3000Molfile(molfile: string, includeZ: boolean): ParsedMolfileGra
         } else {
           const rest = quoted.rest.split(/\s+/).filter((field) => field !== "");
           element = quoted.type;
-          xField = rest[0];
-          yField = rest[1];
-          depthField = rest[2];
+          coordinateFields = rest;
           properties = quoted.rest;
         }
       }
       // Trimmed for matching and storing alike; a blank type is skipped, as base skipped it.
       element = element.trim();
+      const [xField, yField, depthField, mapField] = coordinateFields;
       const x = Number(xField);
       const y = Number(yField);
       const z = includeZ && Number.isInteger(index) && unreadable === undefined
-        ? parseMolfileDepth(depthField, index) : undefined;
+        ? parseMolfileDepth(v3000DepthField(depthField, mapField), index) : undefined;
       if (unreadable === undefined && element === "") unreadable = "its atom type is blank";
       // A quoted type that opens a query list ("NOT [C,N") but never closes it is unreadable, as
       // base (which split it on whitespace) found it; it must not be stored as a literal element.

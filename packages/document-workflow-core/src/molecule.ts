@@ -505,7 +505,7 @@ export function stereoPerceptionMolfile(molecule: MoleculeObject, warnings?: str
   }).contents;
 }
 
-/** A one-unit spread in the last written V2000 decimal still counts as planar. */
+/** Allow one V2000 coordinate unit, with slack only for rounding in the subtraction. */
 export function molfileHasDepth(atoms: readonly { z?: number }[]): boolean {
   let minZ = Infinity;
   let maxZ = -Infinity;
@@ -514,7 +514,10 @@ export function molfileHasDepth(atoms: readonly { z?: number }[]): boolean {
     minZ = Math.min(minZ, z);
     maxZ = Math.max(maxZ, z);
   }
-  return Math.round((maxZ - minZ) * 10000) > 1;
+  if (minZ === Infinity) return false;
+  const spread = maxZ - minZ;
+  const rounding = Number.EPSILON * Math.max(Math.abs(minZ), Math.abs(maxZ), 0.0001);
+  return spread > 0.0001 + rounding;
 }
 
 export function scaleParsedMolfileAtoms(

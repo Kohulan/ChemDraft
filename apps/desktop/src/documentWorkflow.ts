@@ -5807,7 +5807,6 @@ const molPaste3dPrefix = "3D MOL paste refused: ";
 const molPaste3dHeader = molPaste3dPrefix + "the block's header could not be read.";
 const molPaste3dMaps = molPaste3dPrefix + "the source contains atom map numbers.";
 const molPaste3dEnhanced = molPaste3dPrefix + "the source contains enhanced or relative stereochemistry.";
-const molPaste3dGroups = molPaste3dPrefix + "the source contains a substance group that changes the graph.";
 const molPaste3dQueries = molPaste3dPrefix + "the source contains query atoms, query bonds or atom lists.";
 const molPaste3dUnknown = molPaste3dPrefix + "the source has an indeterminate bond order.";
 const molPaste3dSkipped = molPaste3dPrefix + "the source contains a record the MOL reader skipped.";
@@ -5840,13 +5839,16 @@ function getMolPasteEngine(): MolPasteEngine {
   throw new Error(failed ? molPaste3dLoadFailed : molPaste3dWaiting);
 }
 
-const graphChangingMolfileGroup = (type: string) => !["DAT", "GEN", "SUP"].includes(type);
+function refuseMolPasteSubstanceGroup(type: string | undefined): never {
+  const label = type && /^[A-Z]{3}$/.test(type) ? `the ${type} S-group` : "the S-group";
+  throw new Error(molPaste3dPrefix + `${label} cannot be kept in the drawing.`);
+}
 
 function checkMolPasteSourceRecords(table: MolPasteTable): void {
   if (!table.source) throw new Error(molPaste3dHeader);
   if (table.atoms.some(atom => atom.mapped) || molfileAtomMapNumbers(table.source).length) throw new Error(molPaste3dMaps);
   if (table.enhancedStereo) throw new Error(molPaste3dEnhanced);
-  if (table.groupTypes.some(graphChangingMolfileGroup)) throw new Error(molPaste3dGroups);
+  if (table.groupTypes.length) refuseMolPasteSubstanceGroup(table.groupTypes[0]);
   if (table.atomLists || table.atoms.some(atom => /^(?:A|Q|L|(?:NOT\s*)?\[.*)$/i.test(atom.element)) ||
     table.bonds.some(bond => bond.orderCode >= 5 && bond.orderCode <= 8)) throw new Error(molPaste3dQueries);
   if (table.bonds.some(bond => Number.isInteger(bond.orderCode) && ![1, 2, 3, 4, 9].includes(bond.orderCode))) {
@@ -5873,7 +5875,7 @@ function checkMolPasteSourceJson(json: RdkitJson, adapter: MolPasteRdkit): void 
   }) | undefined;
   if (!graph || json.molecules.length !== 1) throw new Error(molPaste3dUnverifiable);
   if (graph.stereoGroups?.some(group => group.type !== "abs")) throw new Error(molPaste3dEnhanced);
-  if (graph.substanceGroups?.some(group => graphChangingMolfileGroup(group.properties?.TYPE ?? ""))) throw new Error(molPaste3dGroups);
+  if (graph.substanceGroups?.length) refuseMolPasteSubstanceGroup(graph.substanceGroups[0]?.properties?.TYPE);
   if (graph.extensions?.some(extension => {
     if (extension == null) throw new TypeError("Invalid RDKit extension");
     return typeof extension === "object" && "name" in extension && extension.name === "rdkitQueries";
@@ -5921,6 +5923,12 @@ function molPasteGraphBonds(graph: ParsedMolfileGraph) {
   return bonds;
 }
 
+function molPasteAromaticBonds(source: RdkitJson["molecules"][number]): Set<number> {
+  const representation = (source.extensions as { name: string; aromaticBonds?: number[] }[] | undefined)
+    ?.find(extension => extension.name === "rdkitRepresentation");
+  return new Set(representation?.aromaticBonds);
+}
+
 function matchMolPasteGraph(graph: ParsedMolfileGraph, json: RdkitJson, adapter: MolPasteRdkit) {
   const source = json.molecules[0]!;
   const defaults = json.defaults?.atom;
@@ -5936,8 +5944,8 @@ function matchMolPasteGraph(graph: ParsedMolfileGraph, json: RdkitJson, adapter:
         (atom.markRadicals ?? 0) !== (engine.nRad ?? defaults?.nRad ?? 0);
     })) throw new Error(molPaste3dMismatch);
   const bonds = molPasteGraphBonds(graph);
-  const aromatic = new Set((source.extensions as { aromaticBonds?: number[] }[] | undefined)
-    ?.flatMap(extension => extension.aromaticBonds ?? []));
+  const aromatic = molPasteAromaticBonds(source);
+  const aromaticOrders = source.atoms.map(() => ({ engine: 0, explicit: 0, unspecified: 0 }));
   const seen = new Set<string>();
   source.bonds.forEach((bond, index) => {
     const key = molPasteBondKey(...bond.atoms);
@@ -5945,31 +5953,131 @@ function matchMolPasteGraph(graph: ParsedMolfileGraph, json: RdkitJson, adapter:
     if (!found || seen.has(key)) throw new Error(molPaste3dMismatch);
     seen.add(key);
     const order = molPasteBondOrder(found.bond);
-    if (order !== (bond.bo ?? json.defaults?.bond?.bo ?? 1) && !(order === 1.5 && aromatic.has(index))) {
+    const engineOrder = bond.bo ?? json.defaults?.bond?.bo ?? 1;
+    if (aromatic.has(index) && [1, 1.5, 2].includes(order)) {
+      for (const atom of bond.atoms) {
+        const orders = aromaticOrders[atom]!;
+        orders.engine += engineOrder;
+        if (order === 1.5) orders.unspecified++;
+        else orders.explicit += order;
+      }
+    } else if (order !== engineOrder || order === 1.5) {
       throw new Error(molPaste3dMismatch);
     }
   });
+  // RDKit may pick a different Kekulé form. Check each atom's aromatic bond-order sum.
+  // A CTAB type-4 bond leaves its Kekulé order open to either single or double.
+  if (aromaticOrders.some(({ engine, explicit, unspecified }) =>
+    engine < explicit + unspecified || engine > explicit + 2 * unspecified)) throw new Error(molPaste3dMismatch);
   return bonds;
+}
+
+function verifyMolPasteAxialStereo(rdkit: RdkitMinimalModule, json: RdkitJson): void {
+  const source = json.molecules[0]!;
+  if (source.bonds.some(bond => String(bond.stereo).startsWith("atrop_"))) {
+    throw new Error(molPaste3dPrefix + "atropisomeric (axial) stereo cannot be drawn.");
+  }
+  const aromatic = molPasteAromaticBonds(source);
+  const neighbors = source.atoms.map<number[]>(() => []);
+  const doubles = source.atoms.map<number[]>(() => []);
+  for (const [index, bond] of source.bonds.entries()) {
+    const [a, b] = bond.atoms;
+    neighbors[a]!.push(b);
+    neighbors[b]!.push(a);
+    if (!aromatic.has(index) && (bond.bo ?? json.defaults?.bond?.bo ?? 1) === 2) {
+      doubles[a]!.push(b);
+      doubles[b]!.push(a);
+    }
+  }
+  for (const [start, attached] of doubles.entries()) {
+    if (attached.length !== 1) continue;
+    let previous = start;
+    let end = attached[0]!;
+    let length = 1;
+    while (doubles[end]!.length === 2 && neighbors[end]!.length === 2) {
+      const next = doubles[end]!.find(atom => atom !== previous)!;
+      previous = end;
+      end = next;
+      length++;
+    }
+    if (length < 2 || doubles[end]!.length !== 1 || start > end) continue;
+    const kind = length % 2 !== 0 ? "cumulene cis/trans stereo"
+      : length === 2 ? "allene (axial) stereo" : "cumulene (axial) stereo";
+    const refusal = molPaste3dPrefix + `${kind} cannot be verified in a flat drawing.`;
+    if (hasDistinctMolPasteAxisLigands(rdkit, json, start, attached[0]!, neighbors[start]!, refusal) &&
+      hasDistinctMolPasteAxisLigands(rdkit, json, end, previous, neighbors[end]!, refusal)) throw new Error(refusal);
+  }
+}
+
+function hasDistinctMolPasteAxisLigands(rdkit: RdkitMinimalModule, json: RdkitJson, end: number,
+  axisNeighbor: number, neighbors: readonly number[], refusal: string): boolean {
+  const source = json.molecules[0]!;
+  const defaults = json.defaults?.atom;
+  const ligands = neighbors.filter(index => index !== axisNeighbor);
+  const center = source.atoms[end]!;
+  const hydrogens = center.impHs ?? defaults?.impHs ?? 0;
+  // An imine-like end can have a lone pair and one ligand, as in a ketenimine.
+  if (ligands.length === 1 && hydrogens === 0 && (center.z ?? defaults?.z ?? 6) === 7 &&
+    (center.chg ?? defaults?.chg ?? 0) <= 0) return true;
+  if (!ligands.length || ligands.length + hydrogens !== 2) return false;
+  const a = ligands[0]!;
+  const atomIdentity = (index: number) => {
+    const atom = source.atoms[index]!;
+    return [atom.z ?? defaults?.z ?? 6, atom.isotope ?? defaults?.isotope ?? 0,
+      atom.chg ?? defaults?.chg ?? 0, atom.nRad ?? defaults?.nRad ?? 0].join(",");
+  };
+  if (hydrogens === 1) return atomIdentity(a) !== "1,0,0,0";
+  const b = ligands[1]!;
+  if (atomIdentity(a) !== atomIdentity(b)) return true;
+
+  // Mark the end and one ligand at a time in a disposable RDKit graph. Equal canonical
+  // identities establish symmetry at this end, including when the ligands are ring paths.
+  const usedIsotopes = new Set(source.atoms.map(atom => atom.isotope ?? defaults?.isotope ?? 0));
+  let endMarker = 1000;
+  while (usedIsotopes.has(endMarker)) endMarker++;
+  let ligandMarker = endMarker + 1;
+  while (usedIsotopes.has(ligandMarker)) ligandMarker++;
+  if (ligandMarker > 65535) throw new Error(refusal);
+  const markedIdentity = (ligand: number) => {
+    const atoms = source.atoms.map((atom, index) => index === end ? { ...atom, isotope: endMarker }
+      : index === ligand ? { ...atom, isotope: ligandMarker } : atom);
+    const { bonds, extensions } = source;
+    const probeGraph = JSON.stringify({ ...json, molecules: [{ atoms, bonds, extensions }] });
+    return withMolPasteRead(rdkit, probeGraph, refusal, probe => {
+      const smiles = probe.get_smiles?.();
+      if (!smiles) throw new Error(refusal);
+      return smiles;
+    });
+  };
+  return markedIdentity(a) !== markedIdentity(b);
 }
 
 function verifyMolPasteWedges(rdkit: RdkitMinimalModule, table: MolPasteTable): void {
   const hashCode = table.format === "molfile-v3000" ? 3 : 6;
   const wedges = table.bonds.flatMap((bond, row) => bond.stereoCode === 1 || bond.stereoCode === hashCode ? [row] : []);
   if (!wedges.length) return;
-  const depth = withMolPasteRead(rdkit, table.stereoWitness(), molPaste3dUnverifiable, stereoGraph);
+  const { depth, potential } = withMolPasteRead(rdkit, table.stereoWitness(), molPaste3dUnverifiable, mol => {
+    const stereo = (mol as RdkitJsMol & { get_stereo_tags?(): string }).get_stereo_tags?.();
+    if (!stereo) throw new Error(molPaste3dUnverifiable);
+    const { CIP_atoms } = JSON.parse(stereo) as { CIP_atoms: [number, string][] };
+    return { depth: stereoGraph(mol), potential: new Set(CIP_atoms.map(([index]) => index)) };
+  });
   const indices = new Map(table.atoms.map((atom, index) => [atom.number, index]));
   for (const row of wedges) {
     const atomNumber = table.bonds[row]!.fromIndex;
     const index = indices.get(atomNumber)!;
-    const conflict = molPaste3dPrefix + `the wedge and depth disagree at atom ${atomNumber}.`;
-    const witness = withMolPasteRead(rdkit, table.stereoWitness(row), conflict, stereoGraph);
+    const unverified = molPaste3dPrefix + `the wedge or depth does not establish stereo at atom ${atomNumber}.`;
+    const witness = withMolPasteRead(rdkit, table.stereoWitness(row), unverified, stereoGraph);
     const depthNeighbors = stereoNeighbors(depth, index);
     const witnessNeighbors = stereoNeighbors(witness, index);
     const sign = parity(depth, index, depthNeighbors);
-    if (!sign || sign !== parity(witness, index, witnessNeighbors) ||
+    const witnessSign = parity(witness, index, witnessNeighbors);
+    if (!sign && !witnessSign && !potential.has(index)) continue;
+    if (!sign || !witnessSign ||
       [...depthNeighbors].sort((a, b) => a - b).join(",") !== [...witnessNeighbors].sort((a, b) => a - b).join(",")) {
-      throw new Error(conflict);
+      throw new Error(unverified);
     }
+    if (sign !== witnessSign) throw new Error(molPaste3dPrefix + `the wedge and depth disagree at atom ${atomNumber}.`);
   }
 }
 
@@ -5987,6 +6095,7 @@ function createVerified3dMolPaste(document: ChemDraftDocument, point: PagePoint,
     const json = readRdkitGraph(mol);
     checkMolPasteSourceJson(json, adapter);
     const sourceBonds = matchMolPasteGraph(graph, json, adapter);
+    verifyMolPasteAxialStereo(rdkit, json);
     if (unverifiableStereoReason(rdkit, source)) throw new Error(molPaste3dUnverifiable);
     return { json, identity: molPasteIdentity(mol, json, adapter), sourceBonds };
   });
@@ -6032,7 +6141,7 @@ function createClipboardMolfileMolecule(document: ChemDraftDocument, point: Page
   if (depth) checkMolPasteSourceRecords(table);
   let graph: ParsedMolfileGraph;
   try {
-    graph = parseMolfileGraph(text, { includeZ: true });
+    graph = parseMolfileGraph(text, { includeZ: depth });
   } catch (error) {
     if (!depth || (error instanceof Error && error.message.startsWith(molPaste3dPrefix))) throw error;
     throw new Error(table.unreadRecords ? molPaste3dSkipped : molPaste3dUnverifiable);
