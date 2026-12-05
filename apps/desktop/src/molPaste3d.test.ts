@@ -343,6 +343,44 @@ describe("with RDKit available", () => {
     refuse(block, `3D MOL paste refused: ${status}`, document);
   });
 
+  const hapto3dAtoms: AtomRow[] = [
+    [0, 0, 0.5, "Fe"], [1, 1, 0, "C"], [1.299, 0.75, -0.4, "C"], [0.6, 0.6, 0.2, "*"]
+  ];
+  const hapto3d = v3000Block("Hapto 3D", hapto3dAtoms, [[2, 3, 1, 0], [1, 4, 1, 0]]);
+  const hapto2d = v3000Block("Hapto 2D", hapto3dAtoms.map(([x, y, , element]) => [x, y, 0, element]), [[2, 3, 1, 0], [1, 4, 1, 0]]);
+
+  it.each([
+    ["inline Endpts=/ATTACH=", "M  V30 2 1 1 4 Endpts=(2 2 3) ATTACH=ALL", "Endpts=(2 2 3)"],
+    ["wrapped ENDPTS=/ATTACH=", "M  V30 2 1 1 4-\nM  V30  ENDPTS=(2 2 3) ATTACH=ALL", "ENDPTS=(2 2 3)"]
+  ])("refuses 3D V3000 %s with the parser's bond-naming message", (_name, bondRecord, endpointsText) => {
+    const block3d = hapto3d.replace("M  V30 2 1 1 4", bondRecord);
+    const block2d = hapto2d.replace("M  V30 2 1 1 4", bondRecord);
+    const expected = "ChemDraft detected a MOL structure on the clipboard, but could not parse it: " +
+      `V3000 bond 2 is a bond with several end points ("${endpointsText}"), which ChemDraft cannot represent.`;
+    const document = paste(depth).document;
+    expect(document.selection.objectIds).toHaveLength(1);
+    const result = paste(block3d, document);
+    expect(result.status).toContain("V3000 bond 2 is a bond with several end points");
+    expect(result.status).toBe(expected);
+    expect(result.status).toBe(paste(block2d, document).status);
+    expect(result.warnings).toContainEqual(expect.objectContaining({
+      code: "clipboard.molfile_parse_failed", message: expected
+    }));
+    // MainWindow records an undo entry only for a changed document.
+    expect(result.document).toBe(document);
+    expect(result.document.selection).toBe(document.selection);
+    expect(result.selectedObjectId).toBeUndefined();
+  });
+
+  it("still refuses a 3D V3000 file with a genuinely skipped record using the generic skipped message", () => {
+    const document = paste(depth).document;
+    expect(document.selection.objectIds).toHaveLength(1);
+    const skippedBond = hapto3d.replace("M  V30 2 1 1 4", 'M  V30 2 1 "1"2 99');
+    const skippedAtom = hapto3d.replace("3 C 1.299 0.75 -0.4 0", "3 C bad 0.75 -0.4 0");
+    refuse(skippedBond, "3D MOL paste refused: the source contains a record the MOL reader skipped.", document);
+    refuse(skippedAtom, "3D MOL paste refused: the source contains a record the MOL reader skipped.", document);
+  });
+
   it("refuses a final read-back with the opposite handedness", () => {
     const document = paste(depth).document;
     const original = rdkit.get_mol.bind(rdkit);
