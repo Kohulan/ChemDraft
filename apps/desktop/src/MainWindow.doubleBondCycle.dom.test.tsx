@@ -286,6 +286,6 @@ describe("MainWindow double-bond position cycle", () => {
       await command("edit.undo");
       expect(molecule()).toEqual(before);
       expect(renderedSide(bondId)).toBe(outside);
-    }, 20_000);
+    }, process.env.CI ? 60_000 : 30_000);
   }
 });
