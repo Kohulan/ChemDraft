@@ -132,8 +132,8 @@ describe("MOL paste of quoted V3000 fields, round 3 (C-00 C5)", () => {
   });
 });
 
-// Round 4: the round-2 tokenizer, atom-list and ENDPTS scope is rolled back to base 744d045f4.
-// Each "as base" expectation below was checked by running this file against base.
+// Round 4 keeps the round-2 tokenizer and atom-list scope rolled back to base 744d045f4.
+// The two ENDPTS tests below now require refusal of the molfile.
 const ethanolAtoms = ["1 C 0 0 0 0", "2 C 1.299 0.75 0 0", "3 O 2.5981 0 0 0"];
 const haptoAtoms = ["1 Fe 0 0 0 0", "2 C 1 1 0 0", "3 C 1.299 0.75 0 0", "4 * 0.6 0.6 0 0"];
 
@@ -167,21 +167,14 @@ describe("MOL paste of quoted fields and base equivalence, round 4 (C-00 C5)", (
       "V3000 bond 2 refers to atom 10, but atom 10's line could not be read: its atom type is blank.");
   });
 
-  it("pastes a lowercase Endpts= bond as base does", () => {
-    const { result } = paste(v3000(haptoAtoms, ["1 1 2 3", "2 1 1 4 Endpts=(2 2 3) ATTACH=ALL"]));
-    expect(result.status).toBe("Pasted editable MOL V3000 structure");
-    const [molecule] = molecules(result);
-    expect(molecule!.atoms.map((atom) => atom.element)).toEqual(["Fe", "C", "C", "*"]);
-    expect(elementBonds(molecule!)).toEqual([["C", "C", "single"], ["Fe", "*", "single"]]);
+  it("refuses a pasted lowercase Endpts= bond", () => {
+    expectRefused(v3000(haptoAtoms, ["1 1 2 3", "2 1 1 4 Endpts=(2 2 3) ATTACH=ALL"]),
+      'V3000 bond 2 is a bond with several end points ("Endpts=(2 2 3)"), which ChemDraft cannot represent.');
   });
 
-  it("pastes a continued ENDPTS bond line as base does: the joined bond is skipped and reported", () => {
-    const { result } = paste(v3000(haptoAtoms, ["1 1 2 3", "2 1 1 4-", " ENDPTS=(2 2 3) ATTACH=ALL"]));
-    expect(result.status).toBe(
-      "Pasted editable MOL V3000 structure; Skipped unsupported V3000 bond line: 2 1 1 4ENDPTS=(2 2 3) ATTACH=ALL"
-    );
-    const [molecule] = molecules(result);
-    expect(elementBonds(molecule!)).toEqual([["C", "C", "single"]]);
+  it("refuses a pasted continued ENDPTS bond line", () => {
+    expectRefused(v3000(haptoAtoms, ["1 1 2 3", "2 1 1 4-", " ENDPTS=(2 2 3) ATTACH=ALL"]),
+      'V3000 bond 2 is a bond with several end points ("ENDPTS=(2 2 3)"), which ChemDraft cannot represent.');
   });
 
   it("pastes the 100-atom V2000 bond '   100  1  0  0  0  0' as base does", () => {
