@@ -20,7 +20,9 @@ The decision is to pin initializer text and check bindings without pinning the e
 `MainWindow.tsx` blob for each step. From S1-10 onward, each step uses the previous step's output
 as its base, so a per-step blob pin cannot work. In the file containing the initializer, `memo`
 and `lazy` must resolve to the corresponding named value import from `react`, and `WeakMap`
-must resolve to the global. QP-08 freezes other edits to `MainWindow.tsx` until the refactor is done.
+must resolve to the global. QP-08 still holds for pull requests from outside the plan: those that
+edit `MainWindow.tsx` wait until the refactor (stages 1 to 5) is done, then rebase once, and the
+owner may name exceptions. The remaining 1.2.4 fixes edit `MainWindow.tsx` in place.
 
 On either side, direct `eval` calls, JSX pragma comments, writes to collection names or members of
 the named global objects, collection-named enum or namespace members, unapproved references to the

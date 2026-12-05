@@ -10,10 +10,13 @@ in progress rather than a changelog.
 
 ## ChemDraft 1.2.4 (branch `release/1.2.4`)
 
-1.2.4 is a maintenance release: bug fixes from the 1.2.3 reports, and one structural job, taking
-`apps/desktop/src/MainWindow.tsx` apart by ownership. The file is about 36,000 lines, and the
-`MainWindow()` component alone is about 23,000. The aim is that adding a gesture or changing how a
-document is saved needs fewer unrelated things understood. A smaller line count is not the aim.
+1.2.4 is a maintenance release: bug fixes from the 1.2.3 reports, and the first part of one
+structural job, taking `apps/desktop/src/MainWindow.tsx` apart by ownership. Stages 0 and 1 are
+the 1.2.4 part and have landed. By the owner's decision of 2026-12-05, stages 2 to 5 move to 1.2.5
+so 1.2.4 can ship sooner. Do not start stages 2 to 5 on `release/1.2.4`. The file is about 25,000
+lines, and the `MainWindow()` component alone is about 23,000. The aim is that adding a gesture or
+changing how a document is saved needs fewer unrelated things understood. A smaller line count is
+not the aim.
 
 Work for 1.2.4 lands on `release/1.2.4` by pull request. Stage 0 landed on `main` first; this branch
 then took all of `main` in one merge, and it merges back into `main` once, at release. Linux beta
@@ -41,34 +44,35 @@ work and the Office editing branch (`wip/office-editing`) follow their own sched
 
 ### Stages
 
-| Stage | In 1.2.4 | Where the code goes | Left for a later release |
-|---|---|---|---|
-| 0 | The build stamp declaration gets its own file. | `apps/desktop/src/buildStamp.ts` | A stamp derived at build time |
-| 1 | The top-level code of `MainWindow.tsx` (everything outside `MainWindow()` except a short stay list) moves out, leaf first, by a generator whose every step a verifier checks. | `apps/desktop/src/documentWindow/`; the tools in `scripts/split/` | Pruning imports, deleting dead code, re-pointing test imports |
-| 2 | The gesture slots report to one trait table and registry, and the hand-kept session lists are derived from it. One handler family moves as a pilot: arrow edit. | `apps/desktop/src/interaction/sessions/` | Every other gesture family |
-| 3 | One recorder for undo entries, one primitive for writing into a tab that is not showing, and a test that nothing bypasses the commit path. | `apps/desktop/src/documentHistoryBudget.ts`, `apps/desktop/src/workspace/` | Extracting the save, session and file hooks |
-| 4 | The self-contained blocks of `coreCommandBindings` move out as register functions called in their original order. | `apps/desktop/src/commands/bindings/` | App and tab commands, arrange, quick actions, nudge, keyboard dispatch |
-| 5 | The picture half of file drop moves out; opening documents stays in `MainWindow.tsx`. | `apps/desktop/src/imageDrop/` | The document-open half |
+| Stage | Release | Scope | Where the code goes | Left for a later release |
+|---|---|---|---|---|
+| 0 | 1.2.4 | The build stamp declaration gets its own file. | `apps/desktop/src/buildStamp.ts` | A stamp derived at build time |
+| 1 | 1.2.4 | The top-level code of `MainWindow.tsx` (everything outside `MainWindow()` except a short stay list) moves out, leaf first, by a generator whose every step a verifier checks. | `apps/desktop/src/documentWindow/`; the tools in `scripts/split/` | Pruning imports, deleting dead code, re-pointing test imports |
+| 2 | 1.2.5 | The gesture slots report to one trait table and registry, and the hand-kept session lists are derived from it. One handler family moves as a pilot: arrow edit. | `apps/desktop/src/interaction/sessions/` | Every other gesture family |
+| 3 | 1.2.5 | One recorder for undo entries, one primitive for writing into a tab that is not showing, and a test that nothing bypasses the commit path. | `apps/desktop/src/documentHistoryBudget.ts`, `apps/desktop/src/workspace/` | Extracting the save, session and file hooks |
+| 4 | 1.2.5 | The self-contained blocks of `coreCommandBindings` move out as register functions called in their original order. | `apps/desktop/src/commands/bindings/` | App and tab commands, arrange, quick actions, nudge, keyboard dispatch |
+| 5 | 1.2.5 | The picture half of file drop moves out; opening documents stays in `MainWindow.tsx`. | `apps/desktop/src/imageDrop/` | The document-open half |
 
-Order: stage 0, the catch-up merge, the independent fixes and #528, then the characterization
-baseline and checkpoint 0. Stage 1 follows, with a hands-on pass on macOS and Windows and
-checkpoint 1. Next come the stage 3 recorder, stage 2, the rest of stage 3, the second hands-on pass
-and checkpoint 2, then stage 5, stage 4 and checkpoint 3. Stages 2 to 5 keep the scope in the table.
-Write their detailed work packages after stage 1 lands and passes its hands-on check, using the code
-where it now lives. At checkpoint 3 the integrator has a checked tree for reassessing the ledger.
+For 1.2.4, make the remaining fixes in today's code, then change the version and run the release
+gate before shipping.
+
+In 1.2.5, the order is the stage 3 recorder, stage 2, the rest of stage 3, the second hands-on
+pass and checkpoint 2, then stage 5, stage 4 and checkpoint 3. Stages 2 to 5 keep the scope in the
+table. Their work packages exist in short form, written against an earlier tree. Rewrite them
+against the tree that 1.2.4 ships. At checkpoint 3 the integrator has a checked tree for
+reassessing the ledger.
 After the reassessment, land #527 first in the fix phase, then the other remaining fixes in the
-code's new home. Before the refactor, land only prerequisites such as #528 and ready independent
-fixes that touch no moved code. During stages 2 to 5, run only the named independent fixes whose
-changes touch neither moved code nor behavior recorded by the baseline. The checkpoints certify the
-combined tree at each stage. There is one release, after all approved work and the release gate.
+code's new home. During stages 2 to 5, run only the named independent fixes whose changes touch
+neither moved code nor behavior recorded by the baseline. The checkpoints certify the combined
+tree at each stage.
 
 ### What the moves must not change
 
 Switching tabs during a preview, Undo during a drag, a plugin write during an edit, Save during a
 preview, and a late pointer-up after a cancel. Stage 1 moves only code outside `MainWindow()`, so
-the handlers behind these stay where they are until stages 2, 3 and 5, and tests pin each behavior
-before its handler moves. Each is checked by hand on macOS and Windows together with focus,
-shortcuts and file handling (`docs/manual-stress-checklist.md`).
+the handlers behind these stay where they are until stages 2, 3 and 5 in 1.2.5, and tests pin each
+behavior before its handler moves. Each is checked by hand on macOS and Windows together with
+focus, shortcuts and file handling (`docs/manual-stress-checklist.md`).
 
 # ChemDraft Assistant plugin (active, branches claude/assistant-*)
 
