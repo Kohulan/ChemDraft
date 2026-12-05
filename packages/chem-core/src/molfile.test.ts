@@ -232,6 +232,39 @@ describe("moleculeToMolfileV3000 — radicals and charges", () => {
 });
 
 describe("dative (dashed) bonds", () => {
+  const amineAlane = molecule(
+    [
+      { id: "al", element: "AlH3", x: 0, y: 0, labelLiteral: true },
+      { id: "n", element: "N", x: 1.5, y: 0 },
+      { id: "c", element: "C", x: 3, y: 0 }
+    ],
+    [{ id: "aln", from: "al", to: "n", style: "dashed" }, { id: "nc", from: "n", to: "c" }]
+  );
+  amineAlane.atoms[1]!.hydrogenCount = 2;
+  const spellAlane = {
+    kekuleBondOrders: new Map(),
+    spellLabel: (label: string) => label === "AlH3" ? { element: "Al", hydrogens: 3 } : undefined
+  };
+
+  it("writes N as the V3000 donor to spelled AlH3 and sets both atom valences accordingly", () => {
+    const { contents, warnings } = moleculeToMolfileV3000(amineAlane, spellAlane);
+    expect(contents).toContain("M  V30 1 9 2 1\n");
+    expect(contents).toContain("M  V30 1 Al 0 0 0 0 VAL=4\n");
+    expect(contents).toContain("M  V30 2 N 1.5 0 0 0 VAL=3\n");
+    expect(parseMolfileGraph(contents).atoms.map(atom => atom.hydrogenCount)).toEqual([3, 2, undefined]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("writes the spelled AlH3 coordination bond as a V2000 single bond in drawn order and warns", () => {
+    const { contents, warnings } = moleculeToMolfileV2000(amineAlane, spellAlane);
+    const lines = contents.split("\n");
+    expect(lines[7]).toBe("  1  2  1  0  0  0  0");
+    expect(lines.slice(4, 6).map(line => line.slice(48, 51))).toEqual(["  4", "  4"]);
+    expect(warnings).toEqual([
+      "V2000 has no coordination bond type: 1 dative (dashed) bond written as plain single. Export V3000 to preserve it."
+    ]);
+  });
+
   it.each([false, true])("writes the donor before the metal regardless of drawn direction (reversed: %s)", (reversed) => {
     const amine = molecule(
       [

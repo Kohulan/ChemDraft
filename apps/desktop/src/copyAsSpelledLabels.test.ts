@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { ChemDraftDocument, MoleculeAtom, MoleculeObject } from "@chemdraft/chem-core";
 import { inspectClipboardPayload, parseMolfileGraph } from "@chemdraft/clipboard-adapter";
-import { atomDrawnHydrogenCount } from "@chemdraft/layout-engine";
+import { atomDrawnHydrogenCount, nativeAtomLabelReading, nativeElementWithChargeLabel } from "@chemdraft/layout-engine";
 import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
@@ -11,6 +11,7 @@ import {
   createPhase4Document, getSelectedMolecule
 } from "./documentWorkflow";
 import { exportStructureListSdf } from "./structureListExport";
+import { readMainWindowSources } from "./testSupport/mainWindowSources";
 
 // The desktop loader would replace the real Node WASM loader used here.
 vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
@@ -199,11 +200,83 @@ describe.each(flavors)("Copy As MOL %s with typed labels", flavor => {
     expect(warnings).toEqual([]);
   });
 
-  it.each(["C2H5", "Phe", "R", "NH3+"])("warns when %s is serialized as a dummy", label => {
+  it.each(["C2H5", "Phe", "R"])("warns when %s is serialized as a dummy", label => {
     const warnings: string[] = [];
     const contents = copyAsMolfile(documentWithLabel(label), flavor, warnings)!;
     expect(contents.split("\n")).toContain(flavor === "v2000" ? dummyAtomV2000 : dummyAtomV3000);
     expect(warnings).toContain(`Atom label "${label}" is not an element symbol${dummyWarning}`);
+  });
+
+  it.each(["NH3+", "13CH3"])("warns for raw %s text that the chemistry grammar does not spell", label => {
+    expect(nativeAtomLabelReading(label).kind).toBe("unrecognized");
+    expect(nativeElementWithChargeLabel(label)).toBeUndefined();
+    const warnings: string[] = [];
+    const contents = copyAsMolfile(documentWithLabel(label), flavor, warnings)!;
+    const graph = parseMolfileGraph(contents);
+    expect(graph.atoms[1]).toMatchObject({ element: "*", formalCharge: 0 });
+    expect(warnings).toContain(`Atom label "${label}" is not an element symbol${dummyWarning}`);
+  });
+
+  it("retains the stated zero H on sulfur with three carbon bonds through paste and re-copy", async () => {
+    const document = documentWithLabel("SH0");
+    const molecule = getSelectedMolecule(document)!;
+    for (const [index, y] of [-22, 22].entries()) {
+      const id = `c${index}`;
+      molecule.atoms.push({ id, element: "C", x: 33, y, formalCharge: 0 });
+      molecule.bonds.push({ id: `b${id}`, fromAtomId: "b", toAtomId: id, order: "single" });
+    }
+    const statedSulfur = (contents: string) => parseMolfileGraph(contents).atoms.find(atom => atom.element === "S");
+    const contents = await copyVerified(document, flavor, []);
+    expect(statedSulfur(contents)?.hydrogenCount).toBe(0);
+    const pasted = pasteMolText(contents);
+    const warnings: string[] = [];
+    const recopied = await copyVerified(pasted.document, flavor, warnings);
+    expect(statedSulfur(recopied)?.hydrogenCount).toBe(0);
+    expect(pasted.molecule.atoms.find(atom => atom.element === "S")?.hydrogenCount).toBe(0);
+    expect(warnings).toContainEqual(expect.stringContaining("unsupported valence 3"));
+  });
+
+  it("copies and pastes typed CH3 carrying a carbon-13 isotope field", async () => {
+    const document = documentWithLabel("CH3");
+    getSelectedMolecule(document)!.atoms[1]!.isotope = 13;
+    const warnings: string[] = [];
+    const contents = await copyVerified(document, flavor, warnings);
+    expect(parseMolfileGraph(contents).atoms[1]).toMatchObject({ element: "C", isotope: 13, hydrogenCount: 3 });
+    const pasted = pasteMolText(contents);
+    expect(pasted.molecule.atoms[1]).toMatchObject({ element: "C", isotope: 13 });
+    const recopied = await copyVerified(pasted.document, flavor, warnings);
+    const expected = (await computeStructureIdentifiers("C[13CH3]"))?.smiles;
+    expect(expected).toContain("13C");
+    for (const molfile of [contents, recopied]) {
+      expect((await computeStructureIdentifiers(molfile))?.smiles).toBe(expected);
+    }
+    expect(warnings).toEqual([]);
+  });
+
+  it("copies and pastes typed deuterium as isotope 2", async () => {
+    const warnings: string[] = [];
+    const contents = await copyVerified(documentWithLabel("D"), flavor, warnings);
+    expect(parseMolfileGraph(contents).atoms[1]?.element).toBe("D");
+    const pasted = pasteMolText(contents);
+    expect(pasted.molecule.atoms[1]?.element).toBe("D");
+    const recopied = await copyVerified(pasted.document, flavor, warnings);
+    const expected = (await computeStructureIdentifiers("C[2H]"))?.smiles;
+    expect(expected).toContain("[2H]");
+    for (const molfile of [contents, recopied]) {
+      expect((await computeStructureIdentifiers(molfile))?.smiles).toBe(expected);
+    }
+    expect(warnings).toEqual([]);
+  });
+
+  it.each([["CH3", 5], ["NH2", 4]])("warns when two carbon bonds overfill typed %s", (label, total) => {
+    const document = documentWithLabel(label);
+    const molecule = getSelectedMolecule(document)!;
+    molecule.atoms.push({ id: "c", element: "C", x: 44, y: 0, formalCharge: 0 });
+    molecule.bonds.push({ id: "bc", fromAtomId: "b", toAtomId: "c", order: "single" });
+    const warnings: string[] = [];
+    const contents = copyAsMolfile(document, flavor, warnings)!;
+    expect(parseMolfileGraph(contents).bonds).toHaveLength(2);
+    expect(warnings).toContainEqual(expect.stringContaining(`${label}2 puts ${total} bonds on ${label[0]}`));
   });
 
   it("keeps R3 as a dummy with atom map 3", () => {
@@ -231,6 +304,30 @@ describe.each(flavors)("Copy As MOL %s with typed labels", flavor => {
       `Atom label "NH" stands for a group here (it carries radical electrons, so its stated hydrogen count cannot be preserved)${dummyWarning}`
     );
   });
+});
+
+it.each([
+  ["clipboard.copyAs.inchi", "InChI", "inchi"],
+  ["clipboard.copyAs.inchiKey", "InChI Key", "inchiKey"]
+] as const)("%s writes the identifier for typed NH2", async (commandId, label, identifier) => {
+  const source = readMainWindowSources();
+  const start = source.indexOf('case "clipboard.copyAs.inchiKey": {');
+  const end = source.indexOf("\n      case ", start + 1);
+  const branch = source.slice(start, end)
+    .replace('case "clipboard.copyAs.inchiKey": ', "")
+    .replace("const warnings: string[]", "const warnings")
+    .replace('import("./rdkitWasmLoader")', "loadWasm()")
+    .replace('import("@chemdraft/rdkit-adapter/identifiers")', "loadIdentifiers()");
+  const runCommand = new Function("commandId", "current", "serializeCopyAsMolfile", "setStatus", "writeText",
+    "loadWasm", "loadIdentifiers", `return (async () => ${branch})();`);
+  const setStatus = vi.fn();
+  const writeText = vi.fn();
+  const expected = (await computeStructureIdentifiers("CN"))?.[identifier];
+  expect(expected).toBeTruthy();
+  await runCommand(commandId, documentWithLabel("NH2"), copyAsMolfile, setStatus, writeText,
+    async () => ({ registerRdkitWasmLoader: vi.fn() }), async () => ({ computeStructureIdentifiers }));
+  expect(setStatus.mock.calls).toEqual([[`Computing ${label}…`]]);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(expected, label, []);
 });
 
 it("exports typed methylammonium to SDF with the same V2000 atom and SMILES", async () => {

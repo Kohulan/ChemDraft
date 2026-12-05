@@ -300,6 +300,7 @@ import {
   nativeAtomLabelFreeValence,
   nativeAtomLabelContextInMolecule,
   type LabelOnBondedAtomDecision,
+  nativeAtomChargeSupportsValence,
   nativeAtomFormalChargeForValence,
   nativeAtomValence,
   nativeAtomValidationState,
@@ -5504,7 +5505,7 @@ function pastedAtomNumber(atom: Pick<MoleculeAtom, "id">): string {
  * A stated hydrogen count on a pasted atom, as the CDXML import keeps `NumHydrogens` on an ordinary
  * atom (`keepStatedHydrogens`): kept only where it disagrees with the count the atom derives from
  * its bonds, charge and radicals (`atomDerivedHydrogenCount`, the one copy the label, formula and
- * SMILES share), so an atom whose source count agrees stays free to follow later edits. A kept
+ * SMILES share), or where an explicit zero is needed to preserve the file's valence. A kept conflicting
  * count is counted everywhere and the atom is badged by the validation state; this returns one
  * compatibility warning naming those atoms. A hydrogen atom keeps only a stated 0 (the reader has
  * already refused any other count with a warning). A label that names no element (a generic label
@@ -5527,7 +5528,13 @@ function keepPastedStatedHydrogens(atoms: MoleculeAtom[], bonds: readonly Molecu
     if (stated === undefined) continue;
     const derived = atomDerivedHydrogenCount(unstored[index]!, bonds, unstored, resolution);
     const hydrogenAtom = atom.element === "H" || atom.element === "D" || atom.element === "T";
-    if (derived === stated && !(hydrogenAtom && stated === 0)) {
+    const element = nativeElementFromAtomLabel(atom.element);
+    const valenceUsed = (resolution.bondOrderUsage.get(atom.id) ?? 0) + (atom.markRadicals ?? 0);
+    // The derived count floors at zero even for unsupported valences (e.g. neutral S with three
+    // single bonds). Keep the stated zero so a MOL reader never has to infer its own count.
+    const keepZero = stated === 0 && (hydrogenAtom ||
+      (element !== undefined && !nativeAtomChargeSupportsValence(element, valenceUsed, atom.formalCharge)));
+    if (derived === stated && !keepZero) {
       delete atom.hydrogenCount;
     } else if (derived !== undefined && derived !== stated) {
       kept.push({ atom, stated, derived });
