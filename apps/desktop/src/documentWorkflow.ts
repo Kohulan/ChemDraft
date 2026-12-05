@@ -247,7 +247,9 @@ import {
   atomDerivedHydrogenCount,
   ElectronMarkPlacementIndex,
   mechanismArrowGeometry,
+  nativeAtomValenceForCharge,
   nativeBondOrderResolution,
+  nativeBondValenceContribution,
   nativeElementWithChargeLabel,
   nativeGroupLabelDisplay,
   nativeRelabelElementAndCharge,
@@ -3269,12 +3271,12 @@ export function planNativeTemplatePlacement(
   return nativeTemplatePlacementResult(document, placement, templateId).plan;
 }
 
-/** Resolve a template click, retaining the reason when page bounds refuse its placement. */
+/** Resolve a template click, retaining the reason when placement is refused. */
 export function nativeTemplatePlacementResult(
   document: ChemDraftDocument,
   placement: { point: PagePoint; target?: NativeMoleculeDeleteTarget },
   templateId: NativeMoleculeTemplateId
-): { plan?: NativeTemplatePlacementPlan; refusal?: "sprout-page-edge" } {
+): { plan?: NativeTemplatePlacementPlan; refusal?: "sprout-page-edge" | "bond-cannot-accept" } {
   const { point, target } = placement;
   if (target) {
     const molecule = firstPage(document).objects.find((object): object is MoleculeObject =>
@@ -3296,9 +3298,11 @@ export function nativeTemplatePlacementResult(
       : undefined;
     // A page-blocked attachment is refused, never turned into a separate ring elsewhere.
     if (attachment?.refusal) return { refusal: attachment.refusal };
-    const nextMolecule = target.kind === "bond"
+    const fusion = target.kind === "bond"
       ? fuseNativeTemplateRingToBond(molecule, target.bondId, point, templateId)
-      : attachment?.molecule;
+      : undefined;
+    if (fusion && "refusal" in fusion) return { refusal: fusion.refusal };
+    const nextMolecule = fusion?.molecule ?? attachment?.molecule;
     if (!nextMolecule) {
       return { plan: standaloneNativeTemplateFallbackPlan(
         document,
@@ -3592,12 +3596,14 @@ function doubleBondSideTowardPoint(fromAtom: MoleculeAtom, toAtom: MoleculeAtom,
   return offsetDoubleBondSideTowardPoint(fromAtom, toAtom, point) ?? "left";
 }
 
+type NativeTemplateBondFusion = { molecule: MoleculeObject } | { refusal: "bond-cannot-accept" };
+
 function fuseNativeTemplateRingToBond(
   molecule: MoleculeObject,
   bondId: string,
   point: PagePoint,
   templateId: NativeMoleculeTemplateId
-): MoleculeObject | undefined {
+): NativeTemplateBondFusion | undefined {
   const size = nativeTemplateRingSize(templateId);
   const targetBond = molecule.bonds.find((bond) => bond.id === bondId);
   const fromAtom = targetBond
@@ -3611,7 +3617,7 @@ function fuseNativeTemplateRingToBond(
   }
 
   if (isNativeChairTemplate(templateId)) {
-    return fuseNativeChairTemplateToBond(
+    const fused = fuseNativeChairTemplateToBond(
       molecule,
       targetBond,
       fromAtom,
@@ -3619,6 +3625,7 @@ function fuseNativeTemplateRingToBond(
       point,
       templateId === "chairCyclohexaneB"
     );
+    return fused ? { molecule: fused } : undefined;
   }
 
   const vertexCandidates = nativeRingVertexCandidatesForSharedBond(molecule, fromAtom, toAtom, point, size);
@@ -3643,7 +3650,7 @@ function fuseNativeTemplateRingVerticesToBond(
   toAtom: MoleculeAtom,
   vertices: readonly PagePoint[],
   templateId: NativeMoleculeTemplateId
-): MoleculeObject | undefined {
+): NativeTemplateBondFusion | undefined {
   const size = nativeTemplateRingSize(templateId);
 
   // Closure-aware vertex resolution: a proposed ring vertex that lands on an existing atom
@@ -3737,9 +3744,10 @@ function fuseNativeTemplateRingVerticesToBond(
     [...molecule.bonds, ...newBonds]
   );
   if (templateId !== "benzene") {
-    return fused;
+    return { molecule: fused };
   }
-  return normalizeFusedBenzeneRingBonds(molecule, fused, ringAtomIds, new Set(newBonds.map((bond) => bond.id)));
+  const normalized = normalizeFusedBenzeneRingBonds(molecule, fused, ringAtomIds, newBonds);
+  return normalized ? { molecule: normalized } : { refusal: "bond-cannot-accept" };
 }
 
 // Closure snap radius. Kept below the minimum distance between two distinct atoms the suite
@@ -4235,19 +4243,19 @@ function normalizeFusedBenzeneRingBonds(
   before: MoleculeObject,
   fused: MoleculeObject,
   ringAtomIds: readonly string[],
-  newBondIds: ReadonlySet<string>
-): MoleculeObject {
+  addedBonds: readonly MoleculeBond[]
+): MoleculeObject | undefined {
   const bondBetween = (a: string, b: string) => fused.bonds.find((bond) =>
     (bond.fromAtomId === a && bond.toAtomId === b) || (bond.fromAtomId === b && bond.toAtomId === a)
   );
   const newRingBonds = ringAtomIds.map((atomId, index) => bondBetween(atomId, ringAtomIds[(index + 1) % ringAtomIds.length] ?? atomId));
-  if (newRingBonds.some((bond) => !bond)) {
-    return fused;
+  if (!newRingBonds.every((bond) => bond !== undefined)) {
+    return undefined;
   }
   const atomById = new Map(fused.atoms.map((atom) => [atom.id, atom]));
   const newRing: NativeAromaticRingCycle = {
     atomIds: [...ringAtomIds],
-    bondIds: newRingBonds.map((bond) => bond!.id),
+    bondIds: newRingBonds.map((bond) => bond.id),
     center: centroidOfPoints(ringAtomIds.map((id) => atomById.get(id)).filter((atom): atom is MoleculeAtom => Boolean(atom)))
   };
   if (ringAtomIds.some((id) => atomById.get(id)?.element !== "C")) {
@@ -4258,7 +4266,8 @@ function normalizeFusedBenzeneRingBonds(
 
   // The aromatic system the new ring joins: benzenoid rings of the original molecule connected
   // to it through shared atoms.
-  const { benzenoid, oddSystems } = benzenoidNativeCarbonRings(before);
+  const newBondIds = new Set(addedBonds.map((bond) => bond.id));
+  const { benzenoid, oddSystems } = benzenoidNativeCarbonRings(before, addedBonds);
   const eligible: NativeAromaticRingCycle[] = [newRing];
   const systemAtomIds = new Set(ringAtomIds);
   const touchesSystem = (ring: NativeAromaticRingCycle) => ring.atomIds.some((id) => systemAtomIds.has(id));
@@ -4303,10 +4312,11 @@ function normalizeFusedBenzeneRingBonds(
   });
 
   // Bonds whose order may be re-chosen.
-  const rewritableBondIds = new Set<string>([
+  const dativeBondIds = new Set(fused.bonds.filter(isDativeBond).map((bond) => bond.id));
+  const rewritableBondIds = new Set([
     ...newBondIds,
     ...preAromaticInSystem.flatMap((ring) => ring.bondIds)
-  ]);
+  ].filter((bondId) => !dativeBondIds.has(bondId)));
   const bondsAtAtom = (molecule: MoleculeObject, atomId: string) =>
     molecule.bonds.filter((bond) => bond.fromAtomId === atomId || bond.toAtomId === atomId);
   const newRingBondIds = new Set(newRing.bondIds);
@@ -4342,15 +4352,12 @@ function normalizeFusedBenzeneRingBonds(
   // six-membered carbon rings above. Doubling one is a last resort, for a closure whose new ring
   // has too few new bonds to hold three double bonds. A bond that already lay in a ring (a
   // cyclopentane, a cycloheptane, a pyrrolidine or oxane, a macrocycle) keeps its order, so that
-  // ring's unsaturation never changes; the new ring then lands short of a double bond rather than
-  // another ring being rewritten. (Checked on `before`: after the fusion every bond of the new
+  // ring's unsaturation never changes. (Checked on `before`: after the fusion every bond of the new
   // ring also lies on the envelope cycle around any ring it is fused to. A six-membered carbon ring
   // this closure completes besides the new one is excluded too, as before.)
-  const newRingSingleBondIds = newRing.bondIds.filter((bondId) =>
-    !rewritableBondIds.has(bondId) &&
-    fused.bonds.find((bond) => bond.id === bondId)?.order === "single" &&
-    !inRingOutsideSystem(bondId) &&
-    !nativeBondIsInRing(before, bondId)
+  const newRingSingleBondIds = newRingBonds.flatMap((bond) =>
+    bond.order === "single" && !dativeBondIds.has(bond.id) && !rewritableBondIds.has(bond.id) &&
+    !inRingOutsideSystem(bond.id) && !nativeBondIsInRing(before, bond.id) ? [bond.id] : []
   );
   const hasRingPi = (molecule: MoleculeObject, atomId: string) => {
     const bonds = bondsAtAtom(molecule, atomId);
@@ -4420,6 +4427,13 @@ function normalizeFusedBenzeneRingBonds(
     }
   }
   const next = best.next;
+  const newRingHasDativeBond = next.bonds.some((bond) => newRingBondIds.has(bond.id) && isDativeBond(bond));
+  const unpairedNewRingAtoms = ringAtomIds.filter((atomId) => !hasRingPi(next, atomId)).length;
+  // Odd fused intermediates and the valence-preserving alkene tie-break can leave one carbon
+  // unpaired. Refuse a closure that falls further short, or would use a coordination bond.
+  if (newRingHasDativeBond || unpairedNewRingAtoms > 1) {
+    return undefined;
+  }
   if (next.bonds.every((bond, index) => bond === fused.bonds[index])) {
     return fused;
   }
@@ -4434,12 +4448,19 @@ function normalizeFusedBenzeneRingBonds(
  * but the one sp3 carbon an odd system must keep (1H-phenalene). A ring with any other sp3
  * carbon, or an exocyclic C=X, is in neither.
  */
-function benzenoidNativeCarbonRings(molecule: MoleculeObject): {
+function benzenoidNativeCarbonRings(molecule: MoleculeObject, addedBonds: readonly MoleculeBond[]): {
   benzenoid: NativeAromaticRingCycle[];
   oddSystems: NativeAromaticRingCycle[][];
 } {
+  const addedBondsByAtom = new Map<string, number>();
+  for (const bond of addedBonds) {
+    addedBondsByAtom.set(bond.fromAtomId, (addedBondsByAtom.get(bond.fromAtomId) ?? 0) + 1);
+    addedBondsByAtom.set(bond.toAtomId, (addedBondsByAtom.get(bond.toAtomId) ?? 0) + 1);
+  }
   const bondsByAtom = new Map<string, MoleculeBond[]>();
+  const dativeBondIds = new Set<string>();
   for (const bond of molecule.bonds) {
+    if (isDativeBond(bond)) dativeBondIds.add(bond.id);
     const atomIds = bond.fromAtomId === bond.toAtomId ? [bond.fromAtomId] : [bond.fromAtomId, bond.toAtomId];
     for (const atomId of atomIds) {
       const bonds = bondsByAtom.get(atomId);
@@ -4457,12 +4478,18 @@ function benzenoidNativeCarbonRings(molecule: MoleculeObject): {
     const doubles = bonds.filter((bond) => bond.order === "double");
     const plain = bonds.every((bond) => bond.order === "single" || bond.order === "double");
     if (atom.element === "C" && (atom.formalCharge ?? 0) === 0 && !atom.markRadicals && plain && doubles.length <= 1) {
+      if (doubles.length === 0) {
+        // Odd completion needs one extra covalent slot after the closure's new single bonds.
+        const singles = bonds.reduce((sum, bond) => sum + nativeBondValenceContribution(bond), 0);
+        if (singles + (addedBondsByAtom.get(atom.id) ?? 0) >= nativeAtomValenceForCharge("C", 0)) return;
+      }
       doubleBondByAtom.set(atom.id, doubles[0] ?? null);
     }
   });
   // Rings of such carbons with at most one without a double bond, every double bond inside the
   // ring set; largest such set.
   let rings = findNativeSixMemberCarbonRingCycles(molecule).filter((ring) =>
+    ring.bondIds.every((bondId) => !dativeBondIds.has(bondId)) &&
     ring.atomIds.every((atomId) => doubleBondByAtom.has(atomId)) &&
     ring.atomIds.filter((atomId) => doubleBondByAtom.get(atomId) === null).length <= 1
   );
@@ -9312,9 +9339,9 @@ export function nativeRingHotkeyFuseAtBondTarget(
     y: midpoint.y + outward.y * nativeBondLength
   };
   const fused = fuseNativeTemplateRingToBond(molecule, target.bondId, orientationPoint, templateId);
-  return fused
-    ? nativeRingHotkeyPatched(document, page, molecule, fused)
-    : { document, refusal: "ring-geometry-unavailable" };
+  if (!fused) return { document, refusal: "ring-geometry-unavailable" };
+  if ("refusal" in fused) return { document, refusal: fused.refusal };
+  return nativeRingHotkeyPatched(document, page, molecule, fused.molecule);
 }
 
 function addChargeMarkAtPoint(

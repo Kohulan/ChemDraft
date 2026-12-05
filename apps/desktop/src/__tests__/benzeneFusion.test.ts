@@ -10,12 +10,14 @@ import { depictSmiles2D } from "@chemdraft/ocl-adapter";
 import { computeStructureIdentifiers } from "@chemdraft/rdkit-adapter/identifiers";
 import { installNodeRdkitModuleLoader } from "@chemdraft/rdkit-adapter/node";
 import {
+  applyNativeTemplatePlacementPlan,
   applyNativeTemplateToolAtTarget,
+  copyAsMolfile,
   createPhase4Document,
   insertSmilesMolecule,
   nativeMoleculeInvalidAtomStates,
   nativeRingHotkeyFuseAtBondTarget,
-  planNativeTemplatePlacement,
+  nativeTemplatePlacementResult,
   type NativeMoleculeDeleteTarget
 } from "../documentWorkflow";
 
@@ -108,21 +110,26 @@ function outsidePoint(molecule: MoleculeObject, bond: MoleculeBond) {
 }
 
 type Route = "tool" | "hotkey";
-type Fusion = { fused?: MoleculeObject; refused: boolean; document: ChemDraftDocument };
+type Fusion = {
+  fused?: MoleculeObject;
+  refused: boolean;
+  refusal?: ReturnType<typeof nativeRingHotkeyFuseAtBondTarget>["refusal"];
+  document: ChemDraftDocument;
+};
 
 function fuse(route: Route, document: ChemDraftDocument, molecule: MoleculeObject, bond: MoleculeBond): Fusion {
   const target = bondTarget(molecule, bond);
   if (route === "hotkey") {
     const result = nativeRingHotkeyFuseAtBondTarget(document, target, "benzene");
     return result.refusal
-      ? { refused: true, document: result.document }
+      ? { refused: true, refusal: result.refusal, document: result.document }
       : { refused: false, document: result.document, fused: moleculeById(result.document, molecule.id) };
   }
   const point = outsidePoint(molecule, bond);
-  const plan = planNativeTemplatePlacement(document, { point, target }, "benzene");
-  const next = applyNativeTemplateToolAtTarget(document, target, point, "benzene");
+  const { plan, refusal } = nativeTemplatePlacementResult(document, { point, target }, "benzene");
+  const next = plan ? applyNativeTemplatePlacementPlan(document, plan) : document;
   if (plan?.kind !== "fuse-bond" && plan?.kind !== "fused-closure") {
-    return { refused: true, document: next };
+    return { refused: true, refusal, document: next };
   }
   return { refused: false, document: next, fused: moleculeById(next, molecule.id) };
 }
@@ -485,6 +492,16 @@ function expectExistingRingBondsKept(before: MoleculeObject, after: MoleculeObje
   });
 }
 
+function markBondDative(document: ChemDraftDocument, molecule: MoleculeObject, bond: MoleculeBond) {
+  expect(bond.order).toBe("single");
+  const dative: MoleculeBond = { ...bond, display: { ...bond.display, bondStyle: "dashed" } };
+  const graph = { ...molecule, bonds: molecule.bonds.map((candidate) => candidate.id === bond.id ? dative : candidate) };
+  const dashedDocument = { ...document, pages: document.pages.map((page) => ({
+    ...page, objects: page.objects.map((object) => object.id === molecule.id ? graph : object)
+  })) };
+  return { document: dashedDocument, molecule: graph, dative };
+}
+
 describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)", (route) => {
   const closureRows = [
     { name: "methylcyclopentane", smiles: "CC1CCCC1", product: "c1ccc2c(c1)CCC2", formula: "C9H10" },
@@ -515,15 +532,36 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
     expect(nativeMoleculeInvalidAtomStates(fused)).toEqual([]);
   });
 
-  it("leaves the cycloheptane alone when the closure can only be completed through its bonds", async () => {
+  it("keeps a dashed methylcyclopentane bridge dative when fusing onto it", () => {
+    const { document, molecule } = fromSmiles("CC1CCCC1");
+    const dashed = markBondDative(document, molecule, ringMethylBond(molecule));
+    const result = fuse(route, dashed.document, dashed.molecule, dashed.dative);
+    const after = moleculeById(result.document, molecule.id);
+
+    expect(after.bonds.find((bond) => bond.id === dashed.dative.id)).toEqual(dashed.dative);
+    expect(copyAsMolfile(result.document, "v3000")).toMatch(/^M  V30 \d+ 9 \d+ \d+$/m);
+    expect(result.refusal).toBe("bond-cannot-accept");
+    expect(result.document).toBe(dashed.document);
+  });
+
+  it("keeps dative bonds out of Kekulé re-pairing when fusing onto a covalent bond", () => {
+    const { document, molecule } = fromSmiles("c1ccccc1");
+    const single = molecule.bonds.find((bond) => bond.order === "single")!;
+    const target = molecule.bonds.find((bond) => bond.order === "double")!;
+    const dashed = markBondDative(document, molecule, single);
+    const result = fuse(route, dashed.document, dashed.molecule, target);
+
+    expect(result.refused).toBe(false);
+    expect(result.fused!.bonds.find((bond) => bond.id === single.id)).toEqual(dashed.dative);
+    expectExistingRingBondsKept(dashed.molecule, result.fused!);
+  });
+
+  it("refuses benzene closure when it would require doubling cycloheptane ring bonds", () => {
     // On a cycloheptane ring bond next to the methyl carbon, the hexagon lands inside the
     // heptagon and reuses three of its bonds; its other carbons are new. A benzene there needs
     // two of those cycloheptane bonds doubled (the old code made a [3]paracyclophane, C10H12).
-    // Rewriting another ring is not allowed, so the cycloheptane keeps its bonds and the new
-    // ring lands short of a double bond, as it already does next to a saturated six-membered
-    // carbon ring.
+    // The cycloheptane's bond orders are protected, so the closure cannot supply a benzene.
     const { document, molecule } = fromSmiles("CC1CCCCCC1");
-    const ringsBefore = await existingRingsSmiles(molecule, molecule);
     const methylBond = ringMethylBond(molecule);
     const methylCarbon = degree(molecule, methylBond.fromAtomId) === 1 ? methylBond.toAtomId : methylBond.fromAtomId;
     const targets = molecule.bonds.filter((bond) =>
@@ -532,15 +570,12 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
     expect(targets).toHaveLength(2);
     for (const target of targets) {
       const result = fuse(route, document, molecule, target);
-      expect(result.refused, `bond ${target.id}`).toBe(false);
-      const fused = result.fused!;
-      expect(fused.atoms.length - molecule.atoms.length).toBe(2);
-      molecule.bonds.forEach((bond) => {
-        expect(fused.bonds.find((candidate) => candidate.id === bond.id)?.order, `bond ${bond.id}`).toBe(bond.order);
-      });
-      expect(await existingRingsSmiles(molecule, fused)).toBe(ringsBefore);
-      expect(fused.chemistry?.formula).toBe("C10H14");
-      expect(await canonical(fused)).toBe((await canonicalOfSmiles("CC1CC2=CC=C1CCC2")).smiles);
+      expect(result.refusal, `bond ${target.id}`).toBe("bond-cannot-accept");
+      expect(result.document).toBe(document);
+      if (route === "tool") {
+        expect(applyNativeTemplateToolAtTarget(document, bondTarget(molecule, target), outsidePoint(molecule, target), "benzene"))
+          .toBe(document);
+      }
     }
   });
 
@@ -579,6 +614,27 @@ describe.each(routes)("benzene closure next to a non-benzenoid ring (%s route)",
       expect(nativeMoleculeInvalidAtomStates(result.fused!)).toEqual([]);
     }
     expect(closures).toBeGreaterThanOrEqual(4);
+  });
+
+  it("does not overfill the unpaired carbon of 1,1-dimethylphenalene", () => {
+    const { document, molecule } = fromSmiles("CC1(C)C=Cc2cccc3cccc1c23");
+    const unpaired = molecule.atoms.filter((atom) => degree(molecule, atom.id) === 4);
+    expect(unpaired).toHaveLength(1);
+    const incident = (bond: MoleculeBond) => bond.fromAtomId === unpaired[0]!.id || bond.toAtomId === unpaired[0]!.id;
+    const before = molecule.bonds.filter(incident);
+    expect(before.map((bond) => bond.order)).toEqual(["single", "single", "single", "single"]);
+
+    // These two closures add three carbons on the opposite side of the fused system, away from
+    // the saturated carbon. A double bond there could only come from re-pairing existing bonds.
+    const targets = molecule.bonds.filter((bond) => bond.id === "b8" || bond.id === "b9");
+    expect(targets).toHaveLength(2);
+    for (const target of targets) {
+      const result = fuse(route, document, molecule, target);
+      expect(result.refused, `bond ${target.id}`).toBe(false);
+      expect(result.fused!.atoms.length - molecule.atoms.length).toBe(3);
+      expect(result.fused!.bonds.filter(incident), `bond ${target.id}`).toEqual(before);
+      expect(nativeMoleculeInvalidAtomStates(result.fused!)).toEqual([]);
+    }
   });
 
   it("closes 2,3-dihydro-1H-phenalene to 4,5-dihydropyrene and keeps its CH2–CH2", async () => {
