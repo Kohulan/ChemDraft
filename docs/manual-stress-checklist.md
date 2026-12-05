@@ -2388,7 +2388,8 @@ Use three saved drawings: A (`hold.chemdraft`) with two molecules (one a ring) a
 (`other.chemdraft`) with one molecule, and C (`external-open.chemdraft`), any other drawing. Open
 A and B in two tabs and keep C closed: a file that is already open only activates its own tab.
 Note A's Undo menu label and whether its title shows it edited. In A, press on a molecule
-with Select, drag it about 100 px and keep the button down. Press Ctrl+Tab. B shows. Release over
+with Select, drag it about 100 px and keep the button down. Press Control+Tab (on macOS the Control
+key; Command+Tab switches to another app). B shows. Release over
 B's page: nothing in B moves, B's selection and Undo history are what they were, and nothing
 follows the pointer afterwards. Press Ctrl+Shift+Tab: in A the molecule is where the drag started,
 the Undo label and the edited mark are unchanged, and the next click on the molecule selects it
@@ -2435,33 +2436,37 @@ the drag (click a tool on Main first).
 ### Undo during a held gesture
 
 Draw a bond, then a second bond (two Undo steps). With Select, press on the molecule, drag it about
-100 px and keep the button down. Press Cmd+Z (macOS) or Ctrl+Z (Windows, Linux). At once the
-molecule is back where the drag started, the second bond is gone, and the status reads "Undid …".
-Keep the button down and move: nothing follows the pointer and no atom or bond highlights. Release:
-nothing moves, no Undo step is added, and Redo is still offered. Move the pointer: hover highlights
-are back. Press Cmd+Shift+Z (macOS), or Ctrl+Shift+Z or Ctrl+Y (Windows, Linux): the second bond
-returns, not a move. Repeat for every gesture family; for draw gestures the half-drawn bond, ring,
-chain, arrow or stroke disappears with the undo and the release adds nothing.
+100 px and keep the button down. Press Cmd+Z (macOS) or Ctrl+Z (Windows, Linux). The status reads
+"Finish or cancel the current drag first"; the molecule, its preview and both Undo stacks stay as
+they were, and the drag carries on. Release: the move lands as one Undo step. Undo now undoes the
+move, and once more the second bond. Repeat for every gesture family; for draw gestures the release
+adds the drawn object as one step, and for a marquee or lasso it changes the selection and adds no
+Undo step; a Bezier node dragged while drawing a path adds its step only when the path is finished.
+A curved mechanism arrow released away from an atom or charge adds nothing.
 
-Nothing to undo: open a drawing from disk and edit nothing. Hold a drag and press Cmd/Ctrl+Z: the
-status reads "Nothing to undo", the drag carries on, and the release commits it as one Undo step.
+Nothing to undo: open a drawing from disk and edit nothing. Hold a drag and press Cmd/Ctrl+Z: on
+macOS and Linux the status reads "Finish or cancel the current drag first"; on Windows, **Record**
+what shows. The drag carries on and the release commits it as one Undo step.
 
-Redo during a drag: undo one step, start a drag, hold, press the Redo key: the drag stops as above
-and the redone step is the earlier edit.
+Redo during a drag: undo one step, start a drag, hold, press the Redo key: it is refused as above,
+and the release commits the drag.
 
-Release outside the window: hold a drag, press Cmd/Ctrl+Z, move the pointer out of the ChemDraft
-window and release there. Come back without pressing: hover highlights work, and the first click
-selects normally (it is not swallowed).
+Release outside the window: hold a drag, press Cmd/Ctrl+Z (refused), move the pointer out of the
+ChemDraft window and release there. Come back without pressing: hover highlights work, and the first
+click selects normally (it is not swallowed).
 
-Spin 3D: open Spin 3D, turn the molecule, press Cmd/Ctrl+Z once: the overlay closes with its
-cancelled status and the drawing is unchanged. Press Cmd/Ctrl+Z again: the last real edit is undone.
+Spin 3D: open Spin 3D, turn the molecule and let go, press Cmd/Ctrl+Z once: the overlay closes with
+its cancelled status and the drawing is unchanged. Press Cmd/Ctrl+Z again: the last real edit is
+undone. With the button still down during a turn, **Record** what Cmd/Ctrl+Z does: the refusal does
+not cover a Spin 3D turn until 1.2.5.
 
 Menu undo while typing, **Record**: type in a text box, then choose Edit > Undo with the mouse
 (macOS app menu; Windows and Linux document-window menu). Whatever the result, the text edit is
 finished before history moves and no characters are lost or doubled.
 
-macOS: keys only while a button is held (the menu cannot be clicked then). Windows: also Ctrl+Y,
-and afterwards Edit > Redo in the menu redoes exactly once.
+macOS: keys only while a button is held (the menu cannot be clicked then). Windows: in "Redo during
+a drag" also press Ctrl+Y, refused the same way; after the release, Edit > Undo in the menu undoes
+exactly once.
 
 ### Plugin or assistant write during a held gesture
 
