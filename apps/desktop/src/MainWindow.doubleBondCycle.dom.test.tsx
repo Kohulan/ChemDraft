@@ -267,7 +267,7 @@ describe("MainWindow double-bond position cycle", () => {
       await vi.waitFor(async () => {
         await act(async () => {});
         expect(container.querySelector("[data-status-message]")?.textContent).toBe("Cleaned up selected structure");
-      });
+      }, { timeout: process.env.CI ? 30_000 : 10_000 });
       const cleaned = molecule();
       // Clean Up really redrew the ring, so the side reconciliation ran.
       const moved = cleaned.atoms.some(atom => {
@@ -286,6 +286,6 @@ describe("MainWindow double-bond position cycle", () => {
       await command("edit.undo");
       expect(molecule()).toEqual(before);
       expect(renderedSide(bondId)).toBe(outside);
-    }, 20_000);
+    }, process.env.CI ? 60_000 : 30_000);
   }
 });
