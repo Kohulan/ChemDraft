@@ -147,43 +147,101 @@ fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// The most ligands a near-planar centre may have. Generous for any real coordination sphere;
+/// a larger neighbourhood is declined rather than judged.
+const MAX_PLANE_DEGREE: usize = 24;
+/// The farthest any point of a near-planar centre may lie from its plane, in ångströms.
+const PLANE_TOLERANCE: f64 = 1e-4;
+/// The least distance, in ångströms, of the third basis point from the line through the first
+/// two. A thinner basis triangle describes a line, not a plane.
+const MIN_BASIS_HEIGHT: f64 = 1e-3;
+
 enum Stereo {
     Tetrahedron([usize; 4]),
     DoubleBond([usize; 4]),
     Axial([usize; 4]),
-    Plane(Vec<usize>),
+    /// Points that must stay within `PLANE_TOLERANCE` of the plane through the three `basis`
+    /// points. The basis is chosen once, from the first input, so every input is judged against
+    /// the same construction.
+    Plane {
+        points: Vec<usize>,
+        basis: [usize; 3],
+    },
+}
+
+fn squared(a: Point) -> f64 {
+    dot(a, a)
+}
+
+/// The index in `points` of the point maximising `measure`; the earliest on a tie. `None` when
+/// any measure is not finite.
+fn farthest(points: &[usize], mut measure: impl FnMut(usize) -> f64) -> Option<usize> {
+    let mut best = None;
+    let mut best_value = f64::NEG_INFINITY;
+    for &i in points {
+        let value = measure(i);
+        if !value.is_finite() {
+            return None;
+        }
+        if value > best_value {
+            best = Some(i);
+            best_value = value;
+        }
+    }
+    best
+}
+
+/// A plane basis in linear time: the point farthest from the centroid, the point farthest from
+/// it, and the point farthest from the line through those two.
+fn plane_basis(points: &[usize], positions: &[Point]) -> Option<[usize; 3]> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut centroid = [0.0; 3];
+    for &i in points {
+        for (sum, value) in centroid.iter_mut().zip(positions[i]) {
+            *sum += value;
+        }
+    }
+    let count = points.len() as f64;
+    let centroid = centroid.map(|sum| sum / count);
+    let a = farthest(points, |i| squared(difference(positions[i], centroid)))?;
+    let b = farthest(points, |i| squared(difference(positions[i], positions[a])))?;
+    let axis = difference(positions[b], positions[a]);
+    let c = farthest(points, |i| {
+        squared(cross(axis, difference(positions[i], positions[a])))
+    })?;
+    Some([a, b, c])
 }
 
 impl Stereo {
+    /// A near-planar check over `points`, with its basis chosen from the first input.
+    fn plane(points: Vec<usize>, origin: &[Point]) -> Result<Self, &'static str> {
+        if points.len() > MAX_PLANE_DEGREE + 1 {
+            return Err(AMBIGUOUS_STEREO);
+        }
+        let basis = plane_basis(&points, origin).ok_or(AMBIGUOUS_STEREO)?;
+        Ok(Self::Plane { points, basis })
+    }
+
     fn sign(&self, positions: &[Point]) -> Result<Option<bool>, &'static str> {
         let value = match self {
-            Self::Plane(indices) => {
-                let [a, ..] = indices.as_slice() else {
-                    return Err(AMBIGUOUS_STEREO);
-                };
-                let a = positions[*a];
-                let mut normal = [0.0; 3];
-                let mut scale = 0.0;
-                for (offset, &b) in indices[1..].iter().enumerate() {
-                    for &c in &indices[offset + 2..] {
-                        let (b, c) = (positions[b], positions[c]);
-                        let candidate = cross(difference(b, a), difference(c, a));
-                        let candidate_scale = dot(candidate, candidate).sqrt();
-                        if !candidate_scale.is_finite() {
-                            return Err(AMBIGUOUS_STEREO);
-                        }
-                        if candidate_scale > scale {
-                            normal = candidate;
-                            scale = candidate_scale;
-                        }
-                    }
-                }
-                if scale == 0.0 {
+            Self::Plane { points, basis } => {
+                let [a, b, c] = basis.map(|i| positions[i]);
+                let axis = difference(b, a);
+                let length = squared(axis).sqrt();
+                let normal = cross(axis, difference(c, a));
+                let area = squared(normal).sqrt();
+                if !length.is_finite() || !area.is_finite() || length == 0.0 {
                     return Err(AMBIGUOUS_STEREO);
                 }
-                for &i in indices {
-                    let displacement = dot(difference(positions[i], a), normal);
-                    if !displacement.is_finite() || displacement.abs() > 1e-4 * scale {
+                if area / length < MIN_BASIS_HEIGHT {
+                    return Err(AMBIGUOUS_STEREO);
+                }
+                let normal = normal.map(|value| value / area);
+                for &i in points {
+                    let height = dot(difference(positions[i], a), normal);
+                    if !height.is_finite() || height.abs() > PLANE_TOLERANCE {
                         return Err(AMBIGUOUS_STEREO);
                     }
                 }
@@ -286,9 +344,12 @@ fn stereo_checks(
             checks.push((centre, sign));
         }
         if sign.is_none() && adjacent.len() >= 5 {
+            if adjacent.len() > MAX_PLANE_DEGREE {
+                return Err(AMBIGUOUS_STEREO);
+            }
             let mut points = vec![indices[0], indices[1], indices[2], i];
             points.extend_from_slice(&adjacent[3..]);
-            let plane = Stereo::Plane(points);
+            let plane = Stereo::plane(points, origin)?;
             plane.sign(origin)?;
             checks.push((plane, None));
         }
@@ -678,5 +739,88 @@ mod tests {
             check(&ambiguous, vec![valid]).unwrap_err(),
             AMBIGUOUS_STEREO
         );
+    }
+
+    // Square planar Fe with a fifth in-plane ligand inside the square.
+    const SQUARE: &str = "6\n\nFe 0 0 0\nCl 1 0 0\nCl -1 0 0\nCl 0 1 0\nCl 0 -1 0\nCl 0.5 0.5 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+
+    fn plane_of(first: &str, centre: usize) -> Result<Stereo, &'static str> {
+        let count = first.split('\n').next().unwrap().parse().unwrap();
+        let origin = positions(first, first, count).unwrap();
+        for (check, _) in stereo_checks(first, &origin)? {
+            if let Stereo::Plane { ref points, .. } = check {
+                if points.contains(&centre) {
+                    return Ok(check);
+                }
+            }
+        }
+        panic!("no plane check");
+    }
+
+    #[test]
+    fn near_planar_centre_with_collinear_first_ligands_is_accepted() {
+        let first = "6\n\nFe 0 0 0\nCl 1 0 0\nCl -1 0 0\nCl 2 0 0\nCl 0.3 1 0\nCl 0.3 -1 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+        assert!(check(first, vec![translated(first)]).is_ok());
+        let moved = first.replace("Cl 0.3 1 0", "Cl 0.3 1.05 0");
+        assert!(check(first, vec![moved]).is_ok());
+    }
+
+    #[test]
+    fn near_planar_interior_point_may_move_within_the_tolerance() {
+        let moved = SQUARE.replace("Cl 0.5 0.5 0", "Cl 0.5 0.5 0.00008");
+        assert!(check(SQUARE, vec![moved]).is_ok());
+        let too_far = SQUARE.replace("Cl 0.5 0.5 0", "Cl 0.5 0.5 0.00012");
+        assert_eq!(check(SQUARE, vec![too_far]).unwrap_err(), AMBIGUOUS_STEREO);
+    }
+
+    #[test]
+    fn nearly_collinear_neighbourhood_is_not_a_plane() {
+        let first = "6\n\nFe 0 0 0\nCl 1 0 0\nCl -1 0 0\nCl 2 0 0\nCl -2 0 0\nCl 0.5 1e-12 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+        assert_eq!(
+            check(first, vec![translated(first)]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+    }
+
+    #[test]
+    fn near_planar_alternatives_reuse_the_basis_of_the_first_input() {
+        let plane = plane_of(SQUARE, 0).unwrap();
+        let Stereo::Plane { ref points, basis } = plane else {
+            unreachable!()
+        };
+        assert_eq!(basis, [2, 1, 3]);
+        // Moving one ligand outward within the plane changes the basis a fresh choice would make,
+        // and the check still uses the one chosen from the first input.
+        let alternative = SQUARE.replace("Cl 0 -1 0", "Cl 0 -1.05 0");
+        let placed = positions(SQUARE, &alternative, 6).unwrap();
+        assert_ne!(plane_basis(points, &placed), Some(basis));
+        assert_eq!(plane.sign(&placed), Ok(None));
+        assert!(check(SQUARE, vec![alternative]).is_ok());
+    }
+
+    #[test]
+    fn oversized_near_planar_neighbourhood_is_declined() {
+        let count = 40_000;
+        let mut first = format!("{}\n\nFe 0 0 0\n", count + 1);
+        for i in 1..=count {
+            first.push_str(&format!("Cl {i} 0 0\n"));
+        }
+        for i in 1..=count {
+            first.push_str(&format!("0 {i} S\n"));
+        }
+        let origin = positions(&first, &first, count + 1).unwrap();
+        assert_eq!(stereo_checks(&first, &origin).err(), Some(AMBIGUOUS_STEREO));
+        let points: Vec<usize> = (0..=count).collect();
+        assert_eq!(Stereo::plane(points, &origin).err(), Some(AMBIGUOUS_STEREO));
+        // The bound itself is accepted when the neighbourhood is planar.
+        let mut wheel = format!("{}\n\nFe 0 0 0\n", MAX_PLANE_DEGREE + 1);
+        for i in 0..MAX_PLANE_DEGREE {
+            let angle = i as f64 * std::f64::consts::TAU / MAX_PLANE_DEGREE as f64;
+            wheel.push_str(&format!("Cl {} {} 0\n", angle.cos(), angle.sin()));
+        }
+        for i in 1..=MAX_PLANE_DEGREE {
+            wheel.push_str(&format!("0 {i} S\n"));
+        }
+        assert!(plane_of(&wheel, 0).is_ok());
     }
 }
