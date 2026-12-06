@@ -363,6 +363,7 @@ export function PluginManagerDialog({
     try {
       const result = await runtime.invokeCommand(pluginSetupCommandId(pluginId));
       if (result === "cancelled") setNoticeState({ text: "Plugin setup was cancelled." });
+      else if (result === "complete") setNoticeState({ text: "Plugin setup completed." });
     } catch (cause) {
       setError(messageOf(cause));
     }

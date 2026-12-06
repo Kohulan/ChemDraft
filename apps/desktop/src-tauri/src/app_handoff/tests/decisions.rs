@@ -34,6 +34,93 @@ fn remembered_approval_consumes_the_click_without_a_box_or_launch() {
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
+#[tokio::test]
+async fn separate_choose_and_send_menu_clicks_reach_first_consent() {
+    use crate::app_handoff::{
+        endpoint::{authorize_call, load_target, target_status},
+        MenuInvocation,
+    };
+
+    let dir = TestDir::new();
+    let (platform, path, _) = {
+        let _guard = companion_test_guard();
+        install_stub(&dir.0)
+    };
+    let store = Store::new(&dir.0);
+    let host = Endpoint::default();
+    let click = |command| {
+        let invocation = host
+            .arm_click(PLUGIN, command, Instant::now(), || false)
+            .unwrap()
+            .unwrap();
+        host.arms.begin(&invocation, Instant::now()).unwrap();
+        invocation
+    };
+    let call = |invocation: &MenuInvocation, method: &str, request: Value| {
+        authorize_call(
+            &host.arms,
+            json!({"invocation": invocation, "method": method, "request": request}),
+            Instant::now(),
+        )
+        .unwrap()
+    };
+    let choose = click("plugin.crystalBuilder.chooseApp");
+    assert!(call(
+        &choose,
+        "chooseApp",
+        json!({"purpose":"Choose Crystal Builder."})
+    )
+    .submission
+    .is_none());
+    let arm = host.arms.for_call(&choose, Instant::now(), false).unwrap();
+    let chosen = App::read(platform, &path, None).unwrap();
+    let app_id = host
+        .arms
+        .save_picker_choice(PLUGIN, &arm, || {
+            arm.pick(&store, PLUGIN, chosen, |_| None)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Picker arm expired.".into())
+        })
+        .unwrap();
+    host.arms.finish(&choose);
+
+    let send = click("plugin.crystalBuilder.sendMolecule");
+    assert!(call(&send, "status", json!({"appId":app_id}))
+        .submission
+        .is_none());
+    assert!(target_status(platform, &store.for_app(PLUGIN, &app_id).unwrap(), |_| None).available);
+    let proof = call(
+        &send,
+        "sendFile",
+        json!({"appId":app_id, "extension":"cif", "fileName":"model", "text":"data_model"}),
+    )
+    .submission
+    .unwrap();
+    let entry = store.get(PLUGIN, &app_id, None).unwrap().unwrap();
+    assert!(!entry.row.granted && entry.row.template_digest.is_empty());
+    let target = load_target(platform, &entry.row, None).unwrap();
+    let result = resolve_consent(
+        &store,
+        &proof,
+        entry,
+        &target,
+        "digest".into(),
+        INSTALL_ID,
+        |remembered| {
+            assert!(!remembered);
+            async {
+                let _dialog = host.arms.begin_confirmation(PLUGIN, &proof)?;
+                Ok(NativeAnswer::default())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(result.is_none());
+    host.arms.finish(&send);
+}
+
 #[tokio::test]
 async fn unchecked_answers_ask_again_and_allow_only_the_current_invocation() {
     for build in [false, true] {

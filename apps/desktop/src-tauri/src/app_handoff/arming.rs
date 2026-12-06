@@ -80,6 +80,25 @@ type ArmKey = (String, Option<String>);
 
 const NO_ARMING: &str = "Start app handoff from the plugin's native menu.";
 
+// For a packaged-app reproduction. Log only fixed events, elapsed time and the Rust call site.
+#[track_caller]
+fn trace_arm(event: &'static str) {
+    if std::env::var_os("CHEMDRAFT_TRACE_APP_HANDOFF").as_deref() == Some("1".as_ref()) {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+        eprintln!(
+            "[app handoff +{elapsed}ms] {event} ({})",
+            std::panic::Location::caller()
+        );
+    }
+}
+
+#[track_caller]
+fn refused_arm(event: &'static str) -> String {
+    trace_arm(event);
+    NO_ARMING.into()
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     arms: Mutex<Registry>,
@@ -178,6 +197,7 @@ impl State {
         if let Some(previous) = arms.insert((plugin.into(), None), arm.clone()) {
             previous.invalidate();
         }
+        trace_arm("menu click armed");
         Ok(Some(arm))
     }
 
@@ -309,8 +329,12 @@ impl State {
             .filter(|arm| {
                 !arm.is_assistant() && Self::matches(arm, invocation) && now < arm.expires
             })
-            .ok_or(NO_ARMING)?;
-        arm.claimed.set(()).map_err(|_| NO_ARMING.into())
+            .ok_or_else(|| refused_arm("menu begin refused"))?;
+        arm.claimed
+            .set(())
+            .map_err(|_| refused_arm("duplicate begin"))?;
+        trace_arm("menu dispatch began");
+        Ok(())
     }
 
     pub(super) fn finish(&self, invocation: &MenuInvocation) {
@@ -410,14 +434,14 @@ impl State {
                     && arm.claimed.get().is_some()
                     && (!arm.is_assistant() || now < arm.expires)
             })
-            .ok_or(NO_ARMING)?;
+            .ok_or_else(|| refused_arm("capability call has no matching active dispatch"))?;
         if !writing {
             let stage = arm.stage.lock().unwrap();
             if now >= arm.expires
                 || *arm.invalidated.borrow()
                 || !matches!(*stage, Stage::Ready | Stage::Pending { .. })
             {
-                return Err(NO_ARMING.into());
+                return Err(refused_arm("read or picker refused"));
             }
         }
         action(arm)
@@ -633,11 +657,13 @@ impl Arm {
 
     /// Ends the click. Waits for a launch already inside the gate to start its process or open;
     /// no launch of this click starts after this returns.
+    #[track_caller]
     fn invalidate(&self) {
         {
             let _gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
             self.invalidated.send_replace(true);
         }
+        trace_arm("arm retired");
         let outputs = self.candidate_outputs.lock().unwrap().take();
         drop(outputs);
     }
@@ -658,9 +684,10 @@ impl Arm {
                     confirming: false,
                     consent_id: None,
                 };
+                trace_arm("submission claimed");
                 Ok(Submission(self.clone()))
             }
-            Stage::Ready => Err(NO_ARMING.into()),
+            Stage::Ready => Err(refused_arm("expired or retired before submission")),
             Stage::Pending { confirming, .. } if self.is_assistant() => Err(if confirming {
                 ASSISTANT_BUSY.into()
             } else {
@@ -671,7 +698,7 @@ impl Arm {
                 self.invalidate();
                 Err(RACE.into())
             }
-            Stage::Pending { .. } => Err(NO_ARMING.into()),
+            Stage::Pending { .. } => Err(refused_arm("pending submission retired")),
             Stage::Used => Err("This menu click has already sent an app handoff.".into()),
             Stage::Rejected => Err(RACE.into()),
         }
@@ -698,7 +725,7 @@ impl Submission {
                 Ok(())
             }
             Stage::Rejected => Err(RACE.into()),
-            _ => Err(NO_ARMING.into()),
+            _ => Err(refused_arm("could not bind submission to consent")),
         }
     }
 
@@ -708,7 +735,7 @@ impl Submission {
             return Err(RACE.into());
         }
         if !self.0.live() || !matches!(*stage, Stage::Pending { .. }) {
-            return Err(NO_ARMING.into());
+            return Err(refused_arm("submission no longer pending"));
         }
         Ok(())
     }
@@ -727,10 +754,11 @@ impl Submission {
             } if self.0.live() && (*shown || Instant::now() < self.0.expires) => {
                 *shown = true;
                 *pending = confirming;
+                trace_arm("presentation authorized");
                 Ok(())
             }
             Stage::Rejected => Err(RACE.into()),
-            _ => Err(NO_ARMING.into()),
+            _ => Err(refused_arm("presentation refused")),
         }
     }
 

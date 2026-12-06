@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { setNativePromptProvider, type NativePromptOptions } from "../nativePrompt";
-import type { PluginManifest } from "@chemdraft/plugin-api";
+import { PluginApiVersion, runPluginWorker, type PluginManifest, type PluginSetupContext } from "@chemdraft/plugin-api";
 import type { AppHandoffConsent } from "../appHandoff/consents";
 import { act, createElement, Fragment, useEffect, useReducer, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -27,7 +27,9 @@ import type {
 import { createPluginRuntime, type DesktopPluginRuntime } from "./createPluginRuntime";
 import { fakeNamingEngine, namingManifest } from "./structureNamingTestFixtures";
 import { OFFICIAL_PLUGIN_CATALOG, type OfficialPluginCatalogEntry } from "./pluginUpdates";
-import { applyEnabledPlugins, type BundledPluginDescriptor } from "./registerBundledPlugins";
+import { applyEnabledPlugins, createWorkerRoutedOptions, type BundledPluginDescriptor } from "./registerBundledPlugins";
+import { PluginWorkerBridge } from "./PluginWorkerBridge";
+import { runInstalledPluginSetup } from "./pluginSetup";
 import type {
   StructureRecognitionEngine,
   StructureRecognitionEngineStatus,
@@ -694,6 +696,50 @@ function OfficialCatalogHarness({
 }
 
 describe("PluginManagerDialog", () => {
+  it("reports completion when explicit setup reuses a saved app without opening a chooser", async () => {
+    const entry = installedEntry({
+      ...installedManifest, id: "org.chemdraft.handoff.crystalBuilder", apiVersion: "^0.1.29", setup: true,
+      permissions: ["ui.menu", "plugin.storage", "apps.handoff", "native.execute"]
+    });
+    const record = { ...entry.record, source: "catalog" as const, checksumVerified: true,
+      repository: "jgassens/ChemDraft-CrystalBuilder-Plugin" };
+    const chooseSetupApp = vi.fn(async () => ({ status: "chosen", app: { appId: "a".repeat(32), displayName: "App" } }));
+    const runtime = createPluginRuntime({
+      getActiveDocument: () => undefined, chooseSetupApp, readAppHandoffRecord: async () => record
+    });
+    const onSetup = vi.fn(async ({ storage, apps }: PluginSetupContext) => {
+      if (await storage!.get("crystalBuilderAppId")) return;
+      const choice = await apps!.chooseApp({ purpose: "Choose Crystal Builder." });
+      if (choice.status === "chosen") await storage!.set("crystalBuilderAppId", choice.app.appId);
+    });
+    const { port1, port2 } = new MessageChannel();
+    runPluginWorker({ manifest: entry.manifest, commandHandlers: {}, onSetup }, port2);
+    const bridge = new PluginWorkerBridge({ pluginId: record.id, hostApiVersion: PluginApiVersion,
+      createWorker: () => Object.assign(port1, { terminate: () => { port1.close(); port2.close(); } }) });
+    onTestFinished(() => bridge.terminate());
+    port1.start();
+    port2.start();
+    const options = createWorkerRoutedOptions(entry.manifest, bridge);
+    runtime.registerPlugin(entry.manifest, options, record);
+    // Installation runs the hook once with empty storage. A manual rerun reads what it saved.
+    await runInstalledPluginSetup(runtime, { manifest: entry.manifest, options, installedRecord: record });
+    expect(chooseSetupApp).toHaveBeenCalledOnce();
+    mount(createElement(PluginManagerDialog, {
+      runtime, bundledPlugins: [], installedPlugins: [{ ...entry, record }], onClose: () => {}
+    }));
+    const button = Array.from(document.querySelectorAll("button")).find(
+      button => button.textContent === `Set Up ${entry.manifest.name}…`
+    )!;
+    const command = vi.spyOn(runtime, "invokeCommand");
+    await act(async () => {
+      button.click();
+      await command.mock.results[0]!.value;
+    });
+    expect(document.querySelector('[data-testid="plugin-manager-status"]')?.textContent).toBe("Plugin setup completed.");
+    expect(onSetup).toHaveBeenCalledTimes(2);
+    expect(chooseSetupApp).toHaveBeenCalledOnce();
+  });
+
   const molscribeManifest: PluginManifest = {
     ...manifest,
     id: "org.chemdraft.ocsr.molscribe",
