@@ -120,8 +120,8 @@ impl State {
     /// attempt and opens nothing, and no rebuild offer survives. Unlike `shutdown`, a companion
     /// menu step already running may finish within its time limit. Assistant steps observe
     /// their invocation cancellation immediately, and later clicks can arm again.
-    pub(crate) fn discard_menu_invocations(&self) {
-        self.arms.discard_all();
+    pub(crate) fn discard_menu_invocations(&self, keep_menu_snapshot: bool) {
+        self.arms.discard_all(keep_menu_snapshot);
         self.end_results();
         self.setups.discard_all();
     }
@@ -473,7 +473,7 @@ pub(crate) async fn app_handoff_call(
                 .transpose()
             },
             |platform, id, plugin, chosen| {
-                remember_choice(platform, id, plugin, &store(app)?, chosen)
+                remember_choice(platform, id, plugin, &store(app)?, chosen, None)
             },
         )
         .await;
@@ -596,21 +596,29 @@ fn remember_choice(
     plugin: &Plugin,
     store: &Store,
     chosen: App,
+    arm: Option<&arming::Arm>,
 ) -> Result<ChooseResult, String> {
     let shown = chosen.name.clone();
-    let id = store
-        .pick(plugin_id, chosen, |row| {
-            let pipeline = plugin.pipeline(row.pipeline.as_deref()?).ok()?;
-            if pipeline.digest() != row.template_digest {
-                return None;
-            }
-            let current = App::read(platform, &row.app_path, Some(&pipeline)).ok()?;
-            if current.path != row.app_path || !row.app_identity.main_matches(&current.identity) {
-                return None;
-            }
-            current.identity.companion
-        })
-        .map_err(io_error)?;
+    let read_companion = |row: &Row| {
+        let pipeline = plugin.pipeline(row.pipeline.as_deref()?).ok()?;
+        if pipeline.digest() != row.template_digest {
+            return None;
+        }
+        let current = App::read(platform, &row.app_path, Some(&pipeline)).ok()?;
+        if current.path != row.app_path || !row.app_identity.main_matches(&current.identity) {
+            return None;
+        }
+        current.identity.companion
+    };
+    let id = match arm {
+        Some(arm) => arm
+            .pick(store, plugin_id, chosen, read_companion)
+            .map_err(io_error)?
+            .ok_or("The app handoff invocation ended before the chosen app could be saved.")?,
+        None => store
+            .pick(plugin_id, chosen, read_companion)
+            .map_err(io_error)?,
+    };
     Ok(ChooseResult::Chosen {
         app: ChosenApp {
             app_id: id,
@@ -655,6 +663,7 @@ impl Context<'_> {
                         .verify_install(Plugin::read(self.app(), self.plugin_id))?,
                     &self.store,
                     chosen,
+                    Some(self.arm),
                 )
             })
     }
@@ -794,7 +803,11 @@ impl Context<'_> {
             .store
             .with_authorization(&grant, |_| {
                 target.with_verified_launch(self.platform, None, |current| {
-                    proof.launch(|| current.open(self.platform, &file))
+                    proof.launch_file(
+                        &self.plugin.revision,
+                        || Plugin::read(app, self.plugin_id).map(|plugin| plugin.revision),
+                        || current.open(self.platform, &file),
+                    )
                 })
             })
             .map_err(io_error)?
@@ -1023,6 +1036,7 @@ impl Context<'_> {
         proof.bind_build(&build)?;
         if batch {
             let job = BuildJob {
+                install_revision: self.plugin.revision.clone(),
                 pipeline,
                 target,
                 grant,
@@ -1101,6 +1115,7 @@ impl Context<'_> {
         let marker = state.begin_result(&grant.row);
         let app_name = target.name.clone();
         let mut job = BuildJob {
+            install_revision: self.plugin.revision.clone(),
             pipeline,
             target,
             grant,
@@ -1245,6 +1260,7 @@ impl Context<'_> {
 /// checks, and the two kinds of process launch. The document window provides it in the app; the
 /// tests provide a stand-in that runs the stub companion.
 pub(super) trait BuildHost {
+    fn current_revision(&self, job: &BuildJob) -> Result<catalog::InstallRevision, String>;
     fn cache(&self) -> Result<PathBuf, String>;
     fn app_data(&self) -> Result<PathBuf, String>;
     fn stopped(&self) -> &AtomicBool;
@@ -1274,6 +1290,10 @@ pub(super) trait BuildHost {
 }
 
 impl BuildHost for WebviewWindow {
+    fn current_revision(&self, job: &BuildJob) -> Result<catalog::InstallRevision, String> {
+        Plugin::read(self.app_handle(), &job.grant.row.plugin_id).map(|plugin| plugin.revision)
+    }
+
     fn cache(&self) -> Result<PathBuf, String> {
         cache(self.app_handle())
     }
@@ -1360,6 +1380,7 @@ impl BuildHost for WebviewWindow {
 }
 
 pub(super) struct BuildJob {
+    pub(super) install_revision: catalog::InstallRevision,
     pub(super) pipeline: Pipeline,
     pub(super) target: App,
     pub(super) grant: Authorization,
@@ -1468,6 +1489,17 @@ impl CandidateOutputs {
 }
 
 impl BuildJob {
+    // Called inside the arm's launch gate, after target verification.
+    fn launch<T>(
+        &self,
+        host: &impl BuildHost,
+        start: impl FnOnce() -> T,
+    ) -> Result<T, runner::Failure> {
+        self.install_revision
+            .launch(|| host.current_revision(self), start)
+            .map_err(|error| runner::Failure::new(RunCode::BadParam, error))
+    }
+
     fn folders(&self, host: &impl BuildHost) -> Result<BuildFolders, JobError> {
         let cache = host.cache().map_err(JobError::Refused)?;
         let workspace = if self.pipeline.uses_workspace() {
@@ -1511,7 +1543,7 @@ impl BuildJob {
                         runner::Output::Temporary(path) if runner::verified_output(&files.root, path) => (path.as_path(), false),
                         runner::Output::Temporary(_) => return Ok(None),
                     };
-                    Ok(Some(host.open(current, self.platform, path, workspace_output)))
+                    self.launch(host, || Some(host.open(current, self.platform, path, workspace_output)))
                 })
             })?
             .map_err(|_| stopped())??;
@@ -1650,7 +1682,7 @@ impl BuildJob {
         host.authorized(self, &proof.0, |current| {
             proof
                 .launch_step(&self.build, first, || {
-                    host.spawn(current, args, cwd, deadline)
+                    self.launch(host, || host.spawn(current, args, cwd, deadline))?
                 })
                 .map_err(|_| stopped())?
         })?
@@ -1778,7 +1810,8 @@ impl BuildJob {
             },
             |args, cwd, first, step_deadline| {
                 host.authorized(self, &proof.0, |current| {
-                    let start = || host.spawn(current, args, cwd, step_deadline);
+                    let start =
+                        || self.launch(host, || host.spawn(current, args, cwd, step_deadline))?;
                     // Only the first step of the first attempt uses the click's allowance. Every
                     // later step and attempt needs the same click to be still live.
                     let first_launch = index == 0 && first;

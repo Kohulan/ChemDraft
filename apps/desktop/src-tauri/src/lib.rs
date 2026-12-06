@@ -1523,7 +1523,7 @@ pub fn run() {
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(dialogs);
     let builder = builder
-        .plugin(tauri_plugin_fs::init())
+        .plugin(app_handoff::ordered_filesystem())
         // Host-owned network transport for the allowlisted plugin-update catalog. Installed plugin
         // workers remain under connect-src 'self' and never receive this capability.
         .plugin(tauri_plugin_http::init());
@@ -1587,7 +1587,7 @@ pub fn run() {
                 }
             }
             if webview.label() == MAIN_WINDOW_LABEL && matches!(payload.event(), PageLoadEvent::Started) {
-                webview.state::<app_handoff::State>().discard_menu_invocations();
+                webview.state::<app_handoff::State>().discard_menu_invocations(false);
             }
             if is_input_focus_window_label(webview.label())
                 && matches!(payload.event(), PageLoadEvent::Started)
@@ -1667,7 +1667,8 @@ pub fn run() {
                         if !prompt_waits_for_user(&QUIT) {
                             // Hiding keeps the app alive, so end the window's menu clicks here:
                             // running companion work launches and opens nothing more.
-                            window.state::<app_handoff::State>().discard_menu_invocations();
+                            // Dock reopen reuses this webview and its synchronized menu.
+                            window.state::<app_handoff::State>().discard_menu_invocations(true);
                             dialog_windows::dismiss_owned(window.app_handle(), "ownerClose");
                             if let Err(error) = window.hide() {
                                 eprintln!("Could not hide ChemDraft main window: {error}");
@@ -1681,7 +1682,7 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         // Quitting waits for the document's flush; launch nothing meanwhile.
-                        window.state::<app_handoff::State>().discard_menu_invocations();
+                        window.state::<app_handoff::State>().discard_menu_invocations(false);
                         request_quit(window.app_handle());
                     }
                     WindowEvent::Destroyed => {
@@ -18701,10 +18702,15 @@ mod tests {
                 .and_then(serde_json::Value::as_array)
                 .unwrap_or_else(|| panic!("{permission_id} should declare an allow scope"));
 
-            for expected_path in [
-                "$APPDATA/installed-plugins.json",
-                "$APPDATA/installed-plugins.json.tmp",
-            ] {
+            let expected_paths: &[&str] = if permission_id == "fs:allow-rename" {
+                &[
+                    "$APPDATA/installed-plugins.json.tmp",
+                    "$APPDATA/installed-plugins.json",
+                ]
+            } else {
+                &["$APPDATA/installed-plugins.json.tmp"]
+            };
+            for &expected_path in expected_paths {
                 expect_true(paths.iter().any(|entry| {
                     entry.pointer("/path").and_then(serde_json::Value::as_str)
                         == Some(expected_path)

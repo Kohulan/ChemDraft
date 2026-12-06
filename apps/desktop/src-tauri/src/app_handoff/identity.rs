@@ -680,15 +680,29 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_readable_signature_on_a_tampered_executable_is_refused() {
-        use std::io::{Seek, SeekFrom, Write};
         let parent = TestDirectory::new();
         let path = parent.0.join("Test");
         fs::copy("/usr/bin/true", &path).unwrap();
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start(20 * 1024)).unwrap();
-        file.write_all(b"changed bytes").unwrap();
-        drop(file);
+        let signed = Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            signed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+        assert!(signature(&path).unwrap().is_some());
+        let mut bytes = fs::read(&path).unwrap();
+        let loader = b"/usr/lib/dyld";
+        let offset = bytes
+            .windows(loader.len())
+            .position(|part| part == loader)
+            .unwrap();
+        bytes[offset + 1] ^= 1;
+        fs::write(&path, bytes).unwrap();
         assert!(Command::new("/usr/bin/codesign")
             .arg("-d")
             .arg(&path)

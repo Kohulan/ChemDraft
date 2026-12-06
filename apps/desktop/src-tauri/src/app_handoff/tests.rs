@@ -877,6 +877,84 @@ fn temporary_files_use_portable_stems_and_only_remove_old_host_directories() {
 }
 
 #[test]
+fn the_residual_assistant_risk_records_the_release_decision_and_revisit() {
+    let comment = include_str!("mod.rs");
+    assert!(comment.contains("owner accepted this residual risk for 1.2.4 on 2026-12-06"));
+    assert!(comment.contains("//! Revisit before the Crystal Builder plugin ships."));
+}
+
+#[test]
+fn home_file_writes_deny_the_consent_store_and_in_place_catalog_edits() {
+    let capability: Value =
+        serde_json::from_str(include_str!("../../capabilities/default.json")).unwrap();
+    let permissions = capability["permissions"].as_array().unwrap();
+    let allows_home = |permission: &Value| {
+        permission["allow"]
+            .as_array()
+            .is_some_and(|allow| allow.iter().any(|entry| entry["path"] == "$HOME/**"))
+    };
+    for required in [
+        "fs:allow-open",
+        "fs:allow-write-file",
+        "fs:allow-write-text-file",
+    ] {
+        assert!(permissions
+            .iter()
+            .any(|p| p["identifier"] == required && allows_home(p)));
+    }
+    for permission in permissions {
+        let Some(identifier) = permission["identifier"].as_str() else {
+            continue;
+        };
+        if !allows_home(permission)
+            || !matches!(
+                identifier,
+                "fs:allow-open"
+                    | "fs:allow-create"
+                    | "fs:allow-write"
+                    | "fs:allow-write-file"
+                    | "fs:allow-write-text-file"
+                    | "fs:allow-mkdir"
+                    | "fs:allow-remove"
+                    | "fs:allow-rename"
+                    | "fs:allow-copy-file"
+                    | "fs:allow-truncate"
+                    | "fs:allow-ftruncate"
+            )
+        {
+            continue;
+        }
+        let denied = permission["deny"].as_array().expect(identifier);
+        for root in [
+            "$APPDATA",
+            "$APPLOCALDATA",
+            "$DATA/org.chemdraft.desktop",
+            "$DATA/org.chemdraft.desktop.dev",
+            "$LOCALDATA/org.chemdraft.desktop",
+            "$LOCALDATA/org.chemdraft.desktop.dev",
+        ] {
+            let mut protected = vec!["app-handoff", "app-handoff/**", "installed-plugins.json"];
+            // pluginStagingFs writes package bytes and the catalog temp file from the renderer.
+            if identifier != "fs:allow-write-file" {
+                protected.extend(["installed-plugins", "installed-plugins/**"]);
+            }
+            if identifier != "fs:allow-write-text-file" {
+                protected.push("installed-plugins.json.tmp");
+            }
+            for suffix in protected {
+                let path = format!("{root}/{suffix}");
+                assert!(
+                    denied
+                        .iter()
+                        .any(|entry| entry == &path || entry["path"] == path),
+                    "{identifier} must deny {path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn provenance_follows_the_native_build_identifier() {
     let dir = TestDir::new();
     let stable = catalog::is_development_build("org.chemdraft.desktop");
@@ -3604,7 +3682,7 @@ fn later_attempts_require_the_same_used_and_still_live_menu_click() {
         .is_err());
 
     for stop in [
-        (|state: &State| state.discard_all()) as fn(&State),
+        (|state: &State| state.discard_all(false)) as fn(&State),
         |state| state.disarm(PLUGIN),
         |state| {
             state.arm(PLUGIN, COMMAND, Instant::now()).unwrap();
@@ -3691,6 +3769,7 @@ enum Moment {
 /// `consent`, only while the consent store still holds the grant), every process is the stub
 /// companion, and opening only records the file.
 struct StubHost<'a> {
+    catalog: Option<&'a Path>,
     cache: PathBuf,
     /// The quit flag: `State::stopped` of the endpoint whose click runs the build (see `quit_flag`),
     /// which `State::shutdown` sets, or else a flag nothing sets. As in the app, a launch-time check
@@ -3713,6 +3792,7 @@ const CONSENT_GONE: &str = "The build's consent was revoked.";
 impl<'a> StubHost<'a> {
     fn new(cache: &Path, event: impl FnMut(Moment) + 'a) -> Self {
         Self {
+            catalog: None,
             cache: cache.to_owned(),
             stopped: &NEVER_QUITS,
             checks: Cell::new(0),
@@ -3738,6 +3818,13 @@ impl<'a> StubHost<'a> {
 }
 
 impl BuildHost for StubHost<'_> {
+    fn current_revision(&self, job: &BuildJob) -> Result<catalog::InstallRevision, String> {
+        match self.catalog {
+            Some(base) => catalog::load(base, PLUGIN, true).map(|plugin| plugin.revision),
+            None => Ok(job.install_revision.clone()),
+        }
+    }
+
     fn cache(&self) -> Result<PathBuf, String> {
         Ok(self.cache.clone())
     }
@@ -3816,6 +3903,7 @@ impl BuildHost for StubHost<'_> {
 
 fn stub_job(build: ApprovedBuild) -> BuildJob {
     BuildJob {
+        install_revision: Default::default(),
         pipeline: pipeline(),
         target: stored_target(true),
         grant: stored_grant().into(),
@@ -3892,7 +3980,10 @@ fn click_enders() -> Vec<ClickEnder> {
             .unwrap();
     }
     vec![
-        ("reload or close", State::discard_all as fn(&State)),
+        (
+            "reload or close",
+            (|state: &State| state.discard_all(false)) as fn(&State),
+        ),
         ("the same command armed again", rearm),
         ("another command of the plugin armed", arm_other),
         ("plugin consent cleared", |arms| arms.disarm(PLUGIN)),
@@ -4034,7 +4125,7 @@ fn closing_the_document_window_stops_running_work_but_not_the_next_click() {
     let host = StubHost::new(&dir.0, |now| {
         if now == Moment::Exited(4) {
             // What the document window's close request does on every platform.
-            state.discard_menu_invocations();
+            state.discard_menu_invocations(false);
         }
     });
     let result = ended(stub_job(approved.clone()).run(&host, &proof));
@@ -4065,6 +4156,48 @@ fn closing_the_document_window_stops_running_work_but_not_the_next_click() {
 }
 
 #[test]
+#[cfg(any(target_os = "macos", windows))]
+fn document_close_voids_arms_and_preserves_the_menu_for_dock_reopen() {
+    let state = Endpoint::default();
+    let now = Instant::now();
+    state.retain_menu_commands([(COMMAND.into(), true)].into());
+    let arm = || {
+        state.arms.arm_assistant(
+            PLUGIN,
+            "request",
+            "build-first",
+            now,
+            Duration::from_secs(30),
+            || {
+                let mut revision = installed_revision()?;
+                revision.menu_commands.push(COMMAND.into());
+                Ok(revision)
+            },
+        )
+    };
+    let token = arm().unwrap();
+    let old = state
+        .arms
+        .for_call(&token, now, true)
+        .unwrap()
+        .submit(now)
+        .unwrap();
+    old.record_consent(true).unwrap();
+    let hidden = cfg!(target_os = "macos");
+    state.discard_menu_invocations(hidden);
+    assert!(old
+        .launch(|| panic!("launched a hidden window's old arm"))
+        .is_err());
+    if hidden {
+        let fresh = arm().unwrap();
+        assert_ne!(fresh.nonce, token.nonce);
+        assert!(state.arms.for_call(&fresh, now, false).is_ok());
+    } else {
+        assert!(arm().is_err());
+    }
+}
+
+#[test]
 fn the_document_window_close_request_stops_handoff_work_on_every_platform() {
     let lib = include_str!("../lib.rs");
     let blocks: Vec<&str> = lib
@@ -4075,9 +4208,11 @@ fn the_document_window_close_request_stops_handoff_work_on_every_platform() {
         .take(2)
         .collect();
     assert_eq!(blocks.len(), 2, "the macOS and the other main-window arms");
-    for block in blocks {
+    for (block, keep_menu) in blocks.into_iter().zip([true, false]) {
         assert!(
-            block.contains("window.state::<app_handoff::State>().discard_menu_invocations();"),
+            block.contains(&format!(
+                "window.state::<app_handoff::State>().discard_menu_invocations({keep_menu});"
+            )),
             "{block}"
         );
     }

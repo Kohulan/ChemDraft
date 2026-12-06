@@ -165,7 +165,7 @@ const ENDS: [End; 7] = [
 impl End {
     fn run(self, state: &Endpoint, arm: &Arm, proof: &Submission) {
         match self {
-            Self::WindowClosed => state.discard_menu_invocations(),
+            Self::WindowClosed => state.discard_menu_invocations(false),
             Self::Quit => state.shutdown(),
             Self::Rearmed => {
                 state.arms.arm(PLUGIN, COMMAND, Instant::now()).unwrap();
@@ -405,6 +405,78 @@ fn ending_a_click_waits_for_a_file_send_already_inside_the_boundary() {
         assert_eq!(race.events, [Event::Launched, Event::Ended], "{end:?}");
         assert!(race.waited, "{end:?}: ending the click did not wait");
         assert!(proof.assert_used().is_err(), "{end:?}");
+    }
+}
+
+#[test]
+fn a_catalog_commit_waits_for_a_launch_that_verified_the_install() {
+    let expected = installed_revision().unwrap();
+    let dir = TestDir::new();
+    let staged = dir.0.join("installed-plugins.json.tmp");
+    let current = dir.0.join("installed-plugins.json");
+    fs::write(&staged, b"new").unwrap();
+    fs::write(&current, b"old").unwrap();
+    let result = race(
+        |pause| {
+            expected.launch(installed_revision, || {
+                pause.inside();
+                fs::read(&current).unwrap()
+            })
+        },
+        || catalog::commit(|| fs::rename(&staged, &current)).unwrap(),
+    );
+    assert_eq!(result.result.unwrap(), b"old");
+    assert!(result.waited);
+    assert_eq!(result.events, [Event::Launched, Event::Ended]);
+    assert_eq!(fs::read(current).unwrap(), b"new");
+}
+
+#[test]
+fn spending_or_voiding_an_arm_while_the_picker_waits_discards_its_choice() {
+    for void in [false, true] {
+        let dir = TestDir::new();
+        let store = Store::new(&dir.0);
+        let (send, _) = allow_send_and_build(&store);
+        let path = dir.0.join("app-handoff").join("consents.json");
+        let before = fs::read(&path).unwrap();
+        let state = Endpoint::default();
+        let (arm, proof) = shown_click(&state, None);
+        thread::scope(|threads| {
+            let (start, ready) = mpsc::channel();
+            let (waiting, queued) = mpsc::channel();
+            let picker = threads.spawn(|| {
+                let ready = ready;
+                ready.recv_timeout(GUARD).unwrap();
+                lock_wait::on_wait(move || {
+                    let _ = waiting.send(());
+                });
+                state.arms.save_picker_choice(PLUGIN, &arm, || {
+                    let mut chosen = stored_target(false);
+                    chosen.path = dir.0.join("Different app");
+                    arm.pick(&store, PLUGIN, chosen, |_| None)
+                        .unwrap()
+                        .ok_or_else(|| "picker ended".into())
+                })
+            });
+            store
+                .with_grant(&send, |current| {
+                    start.send(()).unwrap();
+                    queued.recv_timeout(GUARD).unwrap();
+                    if void {
+                        assert_eq!(arm.submit(Instant::now()).err().unwrap(), RACE);
+                        assert!(proof.launch(|| panic!("void arm launched")).is_err());
+                    } else {
+                        assert_eq!(
+                            proof.launch(|| current.app_path.clone()).unwrap(),
+                            send.app_path
+                        );
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            assert!(picker.join().unwrap().is_err());
+        });
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 }
 

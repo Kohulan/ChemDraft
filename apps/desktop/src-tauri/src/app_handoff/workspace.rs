@@ -140,6 +140,7 @@ pub(super) fn output(
     if !path.is_absolute() {
         return Err("must be an absolute file path");
     }
+    validate_reported_components(path)?;
     // Anchor the reported path before touching the filesystem. In particular, an unrelated UNC
     // path from Windows stdout must never cause a network lookup.
     let relative =
@@ -173,6 +174,26 @@ pub(super) fn output(
     Ok(file)
 }
 
+fn validate_reported_components(path: &Path) -> Result<(), &'static str> {
+    if path
+        .components()
+        .enumerate()
+        .any(|(index, component)| match component {
+            Component::ParentDir => true,
+            Component::CurDir => index > 0,
+            Component::Normal(name) => name.to_str().is_none_or(|name| {
+                name.chars().any(temp_files::unsafe_name_char)
+                    || (cfg!(windows)
+                        && (name.ends_with(['.', ' ']) || temp_files::reserved_name(name)))
+            }),
+            Component::Prefix(_) | Component::RootDir => false,
+        })
+    {
+        return Err("contains an unsafe path component");
+    }
+    Ok(())
+}
+
 pub(super) fn is_current(directory: &Path) -> bool {
     temp_files::safe_dir(directory).is_ok()
         && directory.canonicalize().is_ok_and(|path| path == directory)
@@ -184,4 +205,19 @@ use super::windows_process::relative_path;
 #[cfg(not(windows))]
 fn relative_path<'a>(directory: &Path, path: &'a Path) -> Option<&'a Path> {
     path.strip_prefix(directory).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_reported_components;
+    use std::path::Path;
+
+    #[test]
+    fn parent_component_is_rejected_before_workspace_containment() {
+        let path = Path::new("/workspace/../escaped.cif");
+        assert_eq!(
+            validate_reported_components(path),
+            Err("contains an unsafe path component")
+        );
+    }
 }

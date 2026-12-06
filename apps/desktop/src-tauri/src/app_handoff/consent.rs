@@ -471,9 +471,29 @@ impl Store {
         &self,
         plugin: &str,
         app: App,
-        mut read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
+        read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
     ) -> io::Result<String> {
-        let _lock = LOCK.lock().unwrap();
+        self.pick_guarded(plugin, app, read_companion, || Some(()))
+            .map(|id| id.expect("unconditional setup picker"))
+    }
+
+    pub(super) fn pick_guarded<G>(
+        &self,
+        plugin: &str,
+        app: App,
+        mut read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
+        guard: impl FnOnce() -> Option<G>,
+    ) -> io::Result<Option<String>> {
+        let _lock = super::arming::wait_lock(&LOCK).unwrap();
+        let persist = |document: Option<Document>, id| {
+            let Some(_guard) = guard() else {
+                return Ok(None);
+            };
+            if let Some(document) = document {
+                self.write(document)?;
+            }
+            Ok(Some(id))
+        };
         let mut document = self.read()?;
         // Legacy stores can already have aliases after a companion change. Reuse the first
         // unambiguous match so later grants cannot change which ID a re-pick returns.
@@ -506,10 +526,7 @@ impl Store {
                     changed = true;
                 }
             }
-            if changed {
-                self.write(document)?;
-            }
-            return Ok(id);
+            return persist(changed.then_some(document), id);
         }
         if document.quarantined_rows.iter().any(matches_app) {
             return Err(io::Error::other(Conflict));
@@ -522,8 +539,7 @@ impl Store {
             app.identity,
             None,
         ));
-        self.write(document)?;
-        Ok(id)
+        persist(Some(document), id)
     }
 
     #[cfg(test)]

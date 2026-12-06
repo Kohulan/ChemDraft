@@ -1,7 +1,56 @@
 use super::{command_line::Pipeline, temp_files};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 use tauri::{AppHandle, Manager};
+
+fn install_gate() -> MutexGuard<'static, ()> {
+    static GATE: Mutex<()> = Mutex::new(());
+    super::arming::wait_lock(&GATE).unwrap_or_else(PoisonError::into_inner)
+}
+
+// installedPluginStore.ts commits by renaming its temporary catalog. The pinned
+// fs plugin performs rename synchronously. Keep its ACL/path checks and the rename
+// together in the same gate used for the final install check and process start.
+pub(super) fn commit<T>(rename: impl FnOnce() -> T) -> T {
+    let _commit = install_gate();
+    rename()
+}
+
+pub(crate) fn ordered_filesystem<R: tauri::Runtime>() -> impl tauri::plugin::Plugin<R> {
+    CatalogFs(tauri_plugin_fs::init())
+}
+
+// tauri-plugin-fs 2.5.1 registers setup, invocation and drag/drop event hooks.
+struct CatalogFs<P>(P);
+
+impl<R: tauri::Runtime, P: tauri::plugin::Plugin<R>> tauri::plugin::Plugin<R> for CatalogFs<P> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn initialize(
+        &mut self,
+        app: &AppHandle<R>,
+        config: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.initialize(app, config)
+    }
+
+    fn on_event(&mut self, app: &AppHandle<R>, event: &tauri::RunEvent) {
+        self.0.on_event(app, event)
+    }
+
+    fn extend_api(&mut self, invoke: tauri::ipc::Invoke<R>) -> bool {
+        if invoke.message.command() == "rename" {
+            commit(|| self.0.extend_api(invoke))
+        } else {
+            self.0.extend_api(invoke)
+        }
+    }
+}
 
 pub(super) const OFFICIAL_COMPANION_PLUGINS: &[(&str, &str)] = &[(
     "org.chemdraft.handoff.crystalBuilder",
@@ -87,6 +136,19 @@ pub(super) struct InstallRevision {
 }
 
 impl InstallRevision {
+    pub(super) fn launch<T>(
+        &self,
+        read: impl FnOnce() -> Result<InstallRevision, String>,
+        start: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let _launch = install_gate();
+        if read().as_ref() == Ok(self) {
+            Ok(start())
+        } else {
+            Err("The app handoff plugin installation changed before launch.".into())
+        }
+    }
+
     /// Withdrawal cancels menu-contributing plugins. A menu command can be disabled by the
     /// current selection while its plugin remains installed and active.
     pub fn menus_withdrawn(&self, menu: &std::collections::HashMap<String, bool>) -> bool {

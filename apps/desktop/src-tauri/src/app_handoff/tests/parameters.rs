@@ -400,36 +400,40 @@ fn withdrawing_a_plugins_menus_voids_its_existing_assistant_tokens() {
     assert!(authorize_call(&state, assistant_call(&token), now).is_err());
 }
 
-#[test]
-fn a_changed_or_missing_install_retires_the_assistant_arm_even_if_the_catalog_is_restored() {
-    let dir = TestDir::new();
-    let package = dir.0.join("installed-plugins").join(PLUGIN);
+fn install_fixture(dir: &Path) -> impl Fn(Option<char>) + '_ {
+    let package = dir.join("installed-plugins").join(PLUGIN);
     fs::create_dir_all(&package).unwrap();
     fs::write(
         package.join("manifest.json"),
         json!({
             "id": PLUGIN, "version":"1.0.0", "name":"Test",
             "permissions":["apps.handoff","native.execute","assistant.tools.share"],
-            "contributes":{"assistantTools":[{"name":"build"}]}
+            "contributes":{"assistantTools":[{"name":"build"}],
+                "commands":[{"id":COMMAND}], "menus":[{"commandId":COMMAND}]}
         })
         .to_string(),
     )
     .unwrap();
-    let save = |checksum: Option<char>| {
+    move |checksum: Option<char>| {
         let plugins: Vec<_> = checksum.into_iter().map(|ch| json!({
             "id":PLUGIN, "version":"1.0.0", "stagedPath":format!("installed-plugins/{PLUGIN}"),
             "sourceChecksum":ch.to_string().repeat(64), "installedAt":"today","handoffInstallId":INSTALL_ID
         })).collect();
-        fs::write(
-            dir.0.join("installed-plugins.json"),
-            json!({"version":1,"plugins":plugins}).to_string(),
-        )
-        .unwrap();
-    };
+        let staged = dir.join("installed-plugins.json.tmp");
+        fs::write(&staged, json!({"version":1,"plugins":plugins}).to_string()).unwrap();
+        catalog::commit(|| fs::rename(staged, dir.join("installed-plugins.json"))).unwrap();
+    }
+}
+
+#[test]
+fn a_changed_or_missing_install_retires_the_assistant_arm_even_if_the_catalog_is_restored() {
+    let dir = TestDir::new();
+    let save = install_fixture(&dir.0);
     let plugin = || catalog::load(&dir.0, PLUGIN, true);
     for replacement in [Some('b'), None] {
         save(Some('a'));
         let state = State::default();
+        state.retain_menu_commands([(COMMAND.into(), true)].into());
         let now = Instant::now();
         let token = state
             .arm_assistant(
@@ -456,6 +460,92 @@ fn a_changed_or_missing_install_retires_the_assistant_arm_even_if_the_catalog_is
             .is_err());
         assert!(authorize_call(&state, assistant_call(&token), now).is_err());
     }
+}
+
+#[test]
+fn a_compatible_install_committed_during_verification_refuses_the_pending_launch() {
+    let dir = TestDir::new();
+    let save = install_fixture(&dir.0);
+    save(Some('a'));
+    let read = || catalog::load(&dir.0, PLUGIN, true);
+    let now = Instant::now();
+    let state = State::default();
+    state.retain_menu_commands([(COMMAND.into(), true)].into());
+    let token = state
+        .arm_assistant(
+            PLUGIN,
+            "request",
+            "build-first",
+            now,
+            Duration::from_secs(30),
+            || Ok(read()?.revision),
+        )
+        .unwrap();
+    let proof = authorize_call(&state, assistant_call(&token), now)
+        .unwrap()
+        .submission
+        .unwrap();
+    let mut job = stub_job(build("small"));
+    job.install_revision = read().unwrap().revision;
+    proof.bind_build(&job.build).unwrap();
+    proof.record_consent(true).unwrap();
+    let (verified, wait_verified) = std::sync::mpsc::channel();
+    let (committed, wait_committed) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(move || {
+            wait_verified.recv_timeout(Duration::from_secs(5)).unwrap();
+            save(Some('b'));
+            committed.send(()).unwrap();
+        });
+        let mut host = StubHost::new(&dir.0, |moment| {
+            if moment == Moment::Check(1) {
+                proof.0.verify_install(read()).unwrap();
+                verified.send(()).unwrap();
+                wait_committed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        host.catalog = Some(&dir.0);
+        assert_eq!(
+            ended(job.run(&host, &proof)),
+            Ended::Failed(
+                RunCode::BadParam,
+                "The app handoff plugin installation changed before launch.".into(),
+                None
+            )
+        );
+        assert!(host.spawned.take().is_empty());
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "macos", windows))]
+fn file_send_refuses_a_compatible_install_committed_after_target_verification() {
+    let dir = TestDir::new();
+    let save = install_fixture(&dir.0);
+    save(Some('a'));
+    let read = || catalog::load(&dir.0, PLUGIN, true).map(|plugin| plugin.revision);
+    let revision = read().unwrap();
+    let (platform, path, _) = install_stub(&dir.0);
+    let target = App::read(platform, &path, None).unwrap();
+    let now = Instant::now();
+    let state = State::default();
+    let proof = state
+        .arm(PLUGIN, COMMAND, now)
+        .unwrap()
+        .submit(now)
+        .unwrap();
+    proof.show_box().unwrap();
+    let opened = Cell::new(false);
+    target
+        .with_verified_launch(platform, None, |_| {
+            save(Some('b'));
+            assert_eq!(
+                proof.launch_file(&revision, read, || opened.set(true)),
+                Err("The app handoff plugin installation changed before launch.".into()),
+            );
+        })
+        .unwrap();
+    assert!(!opened.get());
 }
 
 #[test]

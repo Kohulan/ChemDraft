@@ -14,7 +14,7 @@ pub(super) const LABEL_CHARACTERS: usize = 80;
 pub(super) const SEQUENCE_LIMIT: Duration = Duration::from_secs(1200);
 
 const BAD_RETRY: &str = "A companion retry needs an input, one or two alternative inputs of up to 1 MiB, a declared step, and a label of up to 80 visible characters.";
-const PATH_LABEL: &str = "A companion retry label cannot look like a file path: no backslash, \"file:\", word starting with \"/\", or drive letter such as \"C:/\".";
+const PATH_LABEL: &str = "A companion retry label cannot look like a file path: no backslash, \"file:\", or \"/\" at the start or after a non-letter, non-digit character, except after a parenthesized screw axis such as P2(1)/c. The label [local path removed] is also refused.";
 
 /// Request-shape checks made before any box is shown or process started.
 ///
@@ -412,6 +412,18 @@ pub(super) fn run_sequence<A, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authoring_describes_pattern_cost_and_path_label_rule() {
+        let docs = include_str!("../../../../../docs/plugin-architecture/AUTHORING.md");
+        assert!(docs.contains("a negated class 2 + floor(items / 8)"));
+        assert!(docs.contains("`/` at the start or after a non-letter, non-digit character"));
+        assert!(docs.contains("a parenthesized screw axis such as `P2(1)/c`"));
+        assert!(
+            PATH_LABEL.contains("\"/\" at the start or after a non-letter, non-digit character")
+        );
+        assert!(PATH_LABEL.contains("a parenthesized screw axis such as P2(1)/c"));
+    }
 
     fn check(first: &str, alternatives: Vec<String>) -> Result<Vec<Input>, String> {
         let first = Input {

@@ -415,9 +415,9 @@ The SDK and native host accept the same patterns, with the same meaning in JavaS
 - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (n ≤ m ≤ 1000) are each optionally lazy (`?`)
   and follow a literal, escape, `.`, class or group, never an anchor or another quantifier.
 - The expanded size of at most 1000 keeps the native automaton within its compile limit. Each atom
-  counts 1 (an anchor 0; `.` and a negated class 2 because they span Unicode); a group counts the sum
-  of its alternatives, and a quantifier multiplies by its upper bound, or its lower bound plus one
-  when unbounded.
+  counts 1 (an anchor 0; `.` 2; a negated class 2 + floor(items / 8)). An item is a literal, an
+  escape, a range or a literal `-`. A group counts the sum of its alternatives, and a quantifier
+  multiplies by its upper bound, or its lower bound plus one when unbounded.
 
 ### Named inputs and candidate batches
 
@@ -506,7 +506,9 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   (no control or invisible format characters, no line breaks, no leading or trailing spaces), and one
   finite number. The host reads the condition from the report the plugin receives, after it removes
   local paths, so a label that looks like a path is refused with `bad-param`: one containing a
-  backslash or `file:`, a word starting with `/`, or a drive such as `C:/`. The step must belong to the pipeline. After an attempt **completes**, the host looks
+  backslash or `file:`, or `/` at the start or after a non-letter, non-digit character, except after
+  a parenthesized screw axis such as `P2(1)/c`. The replacement label `[local path removed]` is also
+  refused. The step must belong to the pipeline. After an attempt **completes**, the host looks
   in that step's JSON report only at `tables[i].rows[j]`: the report must be an object whose `tables`
   is an array. A table that is not an object with a `rows` array, and a row that is not an object,
   contributes nothing. A row matches when its `label` string equals the declared label exactly.

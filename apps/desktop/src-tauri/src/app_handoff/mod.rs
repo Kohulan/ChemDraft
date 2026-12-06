@@ -2,16 +2,12 @@
 //! receives the nonce for that click. Code running in the document's JavaScript realm
 //! can still instrument the relay during a real click (handoff plan, ruling 10).
 //!
-//! Assistant arming has a separate trust boundary. Send, plugin enablement and the
-//! per-tool invocation ID live in the document controller. The arm IPC carries neither
-//! a Rust-observed Send nor the authenticated MCP session and pending call that dispatched
-//! the tool. An installed manifest proves the package declares the tool and permissions.
-//! Withdrawing a plugin's menus retires its assistant arms. The menu model itself is
-//! synchronized by the renderer, and plugins can also declare tools without menus.
-//! A compromised main realm can therefore claim a call without a live invocation,
-//! misrepresent a disabled plugin's menu registration, and use a remembered approval.
-//! The nonce, launch gate and deadline restrict an issued arm's use. Authenticating
-//! the start requires a native dispatch proof and a trusted plugin lifecycle signal.
+//! The owner accepted this residual risk for 1.2.4 on 2026-12-06. The document
+//! controller supplies assistant invocations and plugin menu state, so a compromised
+//! main webview can mint an assistant arm and reuse a remembered approval.
+//! Write scopes protect the consent file, and catalog commits share the launch gate.
+//! The renderer still supplies the catalog and staged manifests.
+//! Revisit before the Crystal Builder plugin ships.
 
 mod arming;
 mod catalog;
@@ -43,6 +39,7 @@ mod windows_process;
 mod wire_tests;
 
 pub(crate) use arming::MenuInvocation;
+pub(crate) use catalog::ordered_filesystem;
 pub(crate) use dialogs::{Action as DialogAction, KIND as DIALOG_KIND};
 pub(crate) use endpoint::{arm_native_menu, cleanup, State};
 

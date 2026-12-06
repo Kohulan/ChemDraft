@@ -11,11 +11,11 @@
 //! gate has started its process or open before the invalidation returns. An arm can only be
 //! dropped once no `Submission` holds it, so dropping one never races a launch.
 //!
-//! The gate holds only the liveness check and starting the process or open (`Command::spawn`, and
+//! A launch holds the gate for its liveness and install checks and process or open start (`Command::spawn`, and
 //! on Windows attaching the job and resuming the suspended child). No receipt, output or exit is
 //! waited for inside it: a child whose job or resume fails is killed there without a wait and
 //! reaped on a thread of its own (`runner::ChildProcess::start`). So an invalidating caller, the
-//! main thread included, waits at most for one process to start.
+//! main thread included, does not wait for a running process to finish.
 //!
 //! Locks, outermost first. Each is only taken while holding locks above it, never below:
 //!
@@ -24,16 +24,20 @@
 //!    and retires all arms under this lock, ordering it against arming;
 //! 2. the consent store's `LOCK` (`consent.rs`), held through grant and app verification and
 //!    launch. Revoke and clear release it before retiring any arms;
-//! 3. an arm's `stage`, held by a first launch around the gate, by `disarm_consent` and a duplicate
-//!    `submit` around their invalidation, and briefly elsewhere;
-//! 4. an arm's `gate`, held across the live check and process or open start.
+//! 3. an arm's `stage`, held by a first launch or picker save around the gate, by `disarm_consent`
+//!    and a duplicate `submit` around their invalidation, and briefly elsewhere;
+//! 4. an arm's `gate`, held across a live picker save or the live check and process or open start;
+//! 5. the catalog's install gate, held through the final revision check and launch. A catalog
+//!    commit takes this gate alone.
 //!
 //! Only leaf locks such as the invalidation channel and the live process registry are
-//! acquired under the gate. No code inside the gate waits on the main thread.
+//! acquired within the final install check and launch. No code inside the gates waits on the main thread.
 
 use super::{
     catalog::{InstallRevision, Plugin},
+    consent::{Row, Store},
     endpoint::CandidateOutputs,
+    identity::{App, ExecutableIdentity},
     temp_files,
     wire::{Candidate, Input, RetryCondition},
 };
@@ -508,9 +512,11 @@ impl State {
     }
 
     /// Ends every click (the document window closed or reloaded). Later clicks arm again.
-    pub(super) fn discard_all(&self) {
+    pub(super) fn discard_all(&self, keep_menu_snapshot: bool) {
         let mut registry = wait_lock(&self.arms).unwrap();
-        registry.menu.clear();
+        if !keep_menu_snapshot {
+            registry.menu.clear();
+        }
         for (_, arm) in registry.active.drain() {
             arm.invalidate();
         }
@@ -528,6 +534,25 @@ impl State {
 }
 
 impl Arm {
+    pub(super) fn pick(
+        &self,
+        store: &Store,
+        plugin: &str,
+        chosen: App,
+        read_companion: impl FnMut(&Row) -> Option<ExecutableIdentity>,
+    ) -> std::io::Result<Option<String>> {
+        store.pick_guarded(plugin, chosen, read_companion, || {
+            // The consent lock is already held. Order the save against spending the
+            // arm (stage) and invalidation (gate), including a duplicate submission.
+            let stage = self.stage.lock().unwrap();
+            let gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
+            (matches!(*stage, Stage::Ready | Stage::Pending { .. })
+                && !*self.invalidated.borrow()
+                && Instant::now() < self.expires)
+                .then_some((stage, gate))
+        })
+    }
+
     pub(super) fn invocation(&self, plugin: &str) -> MenuInvocation {
         MenuInvocation {
             plugin_id: plugin.into(),
@@ -654,6 +679,15 @@ impl Arm {
 }
 
 impl Submission {
+    pub(super) fn launch_file<T>(
+        &self,
+        revision: &InstallRevision,
+        read: impl FnOnce() -> Result<InstallRevision, String>,
+        open: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        self.launch(|| revision.launch(read, open))?
+    }
+
     pub(super) fn bind_consent(&self, id: String) -> Result<(), String> {
         let mut stage = self.0.stage.lock().unwrap();
         match &mut *stage {
