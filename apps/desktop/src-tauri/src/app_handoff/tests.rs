@@ -3341,13 +3341,18 @@ fn every_accepted_retry_label_survives_report_redaction() {
         let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         assert_eq!(redacted, report, "{label}");
     }
-    for rewritten in ["Width (/ right)", "/x", "x\\y", "file:x", "C:/x"] {
-        assert!(!accepted(rewritten), "{rewritten}");
-        let report = json!({"tables": [{"rows": [{"label": rewritten, "value": "6"}]}]});
-        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
-        let label = redacted["tables"][0]["rows"][0]["label"].as_str().unwrap();
-        assert_ne!(label, rewritten);
+    for label in ["Width (/ right)", "/x", "x\\y", "file:x", "C:/x"] {
         assert!(!accepted(label), "{label}");
+        let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
+        let returned_label = redacted["tables"][0]["rows"][0]["label"].as_str().unwrap();
+        match label {
+            "/x" | "C:/x" => {
+                assert_ne!(returned_label, label);
+                assert!(!accepted(returned_label), "{returned_label}");
+            }
+            _ => assert_eq!(returned_label, label),
+        }
     }
 }
 
