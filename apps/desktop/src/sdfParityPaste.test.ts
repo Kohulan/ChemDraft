@@ -297,6 +297,17 @@ describe("refusals that recovery does not change", () => {
     expectRefusal(document, result, "clipboard.molfile_parse_failed", missingCounts);
   });
 
+  it("keeps the original refusal, quickly, when the separator count passes the recovery cap", () => {
+    const document = createPhase4Document();
+    const text = [...D, ...Array<string>(500_000).fill(S), ...CL].join(LF);
+    const started = Date.now();
+    const result = applyClipboardPastePayload(document, {
+      kind: "molfile", format: "molfile-v2000", text, sourceType: "text/plain", warnings: []
+    }, point, {});
+    expect(Date.now() - started).toBeLessThan(5000);
+    expectRefusal(document, result, "clipboard.molfile_parse_failed", missingCounts);
+  });
+
   it("keeps the no-atoms refusal when an unreadable piece is detected", () => {
     refuse(["M  END", ...X.slice(1), S, ...F].join(LF), "clipboard.molfile_parse_failed", noAtoms);
   });

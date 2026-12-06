@@ -1255,11 +1255,22 @@ interface SdClipboardRecord {
   nonblank: boolean;
 }
 
+/** Recovery looks at no more pieces than this (the CLI's batch job cap); above it the whole-text refusal stands. */
+const MAX_SD_RECOVERY_PIECES = 500;
+
 /**
  * Split SD text at each whole `$$$$` line (spaces and tabs allowed around it) and classify every
- * piece on its own. The separator line belongs to neither piece. Undefined without a separator.
+ * nonblank piece on its own; blank pieces are dropped without being classified. The separator line
+ * belongs to neither piece. Undefined without a separator, or when the text may hold more than
+ * MAX_SD_RECOVERY_PIECES pieces (counted by a cheap substring scan before any splitting, which can
+ * only over-count, so a huge run of separators never reaches the split).
  */
 function readSdClipboardRecords(text: string): SdClipboardRecord[] | undefined {
+  let marks = 0;
+  for (let at = text.indexOf("$$$$"); at !== -1; at = text.indexOf("$$$$", at + 4)) {
+    marks += 1;
+    if (marks >= MAX_SD_RECOVERY_PIECES) return undefined;
+  }
   const lines = normalizeClipboardText(text).split("\n");
   const pieces: string[][] = [[]];
   let separated = false;
@@ -1272,7 +1283,9 @@ function readSdClipboardRecords(text: string): SdClipboardRecord[] | undefined {
     }
   }
   if (!separated) return undefined;
-  return pieces.map((pieceLines) => {
+  const records: SdClipboardRecord[] = [];
+  for (const pieceLines of pieces) {
+    if (!pieceLines.some((line) => /[^ \t]/.test(line))) continue;
     const piece = pieceLines.join("\n");
     const format = detectMolfileFormat(piece);
     let readable = false;
@@ -1283,8 +1296,9 @@ function readSdClipboardRecords(text: string): SdClipboardRecord[] | undefined {
         readable = false;
       }
     }
-    return { text: piece, format, readable, nonblank: pieceLines.some((line) => /[^ \t]/.test(line)) };
-  });
+    records.push({ text: piece, format, readable, nonblank: true });
+  }
+  return records;
 }
 
 /**

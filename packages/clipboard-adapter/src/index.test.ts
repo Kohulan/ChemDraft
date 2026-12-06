@@ -1398,4 +1398,14 @@ describe("findSingleReadableSdRecord", () => {
     expect(findSingleReadableSdRecord([...D, S, ...BAD, S, ...CL].join(LF))).toBeUndefined();
     expect(findSingleReadableSdRecord([...D, S, ...D].join(LF))).toBeUndefined();
   });
+
+  it("caps recovery at 500 pieces and refuses a huge run of separators quickly", () => {
+    const run = (separators: number) => [...D, ...Array<string>(separators).fill(S), ...CL].join(LF);
+    // 499 separators make 500 pieces, 498 of them blank: still recovered, blanks never counted.
+    expect(findSingleReadableSdRecord(run(499))).toEqual(chlorine(1));
+    expect(findSingleReadableSdRecord(run(500))).toBeUndefined();
+    const started = Date.now();
+    expect(findSingleReadableSdRecord(run(2_000_000))).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
 });
