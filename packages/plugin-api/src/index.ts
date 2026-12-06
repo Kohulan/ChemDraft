@@ -9,7 +9,7 @@ import {
   PluginHandoffRunCompanionResultSchema as legacyCompanionResult,
   type PluginAppsAPI as LegacyPluginAppsAPI
 } from "./appHandoff";
-import { isSupportedCompanionPattern } from "./companionPattern";
+import { companionPatternAssertionIssue, isSupportedCompanionPattern } from "./companionPattern";
 import { SharedAssistantToolContributionSchema, SharedAssistantToolPermission } from "./sharedAssistantTools";
 export { PluginPanelReportLimits, snapshotPanelReport } from "./reportLimits";
 export * from "./appHandoff";
@@ -99,9 +99,9 @@ const companionParameterPattern = z.string().max(400).refine(pattern => {
   } catch {
     return false;
   }
-}, "Use an anchored companion parameter pattern of up to 200 characters in the supported grammar: " +
+}, pattern => ({ message: companionPatternAssertionIssue(pattern) ?? "Use an anchored companion parameter pattern of up to 200 characters in the supported grammar: " +
   "literals, escaped punctuation, '.', classes, groups, alternation and quantifiers, without lookaround, " +
-  "backreferences, named groups, inline flags or class escapes such as \\d.");
+  "backreferences, named groups, inline flags or class escapes such as \\d." }));
 
 export const PluginCompanionParameterSchema = z.object({
   name: companionParameterName,
