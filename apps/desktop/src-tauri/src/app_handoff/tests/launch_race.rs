@@ -1189,3 +1189,167 @@ fn a_cancelled_quit_leaves_later_clicks_working() {
     assert!(!flow.in_progress());
     claim("after the cancelled prompt's grace");
 }
+
+/// An assistant click approved for `approved`, with `timeout` left to live. Remembered consent
+/// stands in for the consent box.
+fn assistant_build_click(
+    state: &State,
+    approved: &ApprovedBuild,
+    timeout: Duration,
+) -> (Arc<Arm>, Submission) {
+    let now = Instant::now();
+    let invocation = state
+        .arm_assistant(
+            PLUGIN,
+            "request-build",
+            "run_build-invocation-one",
+            now,
+            timeout,
+            installed_revision,
+        )
+        .unwrap();
+    let arm = state.for_call(&invocation, now, true).unwrap();
+    let proof = arm.submit(now).unwrap();
+    proof.record_consent(true).unwrap();
+    proof.bind_build(approved).unwrap();
+    (arm, proof)
+}
+
+/// Runs `job` for an assistant click. At `at`, outside the launch boundary and while the click is
+/// still live, a catalog commit takes the install gate and keeps it until the click's deadline has
+/// passed. The launch that follows enters the arm's launch gate while the click is live, then waits
+/// for the install gate; once it has it, the click has expired. Returns the outcome, the processes
+/// started, the files opened, and how many times the host was asked to start a process or open a
+/// file once the gate was taken (`Launching` or `Opening` after `at`).
+fn run_expiring_at_the_install_gate(
+    job: impl FnOnce(&StubHost<'_>) -> Ended,
+    deadline: Instant,
+    at: Moment,
+) -> (Ended, Vec<String>, usize, usize) {
+    let dir = TestDir::new();
+    let (go_tx, go) = mpsc::channel::<()>();
+    let (held_tx, held) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let waited = Arc::new(AtomicBool::new(false));
+    let asked = Cell::new(0);
+    let outcome = thread::scope(|scope| {
+        let holder = scope.spawn(move || {
+            if go.recv_timeout(GUARD).is_ok() {
+                catalog::commit(|| {
+                    held_tx.send(()).unwrap();
+                    let _ = released.recv_timeout(GUARD);
+                });
+            }
+        });
+        let mut take_gate = Some(|| {
+            assert!(Instant::now() < deadline, "the click expired before {at:?}");
+            go_tx.send(()).unwrap();
+            held.recv_timeout(GUARD).unwrap();
+            let waited = waited.clone();
+            // Runs on this thread when the launch has to wait for the install gate.
+            lock_wait::on_wait(move || {
+                waited.store(true, Ordering::SeqCst);
+                while Instant::now() <= deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let _ = release.send(());
+            });
+        });
+        let host = StubHost::new(&dir.0, |now| match now {
+            now if now == at => {
+                if let Some(take_gate) = take_gate.take() {
+                    take_gate();
+                }
+            }
+            Moment::Launching(_) | Moment::Opening if take_gate.is_none() => {
+                asked.set(asked.get() + 1);
+            }
+            _ => {}
+        });
+        let ended = job(&host);
+        lock_wait::on_wait(|| {});
+        let outcome = (ended, host.spawned.take(), host.opened.take().len());
+        drop(host);
+        join_within(holder, "the catalog commit");
+        outcome
+    });
+    assert!(
+        waited.load(Ordering::SeqCst),
+        "the launch never waited for the install gate"
+    );
+    assert!(Instant::now() > deadline);
+    let (ended, spawned, opened) = outcome;
+    (ended, spawned, opened, asked.get())
+}
+
+#[test]
+fn an_assistant_build_step_that_expires_waiting_for_the_install_gate_starts_nothing() {
+    let _guard = companion_test_guard();
+    rust_stub();
+    let state = State::default();
+    let approved = build("small");
+    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_millis(500));
+    let (ended, spawned, opened, asked) = run_expiring_at_the_install_gate(
+        |host| ended(stub_job(approved).run(host, &proof)),
+        arm.deadline(),
+        Moment::Check(1),
+    );
+    assert_eq!(asked, 0, "an expired click asked to start a step");
+    assert_eq!(
+        spawned,
+        Vec::<String>::new(),
+        "an expired click started a step"
+    );
+    assert_eq!(opened, 0);
+    assert_eq!(ended, stopped_after(None));
+}
+
+#[test]
+fn an_assistant_candidate_step_that_expires_waiting_for_the_install_gate_starts_nothing() {
+    let _guard = companion_test_guard();
+    rust_stub();
+    let state = State::default();
+    let mut approved = build("small");
+    approved.open_output = false;
+    approved.candidates = vec![super::super::wire::Candidate::default(); 2].into();
+    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_millis(500));
+    let (ended, spawned, opened, asked) = run_expiring_at_the_install_gate(
+        |host| {
+            ended(stub_job(approved).run_candidates(
+                host,
+                &proof,
+                Instant::now() + Duration::from_secs(60),
+            ))
+        },
+        arm.deadline(),
+        Moment::Check(1),
+    );
+    assert_eq!(asked, 0, "an expired click asked to start a candidate step");
+    assert_eq!(
+        spawned,
+        Vec::<String>::new(),
+        "an expired click started a candidate step"
+    );
+    assert_eq!(opened, 0);
+    assert_eq!(ended, stopped_after(None));
+}
+
+#[test]
+fn an_assistant_output_open_that_expires_waiting_for_the_install_gate_opens_nothing() {
+    let _guard = companion_test_guard();
+    rust_stub();
+    let state = State::default();
+    let approved = build("small");
+    // Long enough for the three steps to finish before the open.
+    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_secs(5));
+    // The three steps' checks come first; the fourth is the open's.
+    let (ended, spawned, opened, asked) = run_expiring_at_the_install_gate(
+        |host| ended(stub_job(approved).run(host, &proof)),
+        arm.deadline(),
+        Moment::Check(4),
+    );
+    assert_eq!(spawned, STEPS);
+    assert_eq!(asked, 0, "an expired click asked to open its output");
+    assert_eq!(opened, 0, "an expired click opened its output");
+    assert_eq!(ended, stopped_after(None));
+}

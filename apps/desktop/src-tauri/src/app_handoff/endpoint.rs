@@ -1543,7 +1543,10 @@ impl BuildJob {
                         runner::Output::Temporary(path) if runner::verified_output(&files.root, path) => (path.as_path(), false),
                         runner::Output::Temporary(_) => return Ok(None),
                     };
-                    self.launch(host, || Some(host.open(current, self.platform, path, workspace_output)))
+                    // An assistant click can expire while this waits for the install gate.
+                    self.launch(host, || proof.start_if_live(|| host.open(current, self.platform, path, workspace_output)))?
+                        .map(Some)
+                        .ok_or_else(stopped)
                 })
             })?
             .map_err(|_| stopped())??;
@@ -1682,7 +1685,11 @@ impl BuildJob {
         host.authorized(self, &proof.0, |current| {
             proof
                 .launch_step(&self.build, first, || {
-                    self.launch(host, || host.spawn(current, args, cwd, deadline))?
+                    // An assistant click can expire while this waits for the install gate.
+                    self.launch(host, || {
+                        proof.start_if_live(|| host.spawn(current, args, cwd, deadline))
+                    })?
+                    .unwrap_or_else(|| Err(stopped()))
                 })
                 .map_err(|_| stopped())?
         })?
@@ -1810,8 +1817,13 @@ impl BuildJob {
             },
             |args, cwd, first, step_deadline| {
                 host.authorized(self, &proof.0, |current| {
-                    let start =
-                        || self.launch(host, || host.spawn(current, args, cwd, step_deadline))?;
+                    // An assistant click can expire while this waits for the install gate.
+                    let start = || {
+                        self.launch(host, || {
+                            proof.start_if_live(|| host.spawn(current, args, cwd, step_deadline))
+                        })?
+                        .unwrap_or_else(|| Err(stopped()))
+                    };
                     // Only the first step of the first attempt uses the click's allowance. Every
                     // later step and attempt needs the same click to be still live.
                     let first_launch = index == 0 && first;
