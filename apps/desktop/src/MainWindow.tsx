@@ -13601,25 +13601,22 @@ export function MainWindow({
   const pluginPanelStalenessSentRef = useRef(new Map<string, { revision: number; stale: boolean }>());
   const openedPluginPanelWindowsRef = useRef(new Set<string>());
   // Serialize repeated analyzer requests per owning plugin. Reports do not expose an invocation id,
-  // so overlapping runs cannot otherwise prove which late result is older. A monotonic generation
-  // suppresses obsolete status updates while the queue guarantees the newest requested run settles
-  // last; ordinary commands remain serialized only with repeats of that same command.
+  // so overlapping runs cannot otherwise prove which late result is older. Only the last pending
+  // run publishes status. Ordinary commands serialize only with repeats of that same command.
   const pluginCommandQueuesRef = useRef(new Map<string, {
     completion: Promise<void>;
+    pending: Set<Promise<void>>;
+    writeWarningStatuses: string[];
+    started: boolean;
     stop?: AbortController;
     stopping?: boolean;
   }>());
   const [, refreshPluginCommandQueues] = useState(0);
   // Per overlay command: the plugin Stop invocation bound to its current or last stopped request.
   const overlayStopInvocationsRef = useRef(new Map<string, AbortController>());
-  const pluginCommandGenerationsRef = useRef(new Map<string, number>());
   // Per menu-invoked plugin command: the status of each write it made that carried a warning (a lone-H
   // cache kept as stored), so the command's final status, which reports its selection warnings, keeps it.
   const pluginWriteWarningStatusesRef = useRef(new Map<string, string[]>());
-  // Per plugin command queue: the write-warning statuses of its newest requested run. A run a newer
-  // one supersedes publishes no status, so it hands its committed writes' warnings to that run, which
-  // settles after it and publishes them: a committed write's warning is never lost.
-  const pluginCommandLatestWriteWarningsRef = useRef(new Map<string, string[]>());
   // A refused analyzer run opens no report window; this notice says why (see AnalyzerNotice).
   const [analyzerNotice, setAnalyzerNotice] = useState<AnalyzerNotice | undefined>(undefined);
   const analyzerNoticeIdRef = useRef(0);
@@ -14638,8 +14635,7 @@ export function MainWindow({
         return;
       }
       const queued = pluginCommandQueuesRef.current.get(queueKey);
-      const generation = (pluginCommandGenerationsRef.current.get(queueKey) ?? 0) + 1;
-      pluginCommandGenerationsRef.current.set(queueKey, generation);
+      const pending = queued?.pending ?? new Set<Promise<void>>();
       const previous = queued?.completion ?? Promise.resolve();
       const stop = overlayOwned ? new AbortController() : undefined;
       if (stop) {
@@ -14650,21 +14646,15 @@ export function MainWindow({
       }
       // The caller's own signal (the overlay Stop command's), or this overlay request's.
       const signal = stop?.signal ?? options?.signal;
-      // Collected per invocation: the status of each write this run commits with a warning. Kept on
-      // failure too, since a committed write stays on the canvas whatever the command does next.
-      const writeWarningStatuses: string[] = [];
-      pluginCommandLatestWriteWarningsRef.current.set(queueKey, writeWarningStatuses);
-      const superseded = () => {
-        if (!mountedRef.current) return true;
-        if (pluginCommandGenerationsRef.current.get(queueKey) === generation) return false;
-        const latest = pluginCommandLatestWriteWarningsRef.current.get(queueKey);
-        if (latest && latest !== writeWarningStatuses) latest.push(...writeWarningStatuses);
-        return true;
-      };
+      // The last pending run reports warnings from all committed writes in this queue.
+      const writeWarningStatuses = queued?.writeWarningStatuses ?? [];
+      const superseded = () => !mountedRef.current || pending.size > 1;
       const failedStatus = (message: string) => [...writeWarningStatuses, `Plugin command failed: ${message}`].join(" ");
       const run = previous
         .catch(() => undefined)
         .then(async () => {
+          if (stop?.signal.aborted) return;
+          entry.started = true;
           // Collected per invocation: only this command's own selection reads can add to it.
           const selectionWarnings: string[] = [];
           pluginWriteWarningStatusesRef.current.set(commandId, writeWarningStatuses);
@@ -14704,11 +14694,10 @@ export function MainWindow({
         });
       let tracked: Promise<void>;
       tracked = run.finally(() => {
+        pending.delete(tracked);
         const commandSettled = pluginCommandQueuesRef.current.get(commandKey)?.completion === tracked;
         if (pluginCommandQueuesRef.current.get(queueKey)?.completion === tracked) {
           pluginCommandQueuesRef.current.delete(queueKey);
-          pluginCommandGenerationsRef.current.delete(queueKey);
-          pluginCommandLatestWriteWarningsRef.current.delete(queueKey);
         }
         if (commandSettled) {
           pluginCommandQueuesRef.current.delete(commandKey);
@@ -14717,8 +14706,10 @@ export function MainWindow({
           }
         }
       });
-      if (queueKey !== commandKey) pluginCommandQueuesRef.current.set(queueKey, { completion: tracked });
-      pluginCommandQueuesRef.current.set(commandKey, { completion: tracked, stop });
+      pending.add(tracked);
+      const entry = { completion: tracked, pending, writeWarningStatuses, started: false, stop };
+      if (queueKey !== commandKey) pluginCommandQueuesRef.current.set(queueKey, entry);
+      pluginCommandQueuesRef.current.set(commandKey, entry);
       if (stop) refreshPluginCommandQueues(current => current + 1);
       void tracked;
       return;
@@ -14774,10 +14765,19 @@ export function MainWindow({
     }
   };
   const stopOverlayRequest = (pluginId: string, commandId: string) => {
-    const queued = pluginCommandQueuesRef.current.get(`command:${commandId}`);
+    const commandKey = `command:${commandId}`;
+    const queued = pluginCommandQueuesRef.current.get(commandKey);
     if (!queued?.stop || queued.stopping) return;
     queued.stopping = true;
     const request = queued.stop;
+    if (!queued.started) {
+      // No plugin handler has run. Release Send now, leaving the analyzer promise chain in order.
+      request.abort(new Error("Request stopped."));
+      queued.pending.delete(queued.completion);
+      pluginCommandQueuesRef.current.delete(commandKey);
+      refreshPluginCommandQueues(current => current + 1);
+      return;
+    }
     // The plugin's Stop command runs bound to the request it stops (this one), never to whichever
     // request is current when it settles: its signal expires with the fallback, and when the next
     // request for this overlay starts, so a late Stop can neither update that request's overlay nor

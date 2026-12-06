@@ -19,6 +19,7 @@ import {
   type PluginManifest,
   type PluginWorkerHandle
 } from "@chemdraft/plugin-api";
+import { PluginSetupTeardownPendingError } from "@chemdraft/plugin-host";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const storageInvoke = vi.hoisted(() => vi.fn());
@@ -1481,6 +1482,10 @@ describe("plugin storage lifecycle", () => {
 describe("installed plugin setup", () => {
   const setupCommand = pluginSetupCommandId(PLUGIN_ID);
   const apiVersion = "^0.1.29";
+
+  it("exposes the retryable teardown error through the plugin host package", () => {
+    expect(new PluginSetupTeardownPendingError()).toMatchObject({ name: "PluginSetupTeardownPendingError", retryable: true });
+  });
 
   it("returns committed install and update records independently of a pending setup hook", async () => {
     const zip = await createPackage({ manifest: manifestDocument({ apiVersion, setup: true }) });

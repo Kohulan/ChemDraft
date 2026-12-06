@@ -35,6 +35,7 @@ import {
   PluginSetupLifecycle, type PluginSetupAppChooser, type PluginSetupAppChooserFactory,
   type PluginSetupHandler, type PluginSetupResult, type PluginSetupStore
 } from "./pluginSetup";
+export { PluginSetupTeardownPendingError } from "./pluginSetup";
 export type { PluginSetupAppChooser, PluginSetupAppChooserFactory, PluginSetupReceipt, PluginSetupResult, PluginSetupStore } from "./pluginSetup";
 import { untilAborted } from "./abort";
 export { untilAborted } from "./abort";

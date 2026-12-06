@@ -198,9 +198,55 @@ describe("an overlay command that is also an analyzer", () => {
     window.dispatchEvent(new CustomEvent("chemdraft:native-command", { detail: { commandId } }));
   const stopButtons = () => [...overlay().querySelectorAll("button")].filter(item => item.textContent === "Stop");
   const statusText = () => container.querySelector("[data-status-message]")?.textContent ?? "";
+  const refusal = (message: string) => ({ ok: false, error: { code: "test.refused", message } });
+
+  it("accepts a new Send immediately after stopping a queued Send and waits for the running analyzer", async () => {
+    const otherRun = deferred<void>();
+    const send = vi.fn(async (_context: PluginCommandContext) => {});
+    await mount({ [sendId]: send, [otherId]: () => otherRun.promise });
+    try {
+      await act(async () => invokeMenu(otherId));
+      await act(async () => invokeMenu(sendId));
+      await act(async () => button("Stop").click());
+      expect(stopButtons()).toEqual([]);
+
+      const textarea = overlay().querySelector("textarea")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "replacement");
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => button("Send").click());
+      expect(stopButtons()).toHaveLength(1);
+      expect(send).not.toHaveBeenCalled();
+
+      await act(async () => otherRun.resolve());
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]![0].input).toMatchObject({ text: "replacement" });
+      expect(stopButtons()).toEqual([]);
+    } finally {
+      await act(async () => { otherRun.resolve(); native.runtime!.unregisterPlugin(pluginId); });
+    }
+  });
+
+  it("shows the running analyzer's result when the queued overlay request was stopped", async () => {
+    const otherRun = deferred<ReturnType<typeof refusal>>();
+    const send = vi.fn(async () => {});
+    await mount({ [sendId]: send, [otherId]: () => otherRun.promise });
+    try {
+      await act(async () => invokeMenu(otherId));
+      await act(async () => invokeMenu(sendId));
+      await act(async () => button("Stop").click());
+      await act(async () => otherRun.resolve(refusal("original analyzer result")));
+      expect(statusText()).toContain("original analyzer result");
+      expect(container.querySelector(".analyzer-notice")?.textContent).toContain("original analyzer result");
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { otherRun.resolve(refusal("done")); native.runtime!.unregisterPlugin(pluginId); });
+    }
+  });
 
   it("queues a second analyzer run of the plugin behind the overlay request, and the older result never overwrites the newer", async () => {
-    const sendRun = deferred<{ ok: false; message: string }>();
+    const sendRun = deferred<ReturnType<typeof refusal>>();
     const otherRun = deferred<void>();
     const send = vi.fn(async () => sendRun.promise);
     const other = vi.fn(async () => otherRun.promise);
@@ -216,7 +262,7 @@ describe("an overlay command that is also an analyzer", () => {
       expect(stopButtons()).toHaveLength(1);
 
       // The older run settles after the newer was requested: its result is stale and not shown.
-      await act(async () => sendRun.resolve({ ok: false, message: "stale analyzer result" }));
+      await act(async () => sendRun.resolve(refusal("stale analyzer result")));
       expect(other).toHaveBeenCalledOnce();
       expect(statusText()).not.toContain("stale analyzer result");
       expect(container.querySelector(".analyzer-notice")).toBeNull();
@@ -225,7 +271,7 @@ describe("an overlay command that is also an analyzer", () => {
       await act(async () => otherRun.resolve());
     } finally {
       await act(async () => {
-        sendRun.resolve({ ok: false, message: "done" });
+        sendRun.resolve(refusal("done"));
         otherRun.resolve();
         if (native.runtime!.host.getPlugin(pluginId)) native.runtime!.unregisterPlugin(pluginId);
       });
