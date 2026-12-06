@@ -15505,8 +15505,10 @@ export function MainWindow({
   }, [releaseGesturePointer]);
 
   // Snapshot previews enter history only on pointerup. Escape must also disarm the session
-  // and discard the deferred CSS preview used by graphics.
-  const cancelSelectionPointerGesture = useCallback((): string | undefined => {
+  // and discard the deferred CSS preview used by graphics. With a `pointerId` (a lost capture), only
+  // the gesture whose ref holds that pointer ends, with its own machine and readout; another gesture
+  // held on another pointer stays armed. No gesture on that pointer: nothing changes.
+  const cancelSelectionPointerGesture = useCallback((pointerId?: number): string | undefined => {
     const sessions = [
       [objectDragRef, "Move"],
       [nativePartDragRef, "Move"],
@@ -15522,17 +15524,32 @@ export function MainWindow({
     ] as const;
     for (const [ref, label] of sessions) {
       const drag = ref.current;
-      if (!drag) continue;
+      if (!drag || (pointerId !== undefined && drag.pointerId !== pointerId)) continue;
       ref.current = null;
       replacePresentDocument(drag.startDocument);
       clearObjectTransformPreview(drag.pointerId);
-      objectDragMachineRef.current = initialInteractionState();
-      objectRotateMachineRef.current = initialInteractionState();
-      groupTransformMachineRef.current = initialInteractionState();
-      setObjectResizeReadout(undefined);
-      setObjectRotateReadout(undefined);
-      setProjectedPlaneTiltReadout(undefined);
-      setNativeDoubleBondSidePreview(undefined);
+      if (pointerId === undefined) {
+        objectDragMachineRef.current = initialInteractionState();
+        objectRotateMachineRef.current = initialInteractionState();
+        groupTransformMachineRef.current = initialInteractionState();
+        setObjectResizeReadout(undefined);
+        setObjectRotateReadout(undefined);
+        setProjectedPlaneTiltReadout(undefined);
+        setNativeDoubleBondSidePreview(undefined);
+      } else {
+        // Both object move presses and the native-part press start the object-drag machine, so it is
+        // reset only while it still tracks this pointer. The other machines and readouts are one ref's own.
+        if ((ref === objectDragRef || ref === nativePartDragRef) && objectDragMachineRef.current.pointerId === pointerId) {
+          objectDragMachineRef.current = initialInteractionState();
+        }
+        if (ref === objectRotateDragRef) {
+          objectRotateMachineRef.current = initialInteractionState();
+          setObjectRotateReadout(undefined);
+        }
+        if (ref === groupTransformDragRef) groupTransformMachineRef.current = initialInteractionState();
+        if (ref === objectResizeDragRef) setObjectResizeReadout(undefined);
+        if (ref === nativeBondEditDragRef) setNativeDoubleBondSidePreview(undefined);
+      }
       releaseGesturePointer(drag.pointerId);
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
@@ -15543,7 +15560,30 @@ export function MainWindow({
       setArrowEditTargetId(undefined);
       return `${label} canceled`;
     }
-    const region = selectionLassoRef.current ?? selectionMarqueeRef.current;
+    if (pointerId !== undefined) {
+      // Only the region this pointer holds ends, restoring the selection it saved at its press.
+      const lasso = selectionLassoRef.current;
+      const marquee = selectionMarqueeRef.current;
+      const heldRegion = lasso?.pointerId === pointerId ? lasso : marquee?.pointerId === pointerId ? marquee : undefined;
+      if (heldRegion) {
+        setSelectedNativeMoleculeParts(heldRegion.startNativeSelections);
+        if (heldRegion === lasso) {
+          selectionLassoRef.current = null;
+          lassoMachineRef.current = initialInteractionState();
+          setSelectionLasso(undefined);
+        } else {
+          selectionMarqueeRef.current = null;
+          marqueeMachineRef.current = initialInteractionState();
+          setSelectionMarquee(undefined);
+          setEraserSweepPreview(undefined);
+        }
+        releaseGesturePointer(heldRegion.pointerId);
+        assignHoveredNativeDeleteTarget(undefined);
+        setHoveredNativeAtom(undefined);
+        return "Selection canceled";
+      }
+    }
+    const region = pointerId === undefined ? selectionLassoRef.current ?? selectionMarqueeRef.current : undefined;
     if (region) {
       setSelectedNativeMoleculeParts(region.startNativeSelections);
       selectionLassoRef.current = null;
@@ -15558,10 +15598,10 @@ export function MainWindow({
       setHoveredNativeAtom(undefined);
       return "Selection canceled";
     }
-    if (nativeBondDragRef.current) {
-      const pointerId = nativeBondDragRef.current.pointerId;
+    const bondDrag = nativeBondDragRef.current;
+    if (bondDrag && (pointerId === undefined || bondDrag.pointerId === pointerId)) {
       nativeBondDragRef.current = null;
-      releaseGesturePointer(pointerId);
+      releaseGesturePointer(bondDrag.pointerId);
       setNativeDoubleBondSidePreview(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
@@ -15621,6 +15661,65 @@ export function MainWindow({
     setStatus("3D rotate canceled");
     return true;
   }, [clearProjectedPlaneTiltDrag, replacePresentDocument, setSelectedNativeMoleculePart]);
+
+  // Something outside the app (an app switch while the button is held) can take a held pointer away,
+  // so that no pointerup or pointercancel ever reaches the drag: its ref would stay set and Undo and
+  // Redo would stay refused. The gesture whose ref holds the lost pointer ends as its own cancel route
+  // ends it, with no Undo step (Q:undo-guard-stale-ref-after-capture-loss). Not a loss: an owner that
+  // left the document (the event goes to the document), and a capture the app moved to the page, the
+  // canvas region or another owner, which still holds or is about to hold the pointer. A Spin 3D tug
+  // and the Spin press queue are left to their own handling. A normal release nulls each ref in its
+  // pointerup before the browser's own lostpointercapture, which then finds nothing to end.
+  useEffect(() => {
+    const endGestureOnLostCapture = (event: globalThis.PointerEvent) => {
+      // `replacePresentDocument` throws once quit is completing.
+      if (typeof event.pointerId !== "number" || quitMutationFrozenRef.current) return;
+      const pointerId = event.pointerId;
+      if (!(event.target instanceof Element) || !event.target.isConnected) return;
+      if (pointerCaptureOwnersRef.current.get(pointerId)?.hasPointerCapture?.(pointerId) ||
+        pageRef.current?.hasPointerCapture?.(pointerId) || canvasRegionRef.current?.hasPointerCapture?.(pointerId)) return;
+
+      if (nativePlacementDragRef.current?.pointerId === pointerId) {
+        cancelNativePlacementDrag();
+        return;
+      }
+      if (tapeMeasureDragRef.current?.pointerId === pointerId) {
+        setTapeMeasure(undefined);
+        clearTapeMeasureDrag();
+        setStatus("Measurement canceled");
+        return;
+      }
+      if (mechanismArrowDragRef.current?.pointerId === pointerId) {
+        cancelMechanismArrowDrag();
+        setStatus("Electron push arrow canceled");
+        return;
+      }
+      if (graphicCornerRadiusDragRef.current?.pointerId === pointerId) {
+        cancelGraphicCornerRadiusDrag();
+        return;
+      }
+      if (freehandArtDragRef.current?.pointerId === pointerId) {
+        cancelFreehandArtDrag();
+        return;
+      }
+      if (projectedPlaneTiltDragRef.current?.pointerId === pointerId) {
+        cancelProjectedPlaneTiltDrag();
+        return;
+      }
+      if (bezierArtNodeDragRef.current?.pointerId === pointerId) {
+        // As the page's pointercancel: the whole Pen path being drawn is abandoned.
+        const draw = pathArtDrawRef.current;
+        clearNativePathArtDraw();
+        if (draw) setStatus(pathArtDrawStatusLabel(draw.pathKind));
+        return;
+      }
+      const canceled = cancelSelectionPointerGesture(pointerId);
+      if (canceled) setStatus(canceled);
+    };
+    window.addEventListener("lostpointercapture", endGestureOnLostCapture, true);
+    return () => window.removeEventListener("lostpointercapture", endGestureOnLostCapture, true);
+  }, [cancelFreehandArtDrag, cancelGraphicCornerRadiusDrag, cancelMechanismArrowDrag, cancelNativePlacementDrag,
+    cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag]);
 
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current
