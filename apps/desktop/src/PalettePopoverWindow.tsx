@@ -150,22 +150,27 @@ export function PalettePopoverWindow({
     windowsSizeWorkRef.current = work.catch(() => undefined);
     return work;
   };
-  // The anchor monitor's work area and scale, queried while the window sizes itself.
+  // The anchor monitor's work area and scale, queried while the window sizes itself. The same reply
+  // carries this window's visible-frame insets: a Windows window's position includes an invisible
+  // resize border, so clamping the content alone left the visible frame past the work area's edge.
   const anchorArea = (anchor: ToolsetPopoverAnchor | undefined) => {
     if (!anchor) return Promise.resolve(undefined);
     const probe = popoverAnchorProbe(anchor);
     return monitorPlacementAreaAt(probe.x, probe.y).catch(() => undefined);
   };
   // Every popover path places its sized window with this one rule: under (or beside) the anchor,
-  // flipped above when it would cross the work area's bottom and fits there, else clamped inside
-  // it; a window larger than the work area is pinned to its top/left edge (placePopoverWindow).
+  // flipped above when it would cross the work area's bottom and fits there, else clamped so its
+  // VISIBLE frame stays inside it; a window larger than the work area is pinned to its top/left
+  // edge (placePopoverWindow).
   const placeInWorkArea = async (
     anchor: ToolsetPopoverAnchor, size: ToolsetWindowSize | undefined, pageRatio: number,
     area: ReturnType<typeof anchorArea>, isCurrent: () => boolean
   ) => {
-    const workArea = await area;
+    const placement = await area;
     if (!isCurrent()) return;
-    const { x, y } = size ? placePopoverWindow({ anchor, cssSize: size, platform, pageRatio, area: workArea }) : anchor;
+    const { x, y } = size
+      ? placePopoverWindow({ anchor, cssSize: size, platform, pageRatio, area: placement, frame: placement?.frame })
+      : anchor;
     await setCurrentWindowLogicalPosition({ x, y });
   };
   const pendingChoiceRef = useRef<ToolsetPopoverContent | undefined>(undefined);

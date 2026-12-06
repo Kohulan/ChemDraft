@@ -7245,6 +7245,11 @@ struct WindowLogicalPosition {
     x: f64,
     y: f64,
     scale: f64,
+    /// Where the window's visible frame sits relative to its position and content size
+    /// (`monitor_query::VisibleFrameInsets`). The palette tooltip keeps that frame, not its outer
+    /// rectangle or its content, inside the work area; popovers get it with the monitor query.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame: Option<monitor_query::VisibleFrameInsets>,
 }
 
 /// The calling window's outer position in global logical coordinates, read natively.
@@ -7269,6 +7274,7 @@ fn window_logical_position(
         x: position.x,
         y: position.y,
         scale,
+        frame: monitor_query::window_visible_frame(&window),
     })
 }
 

@@ -9,6 +9,7 @@ import {
   placePopoverInWorkArea,
   setCurrentWindowLogicalSize,
   type MonitorLogicalBounds,
+  type PopoverFrameInsets,
   type PaletteTooltipPayload
 } from "./window-manager";
 
@@ -78,13 +79,16 @@ export function placePaletteTooltip(input: {
   width: number;
   height: number;
   bounds?: MonitorLogicalBounds;
+  /** The tooltip window's visible-frame insets (see `PopoverFrameInsets`); none when omitted. */
+  frame?: PopoverFrameInsets;
 }): { x: number; y: number } {
-  const { anchorCenterX, belowY, aboveY, width, height, bounds } = input;
+  const { anchorCenterX, belowY, aboveY, width, height, bounds, frame } = input;
   const { x, y } = placePopoverInWorkArea({
     anchor: { x: anchorCenterX - width / 2, y: belowY, flipY: aboveY },
     size: { width, height },
     workArea: bounds,
-    margin: 4
+    margin: 4,
+    frame
   });
   return { x: Math.round(x), y: Math.round(y) };
 }
@@ -181,7 +185,8 @@ export function PaletteTooltipWindow({
         belowY: payload.belowY,
         aboveY: payload.aboveY,
         ...size,
-        bounds
+        bounds,
+        frame: measurementWindow?.frame
       });
       showTooltipWindow(
         paletteTooltipShowArgs(position, size, platform, payload.sourceToolsetId),
