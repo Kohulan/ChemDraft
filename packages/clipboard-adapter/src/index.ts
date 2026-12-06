@@ -1244,6 +1244,67 @@ export function detectMolfileFormat(text: string): ClipboardMolfileFormat | unde
   return undefined;
 }
 
+interface SdClipboardRecord {
+  /** The piece's lines, normalized and rejoined with LF; no line is trimmed, added or removed. */
+  text: string;
+  /** `detectMolfileFormat` of this piece alone. */
+  format: ClipboardMolfileFormat | undefined;
+  /** Detected, parsed without throwing, and has at least one atom. */
+  readable: boolean;
+  /** Some line holds a character other than a space or tab. */
+  nonblank: boolean;
+}
+
+/**
+ * Split SD text at each whole `$$$$` line (spaces and tabs allowed around it) and classify every
+ * piece on its own. The separator line belongs to neither piece. Undefined without a separator.
+ */
+function readSdClipboardRecords(text: string): SdClipboardRecord[] | undefined {
+  const lines = normalizeClipboardText(text).split("\n");
+  const pieces: string[][] = [[]];
+  let separated = false;
+  for (const line of lines) {
+    if (/^[ \t]*\$\$\$\$[ \t]*$/.test(line)) {
+      separated = true;
+      pieces.push([]);
+    } else {
+      pieces[pieces.length - 1]!.push(line);
+    }
+  }
+  if (!separated) return undefined;
+  return pieces.map((pieceLines) => {
+    const piece = pieceLines.join("\n");
+    const format = detectMolfileFormat(piece);
+    let readable = false;
+    if (format) {
+      try {
+        readable = parseMolfileGraph(piece).atoms.length > 0;
+      } catch {
+        readable = false;
+      }
+    }
+    return { text: piece, format, readable, nonblank: pieceLines.some((line) => /[^ \t]/.test(line)) };
+  });
+}
+
+/**
+ * The one readable MOL record in SD text whose every other piece goes undetected as MOL, with the
+ * number of other nonblank pieces it leaves out. Undefined when there is no separator, no readable
+ * piece, or any other piece is detected as MOL (readable or not).
+ */
+export function findSingleReadableSdRecord(
+  text: string
+): { text: string; format: ClipboardMolfileFormat; leftOut: number } | undefined {
+  const records = readSdClipboardRecords(text);
+  if (!records) return undefined;
+  const readable = records.filter((record) => record.readable);
+  if (readable.length !== 1) return undefined;
+  const chosen = readable[0]!;
+  const others = records.filter((record) => record !== chosen);
+  if (others.some((record) => record.format !== undefined)) return undefined;
+  return { text: chosen.text, format: chosen.format!, leftOut: others.filter((record) => record.nonblank).length };
+}
+
 export function isTextLikeType(type: string): boolean {
   const normalized = type.trim().toLowerCase();
   return textLikeTypePatterns.some((pattern) => normalized === pattern.toLowerCase()) ||
