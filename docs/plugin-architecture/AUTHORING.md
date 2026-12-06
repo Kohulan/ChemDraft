@@ -209,10 +209,11 @@ verified checksum. ChemDraft (dev) also accepts hand-installed packages and lega
 for allowlisted IDs. The native consent box explains when a hand-installed package is accepted only
 because this is a development build. Handoff plugins must run in a Worker. Their own user-started
 native menu commands and host-routed shared assistant tools can authorize handoff.
-The native Build and Send confirmations open with **Remember this decision** unchecked. With the
-box unchecked, the answer applies only to that invocation. Checking it saves either approval or
-refusal for the same plugin, app identity, and pipeline or file send, including assistant runs.
-The user can revoke either decision under **Plugins ▸ Add or Remove Plugins ▸ App handoff consents**.
+The native Build/Send confirmation and the candidate-list confirmation have an unchecked-by-default
+**Remember this decision** box. An unchecked answer asks again next time; a checked approval or refusal
+is lasting, covers menu and assistant runs, and is revocable under **App handoff consents** in the Plugin Manager.
+A remembered approval still shows a warnings-only Continue/Cancel box when a request carries warnings.
+The saved decision applies to the same plugin, app identity, and pipeline or file send.
 The host authenticates the Worker relay for that invocation. One invocation can send
 one file or run one pipeline. A shown host box consumes the allowance even when cancelled.
 Using a remembered approval also consumes the allowance when no box is shown.
@@ -385,13 +386,36 @@ Declare `apiVersion: "^0.1.29"` and both handoff permissions to use the companio
 declare up to eight `parameters` alongside `combinations` or by themselves. Each parameter has `name`,
 `label`, `pattern`, and `maxLength`. Use a lowercase ASCII letter followed by at most 31 ASCII letters
 or digits for the name. Labels are plain text
-up to 60 characters. Patterns must start with `^` and end with `$`, be at most 200 characters,
-and compile in the host's Rust regex engine. The host matches the entire value. Values are safe
+up to 60 characters. Patterns must start with `^` and end with `$` and follow the grammar below.
+The host matches the entire value. Values are safe
 single arguments of up to `maxLength` characters, with a maximum of 64. They start with a letter,
 digit, or underscore and may additionally contain dots, plus signs, hyphens, commas, and equals
 signs. Consecutive dots are refused. An argument can use `{param.topology}` or a fixed prefix such
 as `topology={param.topology}`. Supply one value for every declared parameter. The build and rebuild
 confirmations show each label and value.
+
+### Companion parameter pattern grammar
+
+The SDK and native host accept the same patterns, with the same meaning in JavaScript `RegExp`
+(with the `u` flag) and Rust `regex`:
+
+- Printable ASCII only, at most 200 characters.
+- Literals are printable ASCII except `\ ^ $ . | ? * + ( ) [ ] { }`.
+- Escapes are `\` followed only by one of `\ ^ $ . | ? * + ( ) [ ] { } /` (or `-` inside a class).
+  No `\d`, `\w`, `\s`, `\b`, backreferences, or other escapes.
+- `.` matches any character except a line terminator; `^` and `$` are anchors and `|` is alternation.
+  The host also refuses `\r`, U+2028 and U+2029 for `.` to match both engines.
+- Groups `( … )` and `(?: … )` are never empty. Lookaround, named groups and inline flags are refused.
+- Classes `[…]` and `[^…]` are never empty; they hold literals, escapes and ascending ranges such as
+  `a-z`. A literal `-` goes first or last; `[`, `&`, `~` and a later `^` are refused.
+- Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (n ≤ m ≤ 1000) are each optionally lazy (`?`)
+  and follow a literal, escape, `.`, class or group, never an anchor or another quantifier.
+- The expanded size of at most 1000 keeps the native automaton within its compile limit. Each atom
+  counts 1 (an anchor 0; `.` and a negated class 2 because they span Unicode); a group counts the sum
+  of its alternatives, and a quantifier multiplies by its upper bound, or its lower bound plus one
+  when unbounded.
+
+### Named inputs and candidate batches
 
 Declare `inputs: [{ name, extension }]` on one step for up to 32 named XYZ or CGD files. File names start with an ASCII
 letter and contain at most 32 ASCII letters, digits, or underscores. Names must be unique when
@@ -404,8 +428,8 @@ must be UTF-8 text without NUL. Single XYZ `input` with `{inputStem}`
 is also supported.
 
 Pass one to six `candidates: [{ parameters?, inputs?, input? }]` instead of the top-level parameters and inputs. The same
-`combination`, if required by the pipeline, applies to every candidate. A native confirmation lists
-every candidate in order. The host checks the companion version once, then runs the remaining
+`combination`, if required by the pipeline, applies to every candidate. The native candidate-list
+confirmation lists every candidate in order and follows the consent rule described above. The host checks the companion version once, then runs the remaining
 steps independently for each candidate, continuing after individual failures. The 600-second
 limit covers the entire batch, including preflight. The done result contains a `candidates` array
 with zero-based indexes, candidate status, and completed step reports. A failed candidate includes

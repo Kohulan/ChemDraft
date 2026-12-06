@@ -9,7 +9,8 @@ fn workspace_pipeline() -> Pipeline {
         "workspace={workspaceDir}",
         "{workspaceDir}",
         "{combination.repeat}",
-        "{outputFile:xyz}"
+        "{outputFile:xyz}",
+        "{inputStem}"
     ]);
     for mode in [
         "missing-field",
@@ -183,6 +184,45 @@ fn workspace_json_refuses_bad_reports_and_paths() {
 }
 
 #[test]
+fn an_unsafe_build_folder_reports_the_filesystem_refusal() {
+    for use_workspace in [false, true] {
+        let dir = TestDir::new();
+        let host = StubHost::new(&dir.0, |_| {});
+        let mut job = stub_job(build("small"));
+        let unsafe_dir = if use_workspace {
+            job.pipeline = workspace_pipeline();
+            host.app_data().unwrap().join("companion-workspaces")
+        } else {
+            host.cache().unwrap().join("handoff")
+        };
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        #[cfg(unix)]
+        let expected = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()
+        };
+        #[cfg(windows)]
+        let expected = {
+            let status = std::process::Command::new("icacls")
+                .arg(&unsafe_dir)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            String::from("protected current-user-only DACL")
+        };
+        let arms = State::default();
+        let proof = approved_click(&arms, &job.build);
+        let Ended::Failed(RunCode::WriteFailed, message, _) = ended(job.run(&host, &proof)) else {
+            panic!("expected the private folder check to refuse the build");
+        };
+        assert!(message.contains(&expected), "{message}");
+        assert!(host.spawned.borrow().is_empty());
+    }
+}
+
+#[test]
 fn a_file_from_an_earlier_run_cannot_count_as_a_new_output() {
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
@@ -191,25 +231,26 @@ fn a_file_from_an_earlier_run_cannot_count_as_a_new_output() {
     job.pipeline = workspace_pipeline();
     let workspace =
         workspace::prepare(&host.app_data().unwrap(), PLUGIN, &job.pipeline.id).unwrap();
-    let stale = fs::File::create(workspace.join("shared.cif")).unwrap();
-    stale
-        .set_modified(SystemTime::now() - Duration::from_secs(60))
-        .unwrap();
-    drop(stale);
+    let previous = workspace::attempt(&workspace).unwrap().join("shared.cif");
+    fs::write(&previous, "earlier result").unwrap();
     let proof = approved_click(&arms, &job.build);
     let Ended::Failed(RunCode::BadOutput, message, _) = ended(job.run(&host, &proof)) else {
         panic!("expected stale output to fail");
     };
-    assert!(message.contains("before this companion run started"));
+    assert!(
+        message.contains("does not point to an existing file"),
+        "{message}"
+    );
+    assert_eq!(fs::read_to_string(previous).unwrap(), "earlier result");
     assert!(host.opened.borrow().is_empty());
 }
 
 #[test]
 fn workspace_candidate_keeps_its_own_output_and_returns_a_relative_receipt() {
     for (mode, selected, expected) in [
-        ("shared", 0, None), // Candidate 1 overwrote the file that candidate 0 reported.
-        ("shared", 1, Some("shared.cif")),
-        ("small", 0, Some("demo.CIF")),
+        ("shared", 0, "shared.cif"),
+        ("shared", 1, "shared.cif"),
+        ("small", 0, "demo.CIF"),
     ] {
         let dir = TestDir::new();
         let host = StubHost::new(&dir.0, |_| {});
@@ -221,7 +262,10 @@ fn workspace_candidate_keeps_its_own_output_and_returns_a_relative_receipt() {
             input: job.build.input.take(),
             ..Default::default()
         };
-        job.build.candidates = vec![candidate.clone(), candidate].into();
+        let mut second = candidate.clone();
+        let second_text = XYZ.replace("C 0 0 0", "C 1 0 0");
+        second.input.as_mut().unwrap().text.clone_from(&second_text);
+        job.build.candidates = vec![candidate, second].into();
         let workspace =
             workspace::prepare(&host.app_data().unwrap(), PLUGIN, &job.pipeline.id).unwrap();
         let proof = approved_click(&arms, &job.build);
@@ -242,16 +286,15 @@ fn workspace_candidate_keeps_its_own_output_and_returns_a_relative_receipt() {
                 include_filed: Some(true),
             },
         );
-        if let Some(expected) = expected {
-            let OpenResult::Opened { filed: Some(filed) } = opened.unwrap() else {
-                panic!("expected a workspace-relative path");
-            };
-            let files = host.opened.borrow();
-            assert_eq!(Path::new(&filed).file_name().unwrap(), expected);
-            assert_eq!(workspace.join(&filed), files[0]);
-        } else {
-            assert!(opened.err().unwrap().contains("output changed"));
-            assert!(host.opened.borrow().is_empty());
+        let OpenResult::Opened { filed: Some(filed) } = opened.unwrap() else {
+            panic!("expected a workspace-relative path");
+        };
+        let files = host.opened.borrow();
+        assert_eq!(Path::new(&filed).file_name().unwrap(), expected);
+        assert_eq!(workspace.join(&filed), files[0]);
+        if mode == "shared" {
+            let text = fs::read_to_string(&files[0]).unwrap();
+            assert_eq!(text, if selected == 0 { XYZ } else { &second_text });
         }
     }
 }
@@ -283,7 +326,15 @@ fn workspace_candidate_is_rechecked_before_opening() {
     ));
     assert!(host.opened.borrow().is_empty());
 
-    let filed = workspace.join("Filed results");
+    let attempts: Vec<_> = workspace
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one private candidate directory");
+    };
+    let filed = attempt.join("Filed results");
     let outside = dir.0.join("outside");
     fs::rename(&filed, &outside).unwrap();
     link_dir(&outside, &filed);

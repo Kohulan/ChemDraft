@@ -43,9 +43,9 @@ or inserting a table also requires `document.read`, `selection.read`, `document.
 committed insertions. Writes join the request's labelled undo entry.
 
 An owner that declares `apps.handoff` and `native.execute` needs a host-authorized relay scoped to
-the shared invocation. App handoff provenance checks still apply. The native Build or Send confirmation
-has an unchecked-by-default **Remember this decision** box. Unchecked answers ask again next time;
-checked approval or refusal persists for both menu and assistant runs and can be revoked in Plugin
-Manager under **App handoff consents**. A remembered approval still shows a warnings-only
-Continue/Cancel box when a request has warnings. Ending the request, cancelling the call or reaching its deadline
+the shared invocation. App handoff provenance checks still apply. The native Build/Send confirmation and the candidate-list confirmation
+have an unchecked-by-default **Remember this decision** box. An unchecked answer asks again next time;
+a checked approval or refusal is lasting, covers menu and assistant runs, and is revocable under
+**App handoff consents** in the Plugin Manager. A remembered approval still shows a warnings-only Continue/Cancel
+box when a request carries warnings. Ending the request, cancelling the call or reaching its deadline
 cancels its Worker capabilities and disarms the relay.

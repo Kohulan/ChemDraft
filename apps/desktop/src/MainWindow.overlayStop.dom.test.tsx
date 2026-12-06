@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginCommandContext } from "@chemdraft/plugin-api";
 import { MainWindow } from "./MainWindow";
+import { OVERLAY_BUSY_MESSAGE } from "./plugins/pluginCanvasOverlayControls";
 import { createPhase4Document } from "./documentWorkflow";
 import { deferred } from "./testSupport/deferred";
 import { MemoryStorage } from "./testSupport/memoryStorage";
@@ -152,6 +153,110 @@ describe("overlay Stop is bound to the request it stops", () => {
       await act(async () => {
         runs.forEach(run => run.resolve());
         lateStopA.resolve();
+        if (native.runtime!.host.getPlugin(pluginId)) native.runtime!.unregisterPlugin(pluginId);
+      });
+    }
+  });
+});
+
+describe("an overlay command that is also an analyzer", () => {
+  // A ^0.1.28 plugin may name one command as both its overlay's command and an analyzer. 1.2.4
+  // serialized every analyzer run of a plugin, so a later run neither overlaps an earlier one nor
+  // loses its report to it; the overlay's pending state and Stop stay keyed by the command.
+  const pluginId = "org.example.dual";
+  const sendId = "plugin.dual.send";
+  const otherId = "plugin.dual.other";
+  const overlayId = "overlay.dual.chat";
+
+  async function mount(handlers: Record<string, (context: PluginCommandContext) => Promise<unknown>>) {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<MainWindow initialDocument={createPhase4Document("Dual")}
+      initialPaletteMode="hidden" initialRulersVisible={false} nativePalette={false} />));
+    await act(async () => {
+      native.runtime!.registerPlugin({
+        id: pluginId, name: "Dual", version: "1", apiVersion: "^0.1.28", entry: "index.js", permissions: ["ui.canvas", "ui.menu"],
+        contributes: {
+          commands: [{ id: sendId, title: "Send" }, { id: otherId, title: "Other analysis" }],
+          menus: [
+            { id: "menu.dual.send", title: "Send", location: "plugins", commandId: sendId },
+            { id: "menu.dual.other", title: "Other analysis", location: "plugins", commandId: otherId }
+          ],
+          analyzers: [
+            { id: "analyzer.dual.send", title: "Send analysis", commandId: sendId },
+            { id: "analyzer.dual.other", title: "Other analysis", commandId: otherId }
+          ],
+          canvasOverlays: [{ id: overlayId, title: "Dual", commandId: sendId, icon: "data:image/png;base64,YQ==",
+            prompt: { kind: "prompt", id: "prompt", label: "Ask", commandId: sendId } }]
+        }
+      }, { commandHandlers: handlers });
+    });
+    await act(async () => overlay().querySelector<HTMLButtonElement>(".plugin-canvas-overlay-icon")!.click());
+  }
+  const invokeMenu = (commandId: string) =>
+    window.dispatchEvent(new CustomEvent("chemdraft:native-command", { detail: { commandId } }));
+  const stopButtons = () => [...overlay().querySelectorAll("button")].filter(item => item.textContent === "Stop");
+  const statusText = () => container.querySelector("[data-status-message]")?.textContent ?? "";
+
+  it("queues a second analyzer run of the plugin behind the overlay request, and the older result never overwrites the newer", async () => {
+    const sendRun = deferred<{ ok: false; message: string }>();
+    const otherRun = deferred<void>();
+    const send = vi.fn(async () => sendRun.promise);
+    const other = vi.fn(async () => otherRun.promise);
+    await mount({ [sendId]: send, [otherId]: other });
+    try {
+      await act(async () => invokeMenu(sendId));
+      expect(send).toHaveBeenCalledOnce();
+      expect(stopButtons()).toHaveLength(1);
+
+      // The plugin's other analyzer waits for the running overlay request.
+      await act(async () => invokeMenu(otherId));
+      expect(other).not.toHaveBeenCalled();
+      expect(stopButtons()).toHaveLength(1);
+
+      // The older run settles after the newer was requested: its result is stale and not shown.
+      await act(async () => sendRun.resolve({ ok: false, message: "stale analyzer result" }));
+      expect(other).toHaveBeenCalledOnce();
+      expect(statusText()).not.toContain("stale analyzer result");
+      expect(container.querySelector(".analyzer-notice")).toBeNull();
+      // The overlay request is over, so its Stop is gone even while the other analyzer runs.
+      expect(stopButtons()).toEqual([]);
+      await act(async () => otherRun.resolve());
+    } finally {
+      await act(async () => {
+        sendRun.resolve({ ok: false, message: "done" });
+        otherRun.resolve();
+        if (native.runtime!.host.getPlugin(pluginId)) native.runtime!.unregisterPlugin(pluginId);
+      });
+    }
+  });
+
+  it("keeps a queued overlay request pending and stoppable, and busy against a repeat, while another analyzer runs", async () => {
+    const otherRun = deferred<void>();
+    const sendRun = deferred<void>();
+    const send = vi.fn(async () => sendRun.promise);
+    const other = vi.fn(async () => otherRun.promise);
+    await mount({ [sendId]: send, [otherId]: other });
+    try {
+      await act(async () => invokeMenu(otherId));
+      expect(other).toHaveBeenCalledOnce();
+      expect(stopButtons()).toEqual([]);
+
+      await act(async () => invokeMenu(sendId));
+      expect(send).not.toHaveBeenCalled();
+      expect(stopButtons()).toHaveLength(1);
+      await act(async () => invokeMenu(sendId));
+      expect(statusText()).toContain(OVERLAY_BUSY_MESSAGE);
+
+      await act(async () => otherRun.resolve());
+      expect(send).toHaveBeenCalledOnce();
+      await act(async () => sendRun.resolve());
+      expect(stopButtons()).toEqual([]);
+    } finally {
+      await act(async () => {
+        otherRun.resolve();
+        sendRun.resolve();
         if (native.runtime!.host.getPlugin(pluginId)) native.runtime!.unregisterPlugin(pluginId);
       });
     }

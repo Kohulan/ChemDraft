@@ -10699,9 +10699,11 @@ impl PluginNativeMenuItems {
     ) -> Result<(), String> {
         // Native menu clicks and updates are dispatched on the UI thread. Retire
         // affected clicks at their launch gates before publishing or mutating the model.
-        handoff.retain_menu_commands(|command| {
-            items.iter().any(|item| item.id == command && item.enabled)
-        });
+        let mut commands = HashMap::new();
+        for item in &items {
+            *commands.entry(item.id.clone()).or_insert(false) |= item.enabled;
+        }
+        handoff.retain_menu_commands(commands);
         let previous = self.0.lock().unwrap().clone();
         let result = apply_menu_update(
             needs_rebuild,

@@ -47,7 +47,12 @@ fn file_hash(file: &mut fs::File) -> io::Result<String> {
 }
 
 impl ExecutableIdentity {
-    fn measure(path: PathBuf, held: &mut Vec<fs::File>) -> io::Result<Self> {
+    fn measure(
+        path: &Path,
+        signed_object: &Path,
+        held: &mut Vec<fs::File>,
+        unreadable: Error,
+    ) -> Result<Self, Error> {
         let mut options = fs::OpenOptions::new();
         #[cfg(windows)]
         {
@@ -55,12 +60,12 @@ impl ExecutableIdentity {
             use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
             options.share_mode(FILE_SHARE_READ);
         }
-        let mut file = temp_files::open_plain_with(&path, &mut options)?;
-        let sha256 = file_hash(&mut file)?;
-        let signing_identity = signature(&path)?;
+        let mut file = temp_files::open_plain_with(path, &mut options).map_err(|_| unreadable)?;
+        let sha256 = file_hash(&mut file).map_err(|_| unreadable)?;
+        let signing_identity = signature(signed_object)?;
         held.push(file);
         Ok(Self {
-            path,
+            path: path.to_owned(),
             sha256,
             signing_identity,
             extra: BTreeMap::new(),
@@ -85,17 +90,36 @@ pub(super) enum Error {
     Missing,
     Changed,
     ToolMissing,
+    #[cfg(any(windows, target_os = "macos"))]
+    Signature(&'static str),
+    #[cfg(windows)]
+    WinTrust(i32),
 }
 
 impl Error {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
         match self {
+            #[cfg(any(windows, target_os = "macos"))]
+            Self::Signature(message) => message,
+            #[cfg(windows)]
+            Self::WinTrust(status) => {
+                use windows_sys::Win32::Foundation::{CERT_E_UNTRUSTEDROOT, TRUST_E_BAD_DIGEST};
+                let reason = match status {
+                    TRUST_E_BAD_DIGEST => "the executable digest does not match its signature",
+                    CERT_E_UNTRUSTEDROOT => "the publisher certificate has an untrusted root",
+                    _ => "Windows did not establish trust in the signature",
+                };
+                return format!(
+                    "Authenticode verification failed: {reason} (WinVerifyTrust 0x{status:08X})."
+                );
+            }
             Self::Missing => "The chosen app is missing. Choose it again.",
             Self::Changed => "The chosen app or its companion changed. Choose the app again.",
             Self::ToolMissing => {
                 "The declared companion executable is missing or leaves the app folder."
             }
         }
+        .to_owned()
     }
 }
 
@@ -189,7 +213,7 @@ impl App {
             }
             _ => return Err(Error::Changed),
         };
-        let main = ExecutableIdentity::measure(main, held).map_err(|_| Error::Changed)?;
+        let main = ExecutableIdentity::measure(&main, &path, held, Error::Changed)?;
         let companion = pipeline
             .map(|pipeline| {
                 let relative = pipeline
@@ -197,7 +221,7 @@ impl App {
                     .map_err(|_| Error::ToolMissing)?;
                 let tool = temp_files::plain_path(root, &relative, false)
                     .map_err(|_| Error::ToolMissing)?;
-                ExecutableIdentity::measure(tool, held).map_err(|_| Error::ToolMissing)
+                ExecutableIdentity::measure(&tool, &tool, held, Error::ToolMissing)
             })
             .transpose()?;
         let name = path
@@ -479,22 +503,43 @@ fn plist_key(_path: &Path, _key: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn signature(path: &Path) -> io::Result<Option<String>> {
-    let output = Command::new("/usr/bin/codesign")
-        .args(["-d", "--verbose=4"])
-        .arg(path)
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()?;
-    let details = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        if details.contains("is not signed at all") {
+fn signature(path: &Path) -> Result<Option<String>, Error> {
+    let codesign = |args: &[&str]| {
+        Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(path)
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| Error::Signature("Could not run codesign to verify the macOS signature."))
+    };
+    let verified = if path.is_dir() {
+        codesign(&["--verify", "--strict", "--deep"])?
+    } else {
+        codesign(&["--verify", "--strict"])?
+    };
+    if !verified.status.success() {
+        // Match the complete diagnostic for the selected object. An unsigned nested
+        // component or a path containing diagnostic text must not excuse a broken seal.
+        let unsigned = [
+            path.as_os_str().as_encoded_bytes(),
+            b": code object is not signed at all\n",
+        ]
+        .concat();
+        if verified.stderr == unsigned {
             return Ok(None);
         }
-        return Err(io::Error::other(
-            "Could not inspect the app's macOS signature.",
+        return Err(Error::Signature(
+            "Strict verification of the macOS code signature failed.",
         ));
     }
+    let output = codesign(&["-d", "--verbose=4"])?;
+    if !output.status.success() {
+        return Err(Error::Signature(
+            "Could not inspect the verified macOS signature.",
+        ));
+    }
+    let details = String::from_utf8_lossy(&output.stderr);
     if let Some(team) = details
         .lines()
         .find_map(|line| line.strip_prefix("TeamIdentifier="))
@@ -506,18 +551,30 @@ fn signature(path: &Path) -> io::Result<Option<String>> {
         .lines()
         .find_map(|line| line.strip_prefix("CDHash="))
         .map(|hash| Some(format!("cdhash:{hash}")))
-        .ok_or_else(|| io::Error::other("The app's signature has no code directory hash."))
+        .ok_or(Error::Signature(
+            "The app's signature has no code directory hash.",
+        ))
 }
 
 #[cfg(windows)]
-fn signature(path: &Path) -> io::Result<Option<String>> {
+fn verified_publisher(
+    status: i32,
+    publisher: impl FnOnce() -> Result<String, Error>,
+) -> Result<Option<String>, Error> {
+    use windows_sys::Win32::Foundation::TRUST_E_NOSIGNATURE;
+    match status {
+        0 => publisher().map(Some),
+        TRUST_E_NOSIGNATURE => Ok(None),
+        status => Err(Error::WinTrust(status)),
+    }
+}
+
+#[cfg(windows)]
+fn signature(path: &Path) -> Result<Option<String>, Error> {
     use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::TRUST_E_NOSIGNATURE,
-        Security::{
-            Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE},
-            WinTrust::*,
-        },
+    use windows_sys::Win32::Security::{
+        Cryptography::{CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE},
+        WinTrust::*,
     };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut file = WINTRUST_FILE_INFO {
@@ -543,10 +600,7 @@ fn signature(path: &Path) -> io::Result<Option<String>> {
             &mut action,
             (&mut data as *mut WINTRUST_DATA).cast(),
         );
-        let publisher = (|| {
-            if status == TRUST_E_NOSIGNATURE {
-                return Ok(None);
-            }
+        let publisher = verified_publisher(status, || {
             let state = WTHelperProvDataFromStateData(data.hWVTStateData);
             if !state.is_null() {
                 let signer = WTHelperGetProvSignerFromChain(state, 0, 0, 0);
@@ -575,16 +629,16 @@ fn signature(path: &Path) -> io::Result<Option<String>> {
                                 len,
                             ) == len
                             {
-                                return Ok(Some(String::from_utf16_lossy(&name[..name.len() - 1])));
+                                return Ok(String::from_utf16_lossy(&name[..name.len() - 1]));
                             }
                         }
                     }
                 }
             }
-            Err(io::Error::other(
+            Err(Error::Signature(
                 "Could not read the executable's Authenticode publisher.",
             ))
-        })();
+        });
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(
             ptr::null_mut(),
@@ -596,7 +650,7 @@ fn signature(path: &Path) -> io::Result<Option<String>> {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn signature(_path: &Path) -> io::Result<Option<String>> {
+fn signature(_path: &Path) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
@@ -606,10 +660,56 @@ mod tests {
     use temp_files::TestDirectory;
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn a_readable_signature_on_a_tampered_executable_is_refused() {
+        use std::io::{Seek, SeekFrom, Write};
+        let parent = TestDirectory::new();
+        let path = parent.0.join("Test");
+        fs::copy("/usr/bin/true", &path).unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(20 * 1024)).unwrap();
+        file.write_all(b"changed bytes").unwrap();
+        drop(file);
+        assert!(Command::new("/usr/bin/codesign")
+            .arg("-d")
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(matches!(signature(&path), Err(Error::Signature(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_successful_trust_check_reads_the_publisher() {
+        use windows_sys::Win32::Foundation::{
+            CERT_E_UNTRUSTEDROOT, TRUST_E_BAD_DIGEST, TRUST_E_NOSIGNATURE,
+        };
+        let unread = || panic!("read the publisher after a failed trust check");
+        assert_eq!(verified_publisher(TRUST_E_NOSIGNATURE, unread), Ok(None));
+        for (status, reason) in [
+            (TRUST_E_BAD_DIGEST, "digest"),
+            (CERT_E_UNTRUSTEDROOT, "untrusted root"),
+            (1, "0x00000001"),
+        ] {
+            assert!(verified_publisher(status, unread)
+                .unwrap_err()
+                .message()
+                .contains(reason));
+        }
+        assert_eq!(
+            verified_publisher(0, || Ok("Publisher".into())),
+            Ok(Some("Publisher".into()))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
     fn bundle(path: &Path) -> App {
         let contents = path.join("Contents");
         fs::create_dir_all(contents.join("MacOS")).unwrap();
-        fs::copy("/usr/bin/true", contents.join("MacOS").join("Test")).unwrap();
+        fs::write(contents.join("MacOS").join("Test"), b"#!/bin/sh\nexit 0\n").unwrap();
         fs::write(contents.join("Info.plist"),
             r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.test.copy</string><key>CFBundleExecutable</key><string>Test</string></dict></plist>"#).unwrap();
         App::read(Platform::Mac, path, None).unwrap()

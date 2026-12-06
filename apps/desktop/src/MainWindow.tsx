@@ -14626,14 +14626,18 @@ export function MainWindow({
       }
       const overlayOwned = owner?.contributes.canvasOverlays?.some(overlay => overlay.commandId === commandId) ?? false;
       const analyzerOwned = owner?.contributes.analyzers.some(analyzer => analyzer.commandId === commandId) ?? false;
-      const queueKey = !overlayOwned && analyzerOwned && owner ? `analyzer:${owner.id}` : `command:${commandId}`;
-      const queued = pluginCommandQueuesRef.current.get(queueKey);
+      // Every analyzer of one plugin shares a queue, an overlay command that is also an analyzer
+      // included, so a later run never overlaps an earlier one or loses its report to it. The
+      // command's own entry carries its completion and, for an overlay, its pending state and Stop.
+      const commandKey = `command:${commandId}`;
+      const queueKey = analyzerOwned && owner ? `analyzer:${owner.id}` : commandKey;
       // Keep the original overlay invocation reachable by Stop, including when reentered
       // through a menu or an action button instead of Send.
-      if (overlayOwned && queued) {
+      if (overlayOwned && pluginCommandQueuesRef.current.has(commandKey)) {
         setStatus(OVERLAY_BUSY_MESSAGE);
         return;
       }
+      const queued = pluginCommandQueuesRef.current.get(queueKey);
       const generation = (pluginCommandGenerationsRef.current.get(queueKey) ?? 0) + 1;
       pluginCommandGenerationsRef.current.set(queueKey, generation);
       const previous = queued?.completion ?? Promise.resolve();
@@ -14700,16 +14704,21 @@ export function MainWindow({
         });
       let tracked: Promise<void>;
       tracked = run.finally(() => {
+        const commandSettled = pluginCommandQueuesRef.current.get(commandKey)?.completion === tracked;
         if (pluginCommandQueuesRef.current.get(queueKey)?.completion === tracked) {
           pluginCommandQueuesRef.current.delete(queueKey);
           pluginCommandGenerationsRef.current.delete(queueKey);
           pluginCommandLatestWriteWarningsRef.current.delete(queueKey);
+        }
+        if (commandSettled) {
+          pluginCommandQueuesRef.current.delete(commandKey);
           if (mountedRef.current && stop) {
             refreshPluginCommandQueues(current => current + 1);
           }
         }
       });
-      pluginCommandQueuesRef.current.set(queueKey, { completion: tracked, stop });
+      if (queueKey !== commandKey) pluginCommandQueuesRef.current.set(queueKey, { completion: tracked });
+      pluginCommandQueuesRef.current.set(commandKey, { completion: tracked, stop });
       if (stop) refreshPluginCommandQueues(current => current + 1);
       void tracked;
       return;

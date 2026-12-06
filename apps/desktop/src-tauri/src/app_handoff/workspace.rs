@@ -117,7 +117,8 @@ pub(super) fn prepare(app_data: &Path, plugin_id: &str, companion_id: &str) -> i
 }
 
 pub(super) fn attempt(directory: &Path) -> io::Result<PathBuf> {
-    if !is_current(directory) {
+    temp_files::safe_dir(directory)?;
+    if directory.canonicalize()? != directory {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let path = directory.join(temp_files::nonce()?);

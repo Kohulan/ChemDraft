@@ -297,7 +297,7 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
             "build_framework-invocation-one",
             now,
             Duration::from_secs(600),
-            || false,
+            installed_revision,
         )
         .unwrap();
     assert!(authorize_call(&State::default(), assistant_call(&invocation), now).is_err());
@@ -329,6 +329,154 @@ fn assistant_requires_a_live_exact_host_token_and_a_confirmed_box() {
 }
 
 #[test]
+fn revoking_or_clearing_consent_retires_every_assistant_arm_for_the_plugin() {
+    for uninstall in [false, true] {
+        let state = State::default();
+        let now = Instant::now();
+        let arm = |id| {
+            state
+                .arm_assistant(
+                    PLUGIN,
+                    "request",
+                    id,
+                    now,
+                    Duration::from_secs(30),
+                    installed_revision,
+                )
+                .unwrap()
+        };
+        let ready = arm("build-first");
+        let running = arm("build-second");
+        let proof = authorize_call(&state, assistant_call(&running), now)
+            .unwrap()
+            .submission
+            .unwrap();
+        proof.bind_consent("another operation".into()).unwrap();
+        proof.record_consent(true).unwrap();
+        proof.launch(|| ()).unwrap();
+        if uninstall {
+            state.disarm(PLUGIN);
+        } else {
+            state.disarm_consent(PLUGIN, "revoked operation");
+        }
+        for token in [ready, running] {
+            assert!(authorize_call(&state, assistant_call(&token), now).is_err());
+        }
+        assert!(proof.assert_used().is_err());
+    }
+}
+
+#[test]
+fn withdrawing_a_plugins_menus_voids_its_existing_assistant_tokens() {
+    let state = State::default();
+    let now = Instant::now();
+    let mint = || {
+        state.arm_assistant(
+            PLUGIN,
+            "request",
+            "build-first",
+            now,
+            Duration::from_secs(30),
+            || {
+                let mut revision = installed_revision()?;
+                revision.menu_commands.push(COMMAND.into());
+                Ok(revision)
+            },
+        )
+    };
+    state.retain_menu_commands([(COMMAND.into(), true)].into());
+    let token = mint().unwrap();
+    // Selection can disable an individual command while the plugin is still active.
+    state.retain_menu_commands([(COMMAND.into(), false)].into());
+    let proof = authorize_call(&state, assistant_call(&token), now)
+        .unwrap()
+        .submission
+        .unwrap();
+    proof.record_consent(true).unwrap();
+    state.retain_menu_commands(Default::default());
+    assert!(mint().is_err());
+    assert!(proof.launch(|| panic!("disabled plugin launched")).is_err());
+    state.retain_menu_commands([(COMMAND.into(), true)].into());
+    assert!(authorize_call(&state, assistant_call(&token), now).is_err());
+}
+
+#[test]
+fn a_changed_or_missing_install_retires_the_assistant_arm_even_if_the_catalog_is_restored() {
+    let dir = TestDir::new();
+    let package = dir.0.join("installed-plugins").join(PLUGIN);
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("manifest.json"),
+        json!({
+            "id": PLUGIN, "version":"1.0.0", "name":"Test",
+            "permissions":["apps.handoff","native.execute","assistant.tools.share"],
+            "contributes":{"assistantTools":[{"name":"build"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let save = |checksum: Option<char>| {
+        let plugins: Vec<_> = checksum.into_iter().map(|ch| json!({
+            "id":PLUGIN, "version":"1.0.0", "stagedPath":format!("installed-plugins/{PLUGIN}"),
+            "sourceChecksum":ch.to_string().repeat(64), "installedAt":"today","handoffInstallId":INSTALL_ID
+        })).collect();
+        fs::write(
+            dir.0.join("installed-plugins.json"),
+            json!({"version":1,"plugins":plugins}).to_string(),
+        )
+        .unwrap();
+    };
+    let plugin = || catalog::load(&dir.0, PLUGIN, true);
+    for replacement in [Some('b'), None] {
+        save(Some('a'));
+        let state = State::default();
+        let now = Instant::now();
+        let token = state
+            .arm_assistant(
+                PLUGIN,
+                "request",
+                "build-first",
+                now,
+                Duration::from_secs(30),
+                || Ok(plugin()?.revision),
+            )
+            .unwrap();
+        let proof = authorize_call(&state, assistant_call(&token), now)
+            .unwrap()
+            .submission
+            .unwrap();
+        assert!(proof.0.verify_install(plugin()).is_ok());
+        proof.record_consent(true).unwrap();
+        save(replacement);
+        assert!(proof.0.verify_install(plugin()).is_err());
+        save(Some('a'));
+        assert!(proof.0.verify_install(plugin()).is_err());
+        assert!(proof
+            .launch(|| panic!("stale assistant call launched"))
+            .is_err());
+        assert!(authorize_call(&state, assistant_call(&token), now).is_err());
+    }
+}
+
+#[test]
+fn an_assistant_token_is_spent_even_if_its_first_submission_returns_before_consent() {
+    let state = State::default();
+    let now = Instant::now();
+    let token = state
+        .arm_assistant(
+            PLUGIN,
+            "request",
+            "build-first",
+            now,
+            Duration::from_secs(30),
+            installed_revision,
+        )
+        .unwrap();
+    drop(authorize_call(&state, assistant_call(&token), now).unwrap());
+    assert!(authorize_call(&state, assistant_call(&token), now).is_err());
+}
+
+#[test]
 fn assistant_arm_rejects_a_zero_timeout_or_more_than_ten_minutes() {
     let state = State::default();
     let now = Instant::now();
@@ -341,7 +489,7 @@ fn assistant_arm_rejects_a_zero_timeout_or_more_than_ten_minutes() {
                     "build_framework-first",
                     now,
                     Duration::from_millis(millis),
-                    || false,
+                    installed_revision,
                 )
                 .err()
                 .unwrap(),
@@ -355,7 +503,7 @@ fn assistant_arm_rejects_a_zero_timeout_or_more_than_ten_minutes() {
             "build_framework-first",
             now,
             Duration::from_millis(600_000),
-            || false,
+            installed_revision,
         )
         .is_ok());
 }
@@ -373,7 +521,7 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
             "build_framework-first",
             initial,
             timeout,
-            || false,
+            installed_revision,
         )
         .unwrap();
     // An app picker can complete after the 60-second menu arming window.
@@ -387,7 +535,7 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
             "build_framework-parallel",
             now,
             timeout,
-            || false,
+            installed_revision,
         )
         .unwrap();
     let proof = authorize_call(&state, assistant_call(&invocation), now)
@@ -420,7 +568,7 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
     for id in ["build_framework-first", "build_framework-retry"] {
         assert_eq!(
             state
-                .arm_assistant(PLUGIN, "request-one", id, now, timeout, || false)
+                .arm_assistant(PLUGIN, "request-one", id, now, timeout, installed_revision)
                 .err()
                 .unwrap(),
             wait
@@ -432,7 +580,7 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
         ("request-one", "build_framework-after-expiry", now + timeout),
     ] {
         assert!(state
-            .arm_assistant(PLUGIN, request, id, when, timeout, || false)
+            .arm_assistant(PLUGIN, request, id, when, timeout, installed_revision)
             .is_ok());
     }
     assert!(!invalidated.has_changed().unwrap());
@@ -447,7 +595,7 @@ fn a_retry_cannot_dismiss_assistant_consent_after_a_long_app_pick() {
             "build_framework-after-answer",
             now,
             timeout,
-            || false
+            installed_revision
         )
         .is_ok());
     assert!(state

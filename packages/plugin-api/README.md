@@ -205,8 +205,9 @@ get the committed IDs and the host's scope and chemistry checks.
 Declare parameters and named XYZ inputs in the companion pipeline. Submit a single build or up to
 six candidates under one confirmation. A batch keeps successful outputs available until the owning
 invocation ends, and `apps.openCompanionOutput` opens at most one. A host-routed shared assistant
-tool uses the same handoff permissions. The native Build or Send confirmation has an unchecked-by-default
-**Remember this decision** box: unchecked answers ask again next time; checked approval or refusal
-persists for menu and assistant runs and can be revoked in Plugin Manager under **App handoff consents**.
-A remembered approval still shows a warnings-only Continue/Cancel box when a request has warnings.
+tool uses the same handoff permissions. The native Build/Send confirmation and the candidate-list confirmation
+have an unchecked-by-default **Remember this decision** box. An unchecked answer asks again next time;
+a checked approval or refusal is lasting, covers menu and assistant runs, and is revocable under
+**App handoff consents** in the Plugin Manager. A remembered approval still shows a warnings-only Continue/Cancel
+box when a request carries warnings.
 See the [plugin authoring guide](../../docs/plugin-architecture/AUTHORING.md#shared-assistant-tools-and-companion-batches).

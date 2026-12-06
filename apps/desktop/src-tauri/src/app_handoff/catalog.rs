@@ -74,8 +74,29 @@ struct Menu {
     command_id: String,
 }
 
+/// Remembered consent may survive a compatible update. A running tool invocation
+/// always belongs to the exact install record it started with.
+#[derive(Clone, Eq, PartialEq)]
+#[cfg_attr(test, derive(Default))]
+pub(super) struct InstallRevision {
+    pub menu_commands: Vec<String>,
+    version: String,
+    checksum: String,
+    installed_at: String,
+    install_id: Option<String>,
+}
+
+impl InstallRevision {
+    /// Withdrawal cancels menu-contributing plugins. A menu command can be disabled by the
+    /// current selection while its plugin remains installed and active.
+    pub fn menus_withdrawn(&self, menu: &std::collections::HashMap<String, bool>) -> bool {
+        !self.menu_commands.is_empty() && !self.menu_commands.iter().any(|id| menu.contains_key(id))
+    }
+}
+
 pub(super) struct Plugin {
     pub manifest: Manifest,
+    pub revision: InstallRevision,
     pub handoff_install_id: String,
     developer_sideload: bool,
 }
@@ -222,6 +243,18 @@ pub(super) fn load(base: &Path, id: &str, developer: bool) -> Result<Plugin, Str
         );
     }
     Ok(Plugin {
+        revision: InstallRevision {
+            menu_commands: manifest
+                .contributes
+                .menus
+                .iter()
+                .map(|menu| menu.command_id.clone())
+                .collect(),
+            version: record.version.clone(),
+            checksum: record.source_checksum.clone(),
+            installed_at: record.installed_at.clone(),
+            install_id: record.handoff_install_id.clone(),
+        },
         manifest,
         handoff_install_id: record.handoff_install_id.clone().unwrap_or_else(|| {
             format!("legacy:{}:{}", record.installed_at, record.source_checksum)

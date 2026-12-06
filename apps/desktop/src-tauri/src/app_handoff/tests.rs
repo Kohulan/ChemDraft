@@ -42,6 +42,10 @@ const APP_ID: &str = "0123456789abcdef0123456789abcdef";
 const INSTALL_ID: &str = "first-install";
 const XYZ: &str = "3\n1 2\nC 0 0 0\nX 1 0 0\nX -1 0 0\n0 1 S\n0 2 S\n";
 
+fn installed_revision() -> Result<catalog::InstallRevision, String> {
+    Ok(Default::default())
+}
+
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
@@ -1380,7 +1384,8 @@ fn install_stub(dir: &Path) -> (Platform, PathBuf, PathBuf) {
             fs::create_dir_all(&executable).unwrap();
             fs::write(contents.join("Info.plist"), r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleExecutable</key><string>App</string><key>CFBundleIdentifier</key><string>org.test.app</string></dict></plist>"#).unwrap();
-            fs::copy(rust_stub(), executable.join("App")).unwrap();
+            // A deliberately unsigned fixture for tests that replace app and companion bytes.
+            fs::write(executable.join("App"), b"#!/bin/sh\nexit 0\n").unwrap();
             app
         }
         Platform::Windows => {
@@ -1396,7 +1401,12 @@ fn install_stub(dir: &Path) -> (Platform, PathBuf, PathBuf) {
     };
     let tool = root.join(pipeline().tool_path(platform).unwrap());
     fs::create_dir_all(tool.parent().unwrap()).unwrap();
-    fs::copy(rust_stub(), &tool).unwrap();
+    match platform {
+        Platform::Mac => fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap(),
+        Platform::Windows => {
+            fs::copy(rust_stub(), &tool).unwrap();
+        }
+    }
     (platform, app, tool)
 }
 
@@ -1419,8 +1429,14 @@ fn app_and_companion_swapped_after_initial_identity_check_never_launch() {
         tool.canonicalize().unwrap()
     );
 
-    // Simulate a replacement while the user's box was open or the input was being written.
-    fs::write(&tool, b"replacement tool").unwrap();
+    // Replace the bytes with another unsigned executable of the same format. The
+    // hash mismatch is independent of how WinVerifyTrust classifies a malformed PE.
+    let replace = |path: &Path| {
+        let mut bytes = fs::read(path).unwrap();
+        bytes.extend_from_slice(b"replacement");
+        fs::write(path, bytes).unwrap();
+    };
+    replace(&tool);
     assert_eq!(
         target.with_verified_launch(platform, Some(&pipeline), |_| panic!(
             "replacement tool launched"
@@ -1431,7 +1447,7 @@ fn app_and_companion_swapped_after_initial_identity_check_never_launch() {
         Platform::Mac => path.join("Contents").join("MacOS").join("App"),
         Platform::Windows => path,
     };
-    fs::write(executable, b"replacement application").unwrap();
+    replace(&executable);
     assert_eq!(
         main.with_verified_launch(platform, None, |_| panic!(
             "replacement application launched"
@@ -2117,7 +2133,7 @@ fn pipeline_only_consent_keeps_file_send_available_after_companion_disappears() 
     assert_eq!(report.display_name.as_deref(), Some(main.name.as_str()));
     assert_eq!(
         report.reason.as_deref(),
-        Some(identity::Error::Changed.message())
+        Some(identity::Error::Changed.message().as_str())
     );
     let approved = store
         .replace(&get(None), &main, "send".into(), INSTALL_ID)
@@ -2181,7 +2197,7 @@ fn status_and_identity_handle_send_and_pipeline_independently() {
     assert!(report().available);
     assert_eq!(
         report().reason.as_deref(),
-        Some(identity::Error::Changed.message())
+        Some(identity::Error::Changed.message().as_str())
     );
     let before_pick = get(operation);
     assert!(matches!(
@@ -2218,7 +2234,7 @@ fn status_and_identity_handle_send_and_pipeline_independently() {
     assert!(!report().available);
     assert_eq!(
         report().reason.as_deref(),
-        Some(identity::Error::Changed.message())
+        Some(identity::Error::Changed.message().as_str())
     );
     assert!(!send.grants(&pick(), None, &send.template_digest, INSTALL_ID));
     assert!(!build.grants(
@@ -2239,7 +2255,7 @@ fn status_and_identity_handle_send_and_pipeline_independently() {
     assert!(!report().available);
     assert_eq!(
         report().reason.as_deref(),
-        Some(identity::Error::Missing.message())
+        Some(identity::Error::Missing.message().as_str())
     );
 }
 
@@ -3707,6 +3723,7 @@ impl BuildHost for StubHost<'_> {
     fn authorized<T>(
         &self,
         job: &BuildJob,
+        _: &super::arming::Arm,
         launch: impl FnOnce(&identity::App) -> T,
     ) -> Result<T, runner::Failure> {
         if let Some(exited) = self.exited.take() {
@@ -3774,7 +3791,6 @@ fn stub_job(build: ApprovedBuild) -> BuildJob {
         grant: stored_grant().into(),
         build,
         platform: Platform::Mac,
-        command: COMMAND.into(),
     }
 }
 
@@ -4344,7 +4360,7 @@ fn assistant_stop_and_deadline_reap_the_active_writing_step() {
         let now = Instant::now();
         let ttl = Duration::from_secs(if stop { 30 } else { 4 });
         let invocation = state
-            .arm_assistant(PLUGIN, "request", "build-id", now, ttl, || false)
+            .arm_assistant(PLUGIN, "request", "build-id", now, ttl, installed_revision)
             .unwrap();
         let proof = state
             .for_call(&invocation, now, true)
@@ -4431,7 +4447,7 @@ async fn menu_and_assistant_pickers_dismiss_and_discard_stale_answers() {
             };
             let invocation = if assistant {
                 state
-                    .arm_assistant(PLUGIN, "request", "build-id", now, ttl, || false)
+                    .arm_assistant(PLUGIN, "request", "build-id", now, ttl, installed_revision)
                     .unwrap()
             } else {
                 let arm = state

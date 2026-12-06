@@ -12,7 +12,7 @@ fn submission(state: &State, assistant: bool) -> Submission {
                 "build_framework-invocation-one",
                 now,
                 Duration::from_secs(600),
-                || false,
+                installed_revision,
             )
             .unwrap();
         state.for_call(&invocation, now, true).unwrap()

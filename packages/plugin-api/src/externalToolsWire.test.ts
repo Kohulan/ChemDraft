@@ -46,10 +46,11 @@ describe("external tools serde/Zod wire parity", () => {
 
 describe("companion output serde/Zod wire parity", () => {
   it("parses the native open request and result fixtures", () => {
-    const directory = new URL("../../../apps/desktop/src/appHandoff/__fixtures__/wire/v0.1.29/", import.meta.url);
+    // The one fixture set, shared with wire_tests.rs (open_companion_output_fixtures_round_trip_in_both_suites).
+    const directory = new URL("./__fixtures__/open-companion-output/", import.meta.url);
     const { request, result } = PluginAppHandoffSchemas.openCompanionOutput;
     for (const [name, schema] of [["request", request], ["opened", result]] as const) {
-      const value: unknown = JSON.parse(readFileSync(new URL("open-companion-output-" + name + ".json", directory), "utf8"));
+      const value: unknown = JSON.parse(readFileSync(new URL(name + ".json", directory), "utf8"));
       expect(schema.parse(value)).toEqual(value);
     }
   });

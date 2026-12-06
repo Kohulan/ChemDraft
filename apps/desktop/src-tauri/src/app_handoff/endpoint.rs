@@ -147,8 +147,8 @@ impl State {
         self.end_for_quit();
     }
 
-    pub(crate) fn retain_menu_commands(&self, enabled: impl Fn(&str) -> bool) {
-        self.arms.retain_menu_commands(enabled);
+    pub(crate) fn retain_menu_commands(&self, menu: HashMap<String, bool>) {
+        self.arms.retain_menu_commands(menu);
     }
 
     fn end_results(&self) {
@@ -284,6 +284,11 @@ fn cache(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|_| "ChemDraft's app handoff cache folder is unavailable.".into())
 }
 
+fn handoff_files(cache: &Path, plugin_id: &str) -> Result<TempFiles, String> {
+    TempFiles::new(cache, plugin_id)
+        .map_err(|error| format!("ChemDraft could not create the handoff folder: {error}"))
+}
+
 fn io_error(error: std::io::Error) -> String {
     if consent::is_conflict(&error) {
         error.to_string()
@@ -356,13 +361,6 @@ pub(crate) fn app_handoff_assistant_invocation(
             Platform::current()?;
             let tool = arming::assistant_tool_name(&invocation_id)
                 .ok_or("Invalid assistant handoff invocation.")?;
-            // Reading the installed plugin also enforces provenance and both handoff permissions.
-            if !Plugin::read(window.app_handle(), &plugin_id)?.declares_shared_assistant_tool(tool)
-            {
-                return Err(
-                    "Assistant app handoff requires a declared shared assistant tool.".into(),
-                );
-            }
             let now = Instant::now();
             let timeout = Duration::from_millis(timeout_ms);
             let invocation = state.arms.arm_assistant(
@@ -371,7 +369,20 @@ pub(crate) fn app_handoff_assistant_invocation(
                 &invocation_id,
                 now,
                 timeout,
-                || state.stopped.load(Ordering::Acquire) || crate::quit_committed(),
+                || {
+                    if state.stopped.load(Ordering::Acquire) || crate::quit_committed() {
+                        return Err("ChemDraft is quitting.".into());
+                    }
+                    // Reading the installed plugin also enforces provenance and both handoff permissions.
+                    let plugin = Plugin::read(window.app_handle(), &plugin_id)?;
+                    if !plugin.declares_shared_assistant_tool(tool) {
+                        return Err(
+                            "Assistant app handoff requires a declared shared assistant tool."
+                                .into(),
+                        );
+                    }
+                    Ok(plugin.revision)
+                },
             )?;
             let app = window.app_handle().clone();
             let expired = invocation.clone();
@@ -458,9 +469,7 @@ pub(crate) async fn app_handoff_call(
                     Some(picker::setup_lifetime(cancelled)),
                 )
                 .await?
-                .map(|path| {
-                    App::read(platform, &path, None).map_err(|error| error.message().to_owned())
-                })
+                .map(|path| App::read(platform, &path, None).map_err(|error| error.message()))
                 .transpose()
             },
             |platform, id, plugin, chosen| {
@@ -476,8 +485,8 @@ pub(crate) async fn app_handoff_call(
         request,
         submission,
     } = authorize_call(&state.arms, payload.clone(), Instant::now())?;
-    let plugin = Plugin::read(app, &plugin_id)?;
-    if !invocation_allowed(app, &plugin, &armed.command) {
+    let plugin = armed.verify_install(Plugin::read(app, &plugin_id))?;
+    if !invocation_allowed(app, &plugin, &armed) {
         return Err("The armed app handoff invocation is no longer available.".into());
     }
     let context = Context {
@@ -571,7 +580,8 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
     }
 }
 
-fn invocation_allowed(app: &AppHandle, plugin: &Plugin, command: &str) -> bool {
+fn invocation_allowed(app: &AppHandle, plugin: &Plugin, arm: &arming::Arm) -> bool {
+    let command = &arm.command;
     if arming::is_assistant_command(command) {
         arming::assistant_command_tool(command)
             .is_some_and(|tool| plugin.declares_shared_assistant_tool(tool))
@@ -640,7 +650,9 @@ impl Context<'_> {
                 remember_choice(
                     self.platform,
                     self.plugin_id,
-                    &self.plugin,
+                    &self
+                        .arm
+                        .verify_install(Plugin::read(self.app(), self.plugin_id))?,
                     &self.store,
                     chosen,
                 )
@@ -693,7 +705,11 @@ impl Context<'_> {
                 dialogs::native_choice(self.window, &state.arms, self.plugin_id, proof, prompt)
                     .await?;
             if (answer.allowed || answer.remember)
-                && Plugin::read(self.app(), self.plugin_id)?.handoff_install_id != *install_id
+                && self
+                    .arm
+                    .verify_install(Plugin::read(self.app(), self.plugin_id))?
+                    .handoff_install_id
+                    != *install_id
             {
                 return Err(
                     "The app handoff plugin was reinstalled while consent was open.".into(),
@@ -736,7 +752,7 @@ impl Context<'_> {
                 dialogs::explain_location(
                     self.window,
                     "App handoff failed",
-                    error.message(),
+                    &error.message(),
                     &entry.row.app_path,
                 );
                 return Ok(send_identity(error));
@@ -759,11 +775,9 @@ impl Context<'_> {
         else {
             return Ok(SendResult::Declined);
         };
-        let Ok(mut files) = TempFiles::new(&cache(app)?, self.plugin_id) else {
-            return Ok(send_failed(
-                SendCode::WriteFailed,
-                "ChemDraft could not create the handoff folder.",
-            ));
+        let mut files = match handoff_files(&cache(app)?, self.plugin_id) {
+            Ok(files) => files,
+            Err(message) => return Ok(send_failed(SendCode::WriteFailed, message)),
         };
         let Ok(file) = files.write(&request.file_name, request.extension, &request.text) else {
             return Ok(send_failed(
@@ -805,13 +819,15 @@ impl Context<'_> {
         pipeline: Option<&Pipeline>,
         target: &App,
     ) -> Result<bool, String> {
-        let plugin = Plugin::read(self.app(), self.plugin_id)?;
+        let plugin = self
+            .arm
+            .verify_install(Plugin::read(self.app(), self.plugin_id))?;
         let digest = pipeline.map_or_else(
             || Ok(send_template_digest()),
             |pipeline| plugin.pipeline(&pipeline.id).map(|p| p.digest()),
         )?;
         Ok(!self.app().state::<State>().stopped.load(Ordering::Acquire)
-            && invocation_allowed(self.app(), &plugin, self.command)
+            && invocation_allowed(self.app(), &plugin, self.arm)
             && grant.row.grants(
                 target,
                 pipeline.map(|p| p.id.as_str()),
@@ -887,7 +903,7 @@ impl Context<'_> {
                 dialogs::explain_location(
                     self.window,
                     "Companion build failed",
-                    error.message(),
+                    &error.message(),
                     &entry.row.app_path,
                 );
                 return Ok(run_identity(error));
@@ -1012,7 +1028,6 @@ impl Context<'_> {
                 grant,
                 build,
                 platform: self.platform,
-                command: self.command.to_owned(),
             };
             let window = self.window.clone();
             return tauri::async_runtime::spawn_blocking(move || {
@@ -1084,7 +1099,6 @@ impl Context<'_> {
     ) -> Result<RunResult, String> {
         let state = self.app().state::<State>();
         let marker = state.begin_result(&grant.row);
-        let command = self.command.to_owned();
         let app_name = target.name.clone();
         let mut job = BuildJob {
             pipeline,
@@ -1092,7 +1106,6 @@ impl Context<'_> {
             grant,
             build,
             platform: self.platform,
-            command,
         };
         let window = self.window.clone();
         let (returned, proof, result) = tauri::async_runtime::spawn_blocking(move || {
@@ -1240,6 +1253,7 @@ pub(super) trait BuildHost {
     fn authorized<T>(
         &self,
         job: &BuildJob,
+        arm: &arming::Arm,
         launch: impl FnOnce(&App) -> T,
     ) -> Result<T, runner::Failure>;
     fn spawn(
@@ -1278,6 +1292,7 @@ impl BuildHost for WebviewWindow {
     fn authorized<T>(
         &self,
         job: &BuildJob,
+        arm: &arming::Arm,
         launch: impl FnOnce(&App) -> T,
     ) -> Result<T, runner::Failure> {
         let app = self.app_handle();
@@ -1285,11 +1300,13 @@ impl BuildHost for WebviewWindow {
         store(app)
             .map_err(|_| refused())?
             .with_authorization(&job.grant, |row| {
-                let plugin = Plugin::read(app, &job.grant.row.plugin_id).map_err(|_| refused())?;
+                let plugin = arm
+                    .verify_install(Plugin::read(app, &job.grant.row.plugin_id))
+                    .map_err(|_| refused())?;
                 let pipeline = plugin
                     .pipeline(&job.build.pipeline)
                     .map_err(|_| refused())?;
-                if !invocation_allowed(app, &plugin, &job.command)
+                if !invocation_allowed(app, &plugin, arm)
                     || self.stopped().load(Ordering::Acquire)
                     || !row.grants(
                         &job.target,
@@ -1351,7 +1368,6 @@ pub(super) struct BuildJob {
     pub(super) grant: Authorization,
     pub(super) build: ApprovedBuild,
     pub(super) platform: Platform,
-    pub(super) command: String,
 }
 
 pub(super) enum JobError {
@@ -1396,10 +1412,12 @@ impl BuildFolders {
             .as_deref()
             .map(workspace::attempt)
             .transpose()
-            .map_err(|_| {
+            .map_err(|error| {
                 runner::Failure::new(
                     RunCode::WriteFailed,
-                    "ChemDraft could not create a private companion output folder.",
+                    format!(
+                        "ChemDraft could not create a private companion output folder: {error}"
+                    ),
                 )
             })
     }
@@ -1459,10 +1477,10 @@ impl BuildJob {
             let app_data = host.app_data().map_err(JobError::Refused)?;
             Some(
                 workspace::prepare(&app_data, &self.grant.row.plugin_id, &self.pipeline.id)
-                    .map_err(|_| {
+                    .map_err(|error| {
                         JobError::failed(runner::Failure::new(
                             RunCode::WriteFailed,
-                            "ChemDraft could not prepare the companion workspace.",
+                            format!("ChemDraft could not prepare the companion workspace: {error}"),
                         ))
                     })?,
             )
@@ -1481,7 +1499,7 @@ impl BuildJob {
         output: &runner::Output,
     ) -> Result<bool, runner::Failure> {
         let opening = host
-            .authorized(self, |current| {
+            .authorized(self, &proof.0, |current| {
                 proof.relaunch_build(&self.build, || {
                     let (path, workspace_output) = match output {
                         runner::Output::Workspace(output) => {
@@ -1632,7 +1650,7 @@ impl BuildJob {
         proof: &Submission,
         (args, cwd, first, deadline): (&[OsString], &Path, bool, Instant),
     ) -> Result<runner::ChildProcess, runner::Failure> {
-        host.authorized(self, |current| {
+        host.authorized(self, &proof.0, |current| {
             proof
                 .launch_step(&self.build, first, || {
                     host.spawn(current, args, cwd, deadline)
@@ -1647,12 +1665,8 @@ impl BuildJob {
         input: Option<&wire::Input>,
         candidate: &Candidate,
     ) -> Result<TempFiles, runner::Failure> {
-        let files = TempFiles::new(cache, &self.grant.row.plugin_id).map_err(|_| {
-            runner::Failure::new(
-                RunCode::WriteFailed,
-                "ChemDraft could not create the companion handoff folder.",
-            )
-        })?;
+        let files = handoff_files(cache, &self.grant.row.plugin_id)
+            .map_err(|message| runner::Failure::new(RunCode::WriteFailed, message))?;
         let written = if let Some(inputs) = &candidate.inputs {
             files.write_named_inputs(inputs)
         } else if let Some(input) = input {
@@ -1734,7 +1748,8 @@ impl BuildJob {
             )));
         }
         // Consent, plugin, command, shutdown and identity first, for their specific reasons.
-        host.authorized(self, |_| ()).map_err(JobError::failed)?;
+        host.authorized(self, &proof.0, |_| ())
+            .map_err(JobError::failed)?;
         proof.assert_used().map_err(|_| JobError::failed(stopped()))
     }
 
@@ -1765,7 +1780,7 @@ impl BuildJob {
                 workspace: directory.as_deref(),
             },
             |args, cwd, first, step_deadline| {
-                host.authorized(self, |current| {
+                host.authorized(self, &proof.0, |current| {
                     let start = || host.spawn(current, args, cwd, step_deadline);
                     // Only the first step of the first attempt uses the click's allowance. Every
                     // later step and attempt needs the same click to be still live.
@@ -1825,7 +1840,7 @@ pub(super) fn target_status(
     let unavailable = |error: IdentityError| StatusResult {
         available: false,
         display_name: None,
-        reason: Some(error.message().into()),
+        reason: Some(error.message()),
     };
     let Some(first) = rows.first() else {
         return unavailable(IdentityError::Missing);
@@ -1858,7 +1873,7 @@ pub(super) fn target_status(
         reason: if pipeline_changed {
             Some("The companion pipeline changed and needs consent again.".into())
         } else {
-            error.map(|error| error.message().into())
+            error.map(IdentityError::message)
         },
     }
 }
@@ -1909,6 +1924,10 @@ fn run_identity_code(error: IdentityError) -> RunCode {
     match error {
         IdentityError::Missing => RunCode::AppMissing,
         IdentityError::Changed => RunCode::AppChanged,
+        #[cfg(any(windows, target_os = "macos"))]
+        IdentityError::Signature(_) => RunCode::AppChanged,
+        #[cfg(windows)]
+        IdentityError::WinTrust(_) => RunCode::AppChanged,
         IdentityError::ToolMissing => RunCode::ToolMissing,
     }
 }
@@ -2100,8 +2119,8 @@ pub(crate) fn app_handoff_consent_clear_plugin(
     let app = window.app_handle();
     let state = app.state::<State>();
     state.setups.discard_plugin(&plugin_id);
-    store(app)?.clear(&plugin_id).map_err(io_error)?;
+    // Uninstall ends live work even if persistent consent cleanup subsequently fails.
     state.arms.disarm(&plugin_id);
     state.clear_result(&plugin_id, None);
-    Ok(())
+    store(app)?.clear(&plugin_id).map_err(io_error)
 }

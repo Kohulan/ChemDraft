@@ -32,6 +32,7 @@
 //! acquired under the gate. No code inside the gate waits on the main thread.
 
 use super::{
+    catalog::{InstallRevision, Plugin},
     endpoint::CandidateOutputs,
     temp_files,
     wire::{Candidate, Input, RetryCondition},
@@ -77,11 +78,17 @@ const NO_ARMING: &str = "Start app handoff from the plugin's native menu.";
 
 #[derive(Default)]
 pub(crate) struct State {
-    arms: Mutex<HashMap<ArmKey, Arc<Arm>>>,
+    arms: Mutex<Registry>,
     /// Set by `close` (a committed quit, or the exit's shutdown) and never cleared: no click arms
     /// again. Only read and written while `arms` is held, which orders it; the atomic only lets
     /// `State` stay shareable.
     closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct Registry {
+    active: HashMap<ArmKey, Arc<Arm>>,
+    menu: HashMap<String, bool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -103,12 +110,18 @@ impl MenuInvocation {
     }
 }
 
+#[derive(Clone)]
+struct AssistantRequest {
+    id: String,
+    revision: InstallRevision,
+}
+
 pub(super) struct Arm {
     pub command: String,
     nonce: String,
     claimed: OnceLock<()>,
     expires: Instant,
-    assistant_request: Option<String>,
+    assistant_request: Option<AssistantRequest>,
     consent_approved: OnceLock<()>,
     candidate_outputs: Mutex<Option<CandidateOutputs>>,
     stage: Mutex<Stage>,
@@ -154,7 +167,7 @@ impl State {
             now + Duration::from_secs(60),
             None,
         ));
-        let mut arms = wait_lock(&self.arms).unwrap();
+        let arms = &mut wait_lock(&self.arms).unwrap().active;
         if self.closed.load(Ordering::Relaxed) || closing() {
             return Ok(None);
         }
@@ -171,7 +184,7 @@ impl State {
         invocation_id: &str,
         now: Instant,
         timeout: Duration,
-        closing: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Result<InstallRevision, String>,
     ) -> Result<MenuInvocation, String> {
         let tool =
             assistant_tool_name(invocation_id).ok_or("Invalid assistant handoff invocation.")?;
@@ -186,18 +199,26 @@ impl State {
         }
         let nonce = temp_files::nonce()
             .map_err(|_| "Could not secure the assistant handoff invocation.")?;
+        let mut registry = wait_lock(&self.arms).unwrap();
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(NO_ARMING.into());
+        }
+        let revision = admit()?;
+        if revision.menus_withdrawn(&registry.menu) {
+            return Err("The assistant handoff plugin is unavailable in the native menu.".into());
+        }
+        let arms = &mut registry.active;
         let arm = Arc::new(Arm::new(
             &format!("{ASSISTANT_PREFIX}{invocation_id}"),
             nonce,
             now + timeout,
-            Some(request_id.into()),
+            Some(AssistantRequest {
+                id: request_id.into(),
+                revision,
+            }),
         ));
         let invocation = arm.invocation(plugin);
-        let mut arms = wait_lock(&self.arms).unwrap();
-        if self.closed.load(Ordering::Relaxed) || closing() {
-            return Err(NO_ARMING.into());
-        }
-        if Self::confirmation_pending(&arms, plugin, request_id, tool, now) {
+        if Self::confirmation_pending(arms, plugin, request_id, tool, now) {
             return Err(ASSISTANT_BUSY.into());
         }
         let key = invocation.key();
@@ -218,7 +239,10 @@ impl State {
     ) -> bool {
         arms.iter().any(|((owner, _), arm)| {
             owner == plugin
-                && arm.assistant_request.as_deref() == Some(request_id)
+                && arm
+                    .assistant_request
+                    .as_ref()
+                    .is_some_and(|request| request.id == request_id)
                 && assistant_command_tool(&arm.command) == Some(tool)
                 && now < arm.expires
                 && matches!(
@@ -236,12 +260,12 @@ impl State {
         plugin: &str,
         proof: &'a Submission,
     ) -> Result<Confirmation<'a>, String> {
-        if let Some(request_id) = &proof.0.assistant_request {
+        if let Some(request) = &proof.0.assistant_request {
             let tool = assistant_command_tool(&proof.0.command).ok_or(NO_ARMING)?;
             // Reserve the box under the same lock used by arming. Another invocation of this
             // tool may already be armed by the time the first one gets here.
-            let arms = self.arms.lock().unwrap();
-            if Self::confirmation_pending(&arms, plugin, request_id, tool, Instant::now()) {
+            let arms = &self.arms.lock().unwrap().active;
+            if Self::confirmation_pending(arms, plugin, &request.id, tool, Instant::now()) {
                 return Err(ASSISTANT_BUSY.into());
             }
             proof.mark_box_shown(true)?;
@@ -252,7 +276,11 @@ impl State {
     }
 
     pub(super) fn end_assistant_request(&self, request_id: &str) {
-        self.end_arms(|(_, _), arm| arm.assistant_request.as_deref() == Some(request_id));
+        self.end_arms(|(_, _), arm| {
+            arm.assistant_request
+                .as_ref()
+                .is_some_and(|request| request.id == request_id)
+        });
     }
 
     #[cfg(test)]
@@ -271,7 +299,7 @@ impl State {
     }
 
     pub(super) fn begin(&self, invocation: &MenuInvocation, now: Instant) -> Result<(), String> {
-        let arms = self.arms.lock().unwrap();
+        let arms = &self.arms.lock().unwrap().active;
         let arm = arms
             .get(&invocation.key())
             .filter(|arm| {
@@ -282,7 +310,7 @@ impl State {
     }
 
     pub(super) fn finish(&self, invocation: &MenuInvocation) {
-        let mut arms = self.arms.lock().unwrap();
+        let arms = &mut self.arms.lock().unwrap().active;
         if arms
             .get(&invocation.key())
             .is_some_and(|arm| Self::matches(arm, invocation))
@@ -312,7 +340,7 @@ impl State {
     ) -> Result<Submission, String> {
         let nonce =
             temp_files::nonce().map_err(|_| "Could not secure the app handoff menu click.")?;
-        let mut arms = self.arms.lock().unwrap();
+        let arms = &mut self.arms.lock().unwrap().active;
         let key = original.0.invocation(plugin).key();
         // `close` drains the original under this lock too; `closed` is checked as well so the
         // rule does not rest on that alone.
@@ -350,7 +378,7 @@ impl State {
 
     /// Ends a host-started click once its work is over, unless something already replaced it.
     pub(super) fn release(&self, plugin: &str, submission: &Submission) {
-        let mut arms = self.arms.lock().unwrap();
+        let arms = &mut self.arms.lock().unwrap().active;
         let key = submission.0.invocation(plugin).key();
         if arms
             .get(&key)
@@ -369,7 +397,7 @@ impl State {
         writing: bool,
         action: impl FnOnce(&Arc<Arm>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let arms = self.arms.lock().unwrap();
+        let arms = &self.arms.lock().unwrap().active;
         let now = now();
         let arm = arms
             .get(&invocation.key())
@@ -421,6 +449,7 @@ impl State {
             .arms
             .lock()
             .unwrap()
+            .active
             .get(&(plugin.into(), None))
             .cloned()
             .ok_or(NO_ARMING)?;
@@ -428,7 +457,7 @@ impl State {
     }
 
     fn end_arms(&self, mut matches: impl FnMut(&ArmKey, &Arm) -> bool) {
-        wait_lock(&self.arms).unwrap().retain(|key, arm| {
+        wait_lock(&self.arms).unwrap().active.retain(|key, arm| {
             if matches(key, arm) {
                 arm.invalidate();
                 return false;
@@ -437,19 +466,36 @@ impl State {
         });
     }
 
-    pub(crate) fn retain_menu_commands(&self, enabled: impl Fn(&str) -> bool) {
-        self.end_arms(|_, arm| !arm.is_assistant() && !enabled(&arm.command));
+    pub(crate) fn retain_menu_commands(&self, menu: HashMap<String, bool>) {
+        let mut registry = wait_lock(&self.arms).unwrap();
+        registry.active.retain(|_, arm| {
+            let retire = match &arm.assistant_request {
+                Some(request) => request.revision.menus_withdrawn(&menu),
+                None => menu.get(&arm.command) != Some(&true),
+            };
+            if retire {
+                arm.invalidate();
+            }
+            !retire
+        });
+        registry.menu = menu;
     }
 
     pub(super) fn disarm(&self, plugin: &str) {
         self.end_arms(|(id, _), _| id == plugin);
     }
 
-    /// Ends a pending consent box, and leaves the store to refuse later launches of used grants.
+    /// Assistant arms can choose their operation after issuance. Revoking any operation
+    /// retires all of that plugin's assistant arms, including spent arms holding candidates.
+    /// A menu's pending consent box also ends when its own operation is revoked.
     pub(super) fn disarm_consent(&self, plugin: &str, id: &str) {
-        wait_lock(&self.arms).unwrap().retain(|(owner, _), arm| {
+        wait_lock(&self.arms).unwrap().active.retain(|(owner, _), arm| {
             if owner != plugin {
                 return true;
+            }
+            if arm.is_assistant() {
+                arm.invalidate();
+                return false;
             }
             let stage = wait_lock(&arm.stage).unwrap();
             if matches!(&*stage, Stage::Pending { consent_id: Some(current), .. } if current == id)
@@ -463,7 +509,9 @@ impl State {
 
     /// Ends every click (the document window closed or reloaded). Later clicks arm again.
     pub(super) fn discard_all(&self) {
-        for (_, arm) in wait_lock(&self.arms).unwrap().drain() {
+        let mut registry = wait_lock(&self.arms).unwrap();
+        registry.menu.clear();
+        for (_, arm) in registry.active.drain() {
             arm.invalidate();
         }
     }
@@ -471,7 +519,7 @@ impl State {
     /// Ends every click and closes arming for good (a committed quit, or the exit's shutdown).
     /// Waits for a click being armed (`arm_unless`) to be inserted, then ends it with the rest.
     pub(super) fn close(&self) {
-        let mut arms = wait_lock(&self.arms).unwrap();
+        let arms = &mut wait_lock(&self.arms).unwrap().active;
         self.closed.store(true, Ordering::Relaxed);
         for (_, arm) in arms.drain() {
             arm.invalidate();
@@ -492,7 +540,7 @@ impl Arm {
         command: &str,
         nonce: String,
         expires: Instant,
-        assistant_request: Option<String>,
+        assistant_request: Option<AssistantRequest>,
     ) -> Self {
         Self {
             command: command.into(),
@@ -519,6 +567,27 @@ impl Arm {
 
     pub(super) fn is_assistant(&self) -> bool {
         self.assistant_request.is_some()
+    }
+
+    /// End the arm at its launch gate on observing removal or replacement, including
+    /// an update which deliberately kept its remembered-consent install ID.
+    pub(super) fn verify_install(
+        &self,
+        installed: Result<Plugin, String>,
+    ) -> Result<Plugin, String> {
+        let Some(request) = &self.assistant_request else {
+            return installed;
+        };
+        match installed {
+            Ok(plugin) if request.revision == plugin.revision && self.live() => Ok(plugin),
+            result => {
+                self.invalidate();
+                result.and(Err(
+                    "The assistant handoff plugin installation changed or the invocation ended."
+                        .into(),
+                ))
+            }
+        }
     }
 
     fn live(&self) -> bool {
@@ -783,7 +852,7 @@ impl Drop for Submission {
             // A remembered approval consumes the click even when no box was shown. A bound
             // build choice also belongs to this submission alone.
             let approved = self.0.consent_approved.get().is_some() || self.0.build.get().is_some();
-            *stage = if shown || approved {
+            *stage = if self.0.is_assistant() || shown || approved {
                 Stage::Used
             } else {
                 Stage::Ready

@@ -110,7 +110,14 @@ fn main() {
                 _ => directory.join("demo.CIF"),
             };
             if !matches!(args[3].as_str(), "no-file" | "directory" | "stale") {
-                let text = if args[3] == "shared" { args[4].as_str() } else { "filed result" };
+                let text = if args[3] == "shared" {
+                    match args.get(5) {
+                        Some(stem) => fs::read_to_string(format!("{stem}.xyz")).unwrap(),
+                        None => args[4].clone(),
+                    }
+                } else {
+                    String::from("filed result")
+                };
                 fs::write(&path, text).unwrap();
             }
             fs::write(PathBuf::from(&args[4]), "stub cif").unwrap();

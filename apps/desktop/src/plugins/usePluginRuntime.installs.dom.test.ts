@@ -308,8 +308,8 @@ describe("usePluginRuntime installed catalog readiness", () => {
     });
     expect(hookMocks.handoffTransport).toHaveBeenCalledExactlyOnceWith(invocation, "sendFile", request);
     expect(status.mock.calls).toEqual([
-      ["Opened the handoff file in the chosen app."],
-      ["Opened the handoff file in the chosen app.\nPlugin (Send to Crystal Builder): File opened.\nSelection warning: Selection contains unsupported labels."]
+      ["Sent the handoff file to the chosen app."],
+      ["Sent the handoff file to the chosen app.\nPlugin (Send to Crystal Builder): File opened.\nSelection warning: Selection contains unsupported labels."]
     ]);
     expect(identities).toEqual([{ name: "ChemDraft", version: "1.9.99" }]);
     expect("1.9.99").not.toBe(appConfig.version);
@@ -346,7 +346,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
       return apps.sendFile(request);
     };
     await act(async () => { await click(); });
-    expect(status).toHaveBeenLastCalledWith("Opened the handoff file in the chosen app.\nPlugin (Send to Crystal Builder): File opened.\nSelection warning: Selection contains unsupported labels.");
+    expect(status).toHaveBeenLastCalledWith("Sent the handoff file to the chosen app.\nPlugin (Send to Crystal Builder): File opened.\nSelection warning: Selection contains unsupported labels.");
 
     const undeclared = { appId: request.appId, pipeline: "undeclared", combination: "small" };
     attempt = async apps => {
@@ -355,7 +355,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
     };
     await act(async () => { await click(); });
     expect(status.mock.lastCall![0].split("\n")).toEqual([
-      "Opened the handoff file in the chosen app.",
+      "Sent the handoff file to the chosen app.",
       expect.stringContaining("declared by the plugin"),
       "Plugin (Send to Crystal Builder): File opened.",
       "Selection warning: Selection contains unsupported labels."
@@ -380,13 +380,13 @@ describe("usePluginRuntime installed catalog readiness", () => {
     };
     await act(async () => { await click(); });
     expect(status.mock.lastCall![0].split("\n")).toEqual([
-      "Opened the handoff file in the chosen app.",
+      "Sent the handoff file to the chosen app.",
       "Invalid apps.sendFile request at appId.",
       "Plugin (Send to Crystal Builder): File opened.",
       "Selection warning: Selection contains unsupported labels."
     ]);
     expect(status.mock.calls[1]?.[0]).toBe(
-      "Opened the handoff file in the chosen app.\nInvalid apps.sendFile request at appId."
+      "Sent the handoff file to the chosen app.\nInvalid apps.sendFile request at appId."
     );
 
     status.mockClear();
@@ -398,20 +398,20 @@ describe("usePluginRuntime installed catalog readiness", () => {
     await act(async () => { await click(); });
     expect(hookMocks.handoffTransport).toHaveBeenCalledExactlyOnceWith(invocation, "sendFile", request);
     expect(status.mock.lastCall![0].split("\n")).toEqual([
-      "Opened the handoff file in the chosen app.",
+      "Sent the handoff file to the chosen app.",
       expect.stringContaining("one file or run one companion pipeline"),
       "Plugin (Send to Crystal Builder): File opened.",
       "Selection warning: Selection contains unsupported labels."
     ]);
     expect(status.mock.calls[1]?.[0]).toBe(
-      "Opened the handoff file in the chosen app.\nA plugin may send one file or run one companion pipeline per command invocation."
+      "Sent the handoff file to the chosen app.\nA plugin may send one file or run one companion pipeline per command invocation."
     );
 
     pluginStatus = undefined;
     attempt = apps => apps.sendFile(request);
     await act(async () => { await click(); });
     expect(status).toHaveBeenLastCalledWith(
-      "Opened the handoff file in the chosen app.\nSelection warning: Selection contains unsupported labels."
+      "Sent the handoff file to the chosen app.\nSelection warning: Selection contains unsupported labels."
     );
 
     const waiting = deferred<void>();
@@ -435,7 +435,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
     hookMocks.handoffTransport.mockResolvedValueOnce(doneUnopened);
     await act(async () => { await click(); });
     expect(status).toHaveBeenLastCalledWith(
-      "Build completed, but the chosen app could not open it.\nPlugin (Send to Crystal Builder): C6H4X2 build completed.\nSelection warning: Selection contains unsupported labels."
+      "Build completed, but ChemDraft could not send it to the chosen app.\nPlugin (Send to Crystal Builder): C6H4X2 build completed.\nSelection warning: Selection contains unsupported labels."
     );
 
     attempt = async apps => {
@@ -445,7 +445,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
     hookMocks.handoffTransport.mockResolvedValueOnce(doneUnopened);
     await act(async () => { await click(); });
     expect(status.mock.lastCall![0].split("\n")).toEqual([
-      "Build completed, but the chosen app could not open it.",
+      "Build completed, but ChemDraft could not send it to the chosen app.",
       "Invalid apps.status request at appId.",
       "Plugin (Send to Crystal Builder): C6H4X2 build completed.",
       "Selection warning: Selection contains unsupported labels."

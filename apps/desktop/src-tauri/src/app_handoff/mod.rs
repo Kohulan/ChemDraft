@@ -1,3 +1,18 @@
+//! Native menu arming starts with a menu event observed by Rust. The document relay
+//! receives the nonce for that click. Code running in the document's JavaScript realm
+//! can still instrument the relay during a real click (handoff plan, ruling 10).
+//!
+//! Assistant arming has a separate trust boundary. Send, plugin enablement and the
+//! per-tool invocation ID live in the document controller. The arm IPC carries neither
+//! a Rust-observed Send nor the authenticated MCP session and pending call that dispatched
+//! the tool. An installed manifest proves the package declares the tool and permissions.
+//! Withdrawing a plugin's menus retires its assistant arms. The menu model itself is
+//! synchronized by the renderer, and plugins can also declare tools without menus.
+//! A compromised main realm can therefore claim a call without a live invocation,
+//! misrepresent a disabled plugin's menu registration, and use a remembered approval.
+//! The nonce, launch gate and deadline restrict an issued arm's use. Authenticating
+//! the start requires a native dispatch proof and a trusted plugin lifecycle signal.
+
 mod arming;
 mod catalog;
 mod command_line;
