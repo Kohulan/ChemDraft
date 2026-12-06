@@ -13,7 +13,7 @@ import {
 } from "./window-manager";
 
 export const BOND_STEREO_POPOVER_ID = "core.bondStereo";
-export type BondStereoBadgeRequest = { objectId: string; bondId: string; rect: Pick<DOMRect, "left" | "bottom">; keyboard: boolean };
+export type BondStereoBadgeRequest = { objectId: string; bondId: string; rect: Pick<DOMRect, "left" | "bottom"> & Partial<Pick<DOMRect, "top">>; keyboard: boolean };
 type Target = { objectId: string; bondId: string };
 type Reader = Parameters<typeof nativeBondStereoAvailability>[2];
 type Session = { id: string; openedAt: number; document: ChemDraftDocument; target: Target; content: ToolsetPopoverContent; anchor?: ToolsetPopoverAnchor };
@@ -166,7 +166,10 @@ export function useBondStereoPopover(options: {
       if (session.current !== opened) return;
       if (!position) { close(); return; }
       const factor = position.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, position.scale);
-      opened.anchor = { x: position.x + request.rect.left * factor, y: position.y + (request.rect.bottom + 4) * factor };
+      // Below the badge, or above it (bottom edge at `flipY`) when that keeps it inside the work area.
+      opened.anchor = { x: position.x + request.rect.left * factor, y: position.y + (request.rect.bottom + 4) * factor,
+        ...(typeof request.rect.top === "number" && Number.isFinite(request.rect.top)
+          ? { flipY: position.y + (request.rect.top - 4) * factor } : {}) };
       await openToolsetPopoverWindow(BOND_STEREO_POPOVER_ID, "flyout", opened.anchor.x, opened.anchor.y,
         request.keyboard && platform !== "windows" ? "focus" : "preserve");
       if (session.current !== opened) return;

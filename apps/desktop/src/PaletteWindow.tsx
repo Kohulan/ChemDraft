@@ -1205,7 +1205,12 @@ export function PaletteWindow({
       return false;
     }
     const factor = windowPosition.scale === undefined ? 1 : cssToNativeLogicalFactor(platform, pageRatio, windowPosition.scale);
-    const screenAnchor = { x: windowPosition.x + anchor.left * factor, y: windowPosition.y + (anchor.bottom + 4) * factor };
+    // Opens below the button; `flipY` is where its bottom edge goes when the popover flips above
+    // the button to stay inside the work area (placePopoverWindow).
+    const screenAnchor: ToolsetPopoverAnchor = {
+      x: windowPosition.x + anchor.left * factor, y: windowPosition.y + (anchor.bottom + 4) * factor,
+      ...(Number.isFinite(anchor.top) ? { flipY: windowPosition.y + (anchor.top - 4) * factor } : {})
+    };
     // Armed only once the open is actually going through. Priming it before the abortable read
     // above meant a press that never opened anything still armed the replay, so the prewarmed
     // window's mount request got answered and revealed a popover nobody asked for at (0, 0).

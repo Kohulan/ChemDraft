@@ -223,6 +223,10 @@ pub(crate) struct MonitorLogicalArea {
     /// global space and on macOS; on Windows, in a window's space, this monitor's scale over the
     /// window's (a native menu 200 px tall on a 150% monitor spans 300 units of a 100% window).
     units_per_logical_pixel: f64,
+    /// The monitor's own scale factor. A Windows popover sized in device pixels spans those
+    /// pixels divided by this in the global space, so placement needs it to keep the window inside
+    /// the work area (see `placePopoverWindow` in the frontend).
+    scale: f64,
 }
 
 /// The first monitor whose whole bounds, in `space`, contain the point (x, y) given in `space`.
@@ -245,6 +249,7 @@ fn area_containing(
                     divisor,
                 ),
                 units_per_logical_pixel: monitor.scale() / divisor,
+                scale: monitor.scale(),
             }
         })
         .find(|area| {
@@ -399,8 +404,46 @@ mod tests {
             serde_json::json!({
                 "left": 0.0, "top": 0.0, "right": 800.0, "bottom": 600.0,
                 "workArea": { "left": 0.0, "top": 24.0, "right": 800.0, "bottom": 560.0 },
-                "unitsPerLogicalPixel": 1.0
+                "unitsPerLogicalPixel": 1.0,
+                "scale": 1.0
             })
+        );
+    }
+
+    #[test]
+    fn the_monitor_area_reports_the_scale_of_the_monitor_under_the_point() {
+        // A 200% primary (2880x1306 physical, a 96 px taskbar) and a 100% monitor to its LEFT,
+        // at a negative origin.
+        let primary = MonitorGeometry {
+            scale: 2.0,
+            position: (0.0, 0.0),
+            size: (2880.0, 1306.0),
+            work_position: (0.0, 0.0),
+            work_size: (2880.0, 1210.0),
+        };
+        let left = monitor(1.0, -1920.0, 0.0, 1920.0, 1080.0);
+        let monitors = [primary, left];
+        let area = logical_area_containing(&monitors, 400.0, 300.0).unwrap();
+        assert_eq!(area.scale, 2.0);
+        assert_eq!(
+            area.work_area,
+            LogicalBounds {
+                left: 0.0,
+                top: 0.0,
+                right: 1440.0,
+                bottom: 605.0
+            }
+        );
+        let area = logical_area_containing(&monitors, -100.0, 300.0).unwrap();
+        assert_eq!(area.scale, 1.0);
+        assert_eq!((area.work_area.left, area.work_area.right), (-1920.0, 0.0));
+        // The scale stays the monitor's own in a window's space too.
+        let area = area_containing(&monitors, 400.0, 300.0, window_space(1.0, false)).unwrap();
+        assert_eq!((area.scale, area.units_per_logical_pixel), (2.0, 2.0));
+        let broken = monitor(0.0, 0.0, 0.0, 800.0, 600.0);
+        assert_eq!(
+            logical_area_containing(&[broken], 1.0, 1.0).unwrap().scale,
+            1.0
         );
     }
 

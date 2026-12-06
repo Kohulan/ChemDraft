@@ -19,7 +19,8 @@ vi.mock("./window-manager", async importOriginal => ({
   currentWindowLogicalPosition: native.position,
   listenForPaletteTooltipShow: async (callback: typeof native.show) => { native.show = callback; return () => {}; },
   listenForPaletteTooltipHide: async (callback: typeof native.hide) => { native.hide = callback; return () => {}; },
-  monitorLogicalBoundsAt: native.bounds,
+  // The tooltip keeps inside the anchor monitor's WORK AREA (taskbar, menu bar and Dock excluded).
+  monitorLogicalWorkAreaAt: native.bounds,
   setCurrentWindowLogicalSize: native.setSize
 }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

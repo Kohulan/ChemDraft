@@ -35,6 +35,9 @@ import {
   sendPaletteCommandPreview,
   sendBondStereoPopoverAction,
   setCurrentContentWindowSize,
+  monitorPlacementAreaAt,
+  placePopoverWindow,
+  popoverAnchorProbe,
   setCurrentWindowLogicalPosition,
   setCurrentWindowLogicalSize,
   setPaletteCommandHitBoxes,
@@ -146,6 +149,24 @@ export function PalettePopoverWindow({
     });
     windowsSizeWorkRef.current = work.catch(() => undefined);
     return work;
+  };
+  // The anchor monitor's work area and scale, queried while the window sizes itself.
+  const anchorArea = (anchor: ToolsetPopoverAnchor | undefined) => {
+    if (!anchor) return Promise.resolve(undefined);
+    const probe = popoverAnchorProbe(anchor);
+    return monitorPlacementAreaAt(probe.x, probe.y).catch(() => undefined);
+  };
+  // Every popover path places its sized window with this one rule: under (or beside) the anchor,
+  // flipped above when it would cross the work area's bottom and fits there, else clamped inside
+  // it; a window larger than the work area is pinned to its top/left edge (placePopoverWindow).
+  const placeInWorkArea = async (
+    anchor: ToolsetPopoverAnchor, size: ToolsetWindowSize | undefined, pageRatio: number,
+    area: ReturnType<typeof anchorArea>, isCurrent: () => boolean
+  ) => {
+    const workArea = await area;
+    if (!isCurrent()) return;
+    const { x, y } = size ? placePopoverWindow({ anchor, cssSize: size, platform, pageRatio, area: workArea }) : anchor;
+    await setCurrentWindowLogicalPosition({ x, y });
   };
   const pendingChoiceRef = useRef<ToolsetPopoverContent | undefined>(undefined);
   const [highlightedCommandId, setHighlightedCommandId] = useState<string>();
@@ -359,10 +380,12 @@ export function PalettePopoverWindow({
       }
       const pageRatio = readPopoverPageRatio();
       const anchor = anchorRef.current;
+      const size = { width: rect.width, height: rect.height };
+      const area = anchorArea(anchor);
       void (async () => {
-        await sizeToContent({ width: rect.width, height: rect.height }, pageRatio, isCurrent);
+        await sizeToContent(size, pageRatio, isCurrent);
         if (anchor && isCurrent()) {
-          await setCurrentWindowLogicalPosition(anchor);
+          await placeInWorkArea(anchor, size, pageRatio, area, isCurrent);
         }
       })().catch(() => undefined).finally(() => { if (isCurrent()) resetScroll(); });
     };
@@ -464,12 +487,14 @@ export function PalettePopoverWindow({
     let cancelled = false;
     const isCurrent = () => !cancelled && !dismissedRef.current && contentRef.current === content;
     const perfShown = perfShownRef.current;
+    const size = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : undefined;
+    const area = anchorArea(anchor);
     void (async () => {
-      if (rect && rect.width > 0 && rect.height > 0) {
-        await sizeToContent({ width: rect.width, height: rect.height }, pageRatio, isCurrent).catch(() => undefined);
+      if (size) {
+        await sizeToContent(size, pageRatio, isCurrent).catch(() => undefined);
       }
       if (anchor && isCurrent()) {
-        await setCurrentWindowLogicalPosition(anchor).catch(() => undefined);
+        await placeInWorkArea(anchor, size, pageRatio, area, isCurrent).catch(() => undefined);
       }
       if (!isCurrent()) {
         perfHook(() => perfProbe?.surfaceShown(perfShown, "no-op"));

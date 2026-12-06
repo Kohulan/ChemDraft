@@ -5,7 +5,8 @@ import {
   currentWindowLogicalPosition,
   listenForPaletteTooltipHide,
   listenForPaletteTooltipShow,
-  monitorLogicalBoundsAt,
+  monitorLogicalWorkAreaAt,
+  placePopoverInWorkArea,
   setCurrentWindowLogicalSize,
   type MonitorLogicalBounds,
   type PaletteTooltipPayload
@@ -62,12 +63,13 @@ function showTooltipWindow(
 }
 
 /**
- * Pure placement: center on the anchor, flip above when there's no room below, and clamp
- * within the bounds of the monitor the ANCHOR lives on (global logical coordinates). The
- * old clamp used `window.screen` — the display this (hidden, usually primary-screen)
- * window was on — which dragged tooltips for a second-screen palette back to the primary
- * display's edge. With no bounds (anchor on no known monitor), place at the anchor unclamped:
- * a tooltip at the anchor is always better than one on the wrong screen.
+ * Pure placement: center on the anchor, flip above when there's no room below, and keep it
+ * inside the work area of the monitor the ANCHOR lives on (global logical coordinates), 4 px
+ * from its edges — the popovers' rule (placePopoverInWorkArea). The old clamp used
+ * `window.screen` — the display this (hidden, usually primary-screen) window was on — which
+ * dragged tooltips for a second-screen palette back to the primary display's edge. With no
+ * bounds (anchor on no known monitor), place at the anchor unclamped: a tooltip at the anchor
+ * is always better than one on the wrong screen.
  */
 export function placePaletteTooltip(input: {
   anchorCenterX: number;
@@ -78,17 +80,13 @@ export function placePaletteTooltip(input: {
   bounds?: MonitorLogicalBounds;
 }): { x: number; y: number } {
   const { anchorCenterX, belowY, aboveY, width, height, bounds } = input;
-  const margin = 4;
-  let x = Math.round(anchorCenterX - width / 2);
-  let y = Math.round(belowY);
-  if (bounds) {
-    x = Math.max(bounds.left + margin, Math.min(x, bounds.right - width - margin));
-    if (y + height > bounds.bottom - margin) {
-      y = Math.round(aboveY - height);
-    }
-    y = Math.max(bounds.top + margin, y);
-  }
-  return { x, y };
+  const { x, y } = placePopoverInWorkArea({
+    anchor: { x: anchorCenterX - width / 2, y: belowY, flipY: aboveY },
+    size: { width, height },
+    workArea: bounds,
+    margin: 4
+  });
+  return { x: Math.round(x), y: Math.round(y) };
 }
 
 export interface PaletteTooltipWindowProps {
@@ -165,7 +163,7 @@ export function PaletteTooltipWindow({
       // and Windows apply the size in the show command (paletteTooltipShowArgs).
       const anchorProbeY = (payload.aboveY + payload.belowY) / 2;
       const [bounds, measurementWindow] = await Promise.all([
-        monitorLogicalBoundsAt(payload.anchorCenterX, anchorProbeY),
+        monitorLogicalWorkAreaAt(payload.anchorCenterX, anchorProbeY),
         platform === "windows"
           ? currentWindowLogicalPosition("outer", { includeScale: true }).catch(() => undefined) : undefined,
         platform === "macos" ? setCurrentWindowLogicalSize(logicalSize) : undefined

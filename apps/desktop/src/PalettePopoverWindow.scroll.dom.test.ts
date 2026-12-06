@@ -161,6 +161,95 @@ it.each(["windows", "macos", "linux"] as const)("fits the measured shell before 
   }
 });
 
+// The Windows hands-on: display 200% (scale 2), work area 2880x1210 physical = 1440x605 global
+// logical. The E/Z menu (196x229 CSS) opens from a canvas badge whose document origin is the work
+// area's top-left. Round 1 sized it right but left it under the taskbar or off-screen.
+const handsOnArea = {
+  left: 0, top: 0, right: 1440, bottom: 653, workArea: { left: 0, top: 0, right: 1440, bottom: 605 },
+  unitsPerLogicalPixel: 1, scale: 2
+};
+const ezContent = (anchor: ToolsetPopoverContentPayload["anchor"]): ToolsetPopoverContentPayload => ({
+  toolsetId: "core.bondStereo", kind: "flyout", openedAt: 1, anchor,
+  flyout: { id: "session-1", flyoutId: "core.bondStereo", title: "E/Z not specified", variant: "bondStereo", commands: [
+    { id: "molecule.bondStereo:geometry", title: "Use drawn geometry (E)", enabled: true, active: false },
+    { id: "molecule.bondStereo:flipped", title: "Use the other geometry (Z)", enabled: true, active: false }
+  ] }
+});
+function physicalFrame(position: { x: number; y: number }, size: InstanceType<typeof PhysicalSize>, scale = 2) {
+  const left = Math.round(position.x * scale), top = Math.round(position.y * scale);
+  return { left, top, right: left + size.width, bottom: top + size.height };
+}
+
+it.each([
+  // Text 125: badge at CSS y 351 of a 484 CSS work area; round 1 opened it at CSS 362-591.
+  { pageRatio: 2.5, badgeTop: 351, beforeCss: [362, 591], afterCss: [117.8, 346.8] },
+  // Text 150: badge at CSS y 229 of a 403.3 CSS work area; round 1 opened it at CSS 240-469.
+  { pageRatio: 3, badgeTop: 229, beforeCss: [240, 469], afterCss: [1210 / 3 - 229, 1210 / 3] }
+])("places the E/Z menu at page ratio $pageRatio fully inside a 2880x1210 work area", async ({ pageRatio, badgeTop, beforeCss, afterCss }) => {
+  vi.stubGlobal("devicePixelRatio", pageRatio);
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue({
+    top: 0, left: 0, width: 196, height: 229, bottom: 229, right: 196, x: 0, y: 0, toJSON() {}
+  });
+  native.invoke.mockImplementation(async command => command === "monitor_logical_bounds_at" ? handsOnArea : undefined);
+  try {
+    await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.bondStereo", kind: "flyout", prewarm: true, platform: "windows" })));
+    const factor = pageRatio / 2;
+    const anchor = { x: 600 * factor, y: (badgeTop + 7 + 4) * factor, flipY: (badgeTop - 4) * factor };
+    expect([anchor.y / factor, anchor.y / factor + 229]).toEqual(beforeCss);
+    await act(async () => pushContent(ezContent(anchor)));
+    const size = new PhysicalSize(Math.ceil(196 * pageRatio), Math.ceil(229 * pageRatio));
+    expect(native.setSize).toHaveBeenCalledExactlyOnceWith(size);
+    // The work area comes from the monitor under the badge itself.
+    expect(native.invoke).toHaveBeenCalledWith("monitor_logical_bounds_at", { x: anchor.x, y: (anchor.y + anchor.flipY) / 2 });
+    const [placed] = native.position.mock.lastCall!;
+    expect(placed.x).toBe(anchor.x);
+    expect(placed.y / factor).toBeCloseTo(afterCss[0], 5);
+    expect(placed.y / factor + 229).toBeCloseTo(afterCss[1], 5);
+    const frame = physicalFrame(placed, size);
+    expect(frame.top).toBeGreaterThanOrEqual(0);
+    expect(frame.bottom).toBeLessThanOrEqual(1210);
+    expect(frame.right).toBeLessThanOrEqual(2880);
+    expect(native.position.mock.invocationCallOrder.at(-1)!).toBeLessThan(native.show.mock.invocationCallOrder[0]);
+  } finally {
+    native.invoke.mockReset();
+  }
+});
+
+it("re-places a revealed Windows popover inside the work area when the page ratio changes", async () => {
+  vi.stubGlobal("matchMedia", vi.fn(() => new EventTarget()));
+  vi.stubGlobal("devicePixelRatio", 2);
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue({
+    top: 0, left: 0, width: 196, height: 229, bottom: 229, right: 196, x: 0, y: 0, toJSON() {}
+  });
+  native.invoke.mockImplementation(async command => command === "monitor_logical_bounds_at" ? handsOnArea : undefined);
+  try {
+    await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.bondStereo", kind: "flyout", prewarm: true, platform: "windows" })));
+    // Anchored by the opener at Text 100 (factor 1): badge 351-358 CSS fits below at 362-591 of 605.
+    const anchor = { x: 600, y: 362, flipY: 347 };
+    await act(async () => pushContent(ezContent(anchor)));
+    expect(native.position).toHaveBeenLastCalledWith({ x: 600, y: 362 });
+    // Text size goes to 150%: the window refits to 687 px tall and no longer fits below.
+    vi.stubGlobal("devicePixelRatio", 3);
+    await act(async () => {
+      native.scaleChanged?.();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(native.setSize).toHaveBeenLastCalledWith(new PhysicalSize(588, 687));
+    const [placed] = native.position.mock.lastCall!;
+    expect(placed).toEqual({ x: 600, y: 347 - 343.5 });
+    expect(physicalFrame(placed, new PhysicalSize(588, 687)).bottom).toBeLessThanOrEqual(1210);
+  } finally {
+    native.invoke.mockReset();
+  }
+});
+
+it("places at the anchor when the native side reports no monitor", async () => {
+  vi.stubGlobal("devicePixelRatio", 2.5);
+  await act(async () => root.render(createElement(PalettePopoverWindow, { toolsetId: "core.bondStereo", kind: "flyout", prewarm: true, platform: "windows" })));
+  await act(async () => pushContent(ezContent({ x: 750, y: 452.5, flipY: 433.75 })));
+  expect(native.position).toHaveBeenLastCalledWith({ x: 750, y: 452.5 });
+});
+
 it("refits a revealed Windows popover when the native scale or page ratio changes", async () => {
   const resolutions: EventTarget[] = [];
   vi.stubGlobal("matchMedia", vi.fn(() => {

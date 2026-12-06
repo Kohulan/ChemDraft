@@ -16,12 +16,17 @@ import { isKeybindingSettings, KEYBINDING_SCHEME, type KeybindingSettings } from
 import { migrateLegacyToolsetIds } from "../toolbars/legacyToolsetIds";
 import { listenCurrentWindowEvent, listenTauriEvent, safeTauriWindowListen } from "./tauriEvents";
 import type { ToolbarToolChoiceClaim } from "./toolbarToolChoice";
+import { contentPhysicalSize, type PopoverPlacementAnchor } from "./popoverPlacement";
 import {
   compareToolsetPopoverOpenings, type AcceptedToolsetPopoverOpening, type ToolsetPopoverDismissPayload,
   type ToolsetPopoverOpening, type ToolsetFlyoutClosedNotice
 } from "./flyoutOpeningRule";
 
 export { compareToolsetPopoverOpenings } from "./flyoutOpeningRule";
+export {
+  contentPhysicalSize, placePopoverInWorkArea, placePopoverWindow, popoverAnchorProbe, popoverLogicalSize,
+  type PopoverPlacement, type PopoverPlacementAnchor
+} from "./popoverPlacement";
 export type { AcceptedToolsetPopoverOpening, ToolsetPopoverDismissPayload, ToolsetPopoverOpening } from "./flyoutOpeningRule";
 
 import { isDocumentZoomState, type DocumentZoomState } from "../documentZoom";
@@ -539,11 +544,10 @@ export type ToolsetPopoverContent = ToolsetPopoverOpening & (
  *  push so the popover can re-assert it AFTER sizing itself: macOS anchors window resizes
  *  at the bottom-left, so a content-fit height change after Rust's set_position shoved the
  *  first open down by exactly the height delta. Size first, then position, then show —
- *  the order the tooltip window has always used. */
-export interface ToolsetPopoverAnchor {
-  x: number;
-  y: number;
-}
+ *  the order the tooltip window has always used. `flipY` (and `flipX` for a side-opening
+ *  popover) is where its far edge goes when it does not fit on the preferred side; the
+ *  popover keeps itself inside its anchor monitor's work area (`placePopoverWindow`). */
+export type ToolsetPopoverAnchor = PopoverPlacementAnchor;
 
 export type ToolsetPopoverContentPayload = { toolsetId: string; anchor?: ToolsetPopoverAnchor } & ToolsetPopoverContent;
 type ToolsetPopoverContentNotice = ToolsetPopoverContentPayload | (AcceptedToolsetPopoverOpening & { accepted: true });
@@ -1263,13 +1267,6 @@ export async function clampCurrentInspectorFrame(): Promise<void> {
   await invoke("clamp_current_inspector_frame");
 }
 
-/** Convert a page measurement to whole device pixels that cover it. */
-export function contentPhysicalSize(size: ToolsetWindowSize, pixelRatio: number): ToolsetWindowSize {
-  const ratio = Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
-  const coveringExtent = (length: number) => Math.max(length > 0 ? 1 : 0, Math.ceil(length * ratio));
-  return { width: coveringExtent(size.width), height: coveringExtent(size.height) };
-}
-
 /** Request a fit and get the physical client size to verify, or null if the window is minimized. */
 export async function fitCurrentPaletteWindow(
   size: ToolsetWindowSize, area: MonitorLogicalBounds, windowsSizing?: { pixelRatio: number }
@@ -1805,10 +1802,25 @@ export async function monitorLogicalWorkAreaAt(
   if (!isDesktopRuntime()) {
     return undefined;
   }
+  return (await monitorPlacementAreaAt(x, y))?.workArea;
+}
+
+/** The work area of the monitor under a global logical point, as `monitorLogicalWorkAreaAt`, with
+ *  that monitor's own scale when the native side reports it. Popovers place themselves with it
+ *  (`placePopoverWindow`): a Windows window spans its device pixels over the scale of its monitor. */
+export async function monitorPlacementAreaAt(
+  x: number,
+  y: number
+): Promise<{ workArea: MonitorLogicalBounds; scale?: number } | undefined> {
+  if (!isDesktopRuntime()) {
+    return undefined;
+  }
   const area = await monitorLogicalAreaAt(x, y);
   if (!area) return undefined;
   // An older native side reports only the whole monitor; that is still better than nothing.
-  return isLogicalBounds(area.workArea) ? logicalBounds(area.workArea) : logicalBounds(area);
+  const workArea = isLogicalBounds(area.workArea) ? logicalBounds(area.workArea) : logicalBounds(area);
+  const { scale } = area;
+  return typeof scale === "number" && Number.isFinite(scale) && scale > 0 ? { workArea, scale } : { workArea };
 }
 
 /** The work area of the monitor under a point given in the calling window's own logical space
@@ -1835,7 +1847,9 @@ export async function monitorWorkAreaInWindowSpaceAt(
 }
 
 /** What `monitor_logical_bounds_at` returns: the whole monitor, plus its work area. */
-type MonitorLogicalArea = MonitorLogicalBounds & { workArea?: MonitorLogicalBounds; unitsPerLogicalPixel?: number };
+type MonitorLogicalArea = MonitorLogicalBounds & {
+  workArea?: MonitorLogicalBounds; unitsPerLogicalPixel?: number; scale?: number;
+};
 
 const logicalBounds = ({ left, top, right, bottom }: MonitorLogicalBounds): MonitorLogicalBounds =>
   ({ left, top, right, bottom });
