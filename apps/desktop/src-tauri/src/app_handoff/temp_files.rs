@@ -6,6 +6,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+// Earlier Windows builds created this root with the parent's inherited ACL.
+pub(super) const ROOT_NAME: &str = if cfg!(windows) {
+    "handoff-v2"
+} else {
+    "handoff"
+};
+
 pub(super) fn nonce() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
@@ -225,7 +232,7 @@ impl TempFiles {
         if !super::plugin_id_valid(plugin_id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let handoff = cache.join("handoff");
+        let handoff = cache.join(ROOT_NAME);
         private_dir(&handoff, true)?;
         safe_dir(&handoff)?;
         let plugin_dir = handoff.join(plugin_id);
@@ -281,7 +288,7 @@ impl Drop for TempFiles {
 }
 
 pub(super) fn clean(cache: &Path, now: SystemTime) {
-    let root = cache.join("handoff");
+    let root = cache.join(ROOT_NAME);
     if safe_dir(&root).is_err() {
         return;
     }
@@ -390,10 +397,10 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains("current-user-only DACL"));
         };
-        for name in ["handoff", "companion-workspaces"] {
+        for name in [ROOT_NAME, workspace::ROOT_NAME] {
             let inherited = parent.0.join(name);
             fs::create_dir(&inherited).unwrap();
-            let error = if name == "handoff" {
+            let error = if name == ROOT_NAME {
                 TempFiles::new(&parent.0, PLUGIN).err().unwrap()
             } else {
                 workspace::prepare(&parent.0, PLUGIN, "build").unwrap_err()
@@ -401,12 +408,19 @@ mod tests {
             check_denied(error);
             fs::remove_dir(inherited).unwrap();
         }
+        // Preserve user output under the old, inherited roots during creation and cleanup.
+        let legacy = ["handoff", "companion-workspaces"].map(|name| parent.0.join(name));
+        for root in &legacy {
+            fs::create_dir(root).unwrap();
+            check_denied(safe_dir(root).unwrap_err());
+            fs::write(root.join("user-output"), b"legacy").unwrap();
+        }
         let temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
         let workspace = workspace::prepare(&parent.0, PLUGIN, "build").unwrap();
         for directory in [
             &temp.root,
             temp.root.parent().unwrap(),
-            &parent.0.join("handoff"),
+            &parent.0.join(ROOT_NAME),
             &workspace,
             workspace.parent().unwrap(),
         ] {
@@ -417,6 +431,11 @@ mod tests {
             drop(create_file(&path).unwrap());
             crate::app_handoff::consent::require_private_file_acl(&open_plain_file(&path).unwrap())
                 .unwrap();
+        }
+        clean(&parent.0, SystemTime::now() + Duration::from_secs(86401));
+        for root in &legacy {
+            assert_eq!(fs::read(root.join("user-output")).unwrap(), b"legacy");
+            check_denied(safe_dir(root).unwrap_err());
         }
     }
 }

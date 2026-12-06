@@ -4,7 +4,7 @@ import {
 } from "@chemdraft/plugin-api";
 import { describe, expect, it, vi } from "vitest";
 import { PluginHost, type PluginSetupAppChooser, type RegisterPluginOptions } from "./index";
-import { PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS } from "./pluginSetup";
+import { PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS, PluginSetupTeardownPendingError } from "./pluginSetup";
 
 const id = "org.chemdraft.handoff.crystalBuilder";
 const commandId = "plugin.testSetup.run";
@@ -85,7 +85,7 @@ describe("PluginHost setup", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it("times out the whole setup and can retry even if the chooser and its cleanup never answer", async () => {
+  it("times out the whole setup and refuses a retry, retryably, until the chooser cleanup answers", async () => {
     const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute"] });
     const choosing = deferred();
     const pending = deferred();
@@ -109,10 +109,18 @@ describe("PluginHost setup", () => {
       await vi.advanceTimersByTimeAsync(5 * 60_000);
       await timedOut;
       expect(close).toHaveBeenCalledOnce();
-      // The retry waits for the previous chooser release, but only up to the teardown bound.
-      const retry = host.runPluginSetup(manifest, { ...options, onSetup: () => {} });
+      // The retry waits for the previous chooser release, but only up to the teardown bound, then refuses.
+      const onSetup = vi.fn();
+      const retry = host.runPluginSetup(manifest, { ...options, onSetup });
+      const refused = expect(retry).rejects.toBeInstanceOf(PluginSetupTeardownPendingError);
       await vi.advanceTimersByTimeAsync(PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS);
-      await expect(retry).resolves.toBe("complete");
+      await refused;
+      await expect(retry).rejects.toMatchObject({ retryable: true, message: expect.stringContaining("Run setup again") });
+      expect(onSetup).not.toHaveBeenCalled();
+      expect(host.isPluginSetupRunning(id)).toBe(false);
+      pending.resolve();
+      await expect(host.runPluginSetup(manifest, { ...options, onSetup })).resolves.toBe("complete");
+      expect(onSetup).toHaveBeenCalledOnce();
     } finally {
       pending.resolve();
       vi.useRealTimers();
@@ -209,6 +217,113 @@ describe("PluginHost setup", () => {
     await expect(again).resolves.toBe("complete");
     expect(rerun).toHaveBeenCalledOnce();
     expect(values.get("companion")).toBe("old");
+  });
+
+  it("keeps a third setup behind the first teardown when a rerun is cancelled before it starts", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute", "plugin.storage"] });
+    const choosing = deferred();
+    const finish = deferred();
+    const write = deferred();
+    const finished = vi.fn();
+    const written = vi.fn();
+    const values = new Map<string, unknown>();
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({
+        async chooseApp() { choosing.resolve(); return new Promise(() => {}); },
+        close: async () => { await finish.promise; finished(); }
+      }),
+      createStorage: (): PluginStorage => ({
+        get: async <T>(key: string) => values.get(key) as T | undefined,
+        set: async (key, value) => { await write.promise; values.set(key, value); written(); },
+        delete: async key => { values.delete(key); },
+        listKeys: async () => [...values.keys()]
+      })
+    });
+    const first: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps, storage }) => {
+      void storage!.set("companion", "old").catch(() => {});
+      await apps!.chooseApp({ purpose: "Choose a companion app" });
+    } };
+    host.registerPlugin(manifest, first);
+    const controller = new AbortController();
+    const cancelled = host.runPluginSetup(manifest, first, { signal: controller.signal });
+    await choosing.promise;
+    controller.abort();
+    await expect(cancelled).resolves.toBe("cancelled");
+
+    // The second invocation is cancelled before its first microtask, so its own hook never starts.
+    const skipped = vi.fn();
+    const second = new AbortController();
+    const rerun = host.runPluginSetup(manifest, { ...first, onSetup: skipped }, { signal: second.signal });
+    second.abort();
+    await expect(rerun).resolves.toBe("cancelled");
+    expect(skipped).not.toHaveBeenCalled();
+
+    const third = vi.fn(() => {
+      expect(finished).toHaveBeenCalledOnce();
+      expect(written).toHaveBeenCalledOnce();
+    });
+    const again = host.runPluginSetup(manifest, { ...first, onSetup: third });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(host.isPluginSetupRunning(id)).toBe(true);
+    expect(third).not.toHaveBeenCalled();
+    finish.resolve();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(third).not.toHaveBeenCalled();
+    write.resolve();
+    await expect(again).resolves.toBe("complete");
+    expect(third).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a rerun past the teardown bound so an old write that settles later cannot overwrite it", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["native.execute", "plugin.storage"] });
+    const write = deferred();
+    const values = new Map<string, unknown>();
+    const host = new PluginHost({
+      createStorage: (): PluginStorage => ({
+        get: async <T>(key: string) => values.get(key) as T | undefined,
+        set: async (key, value) => {
+          if (value === "old") await write.promise;
+          values.set(key, value);
+        },
+        delete: async key => { values.delete(key); },
+        listKeys: async () => [...values.keys()]
+      })
+    });
+    const writing = deferred();
+    const first: RegisterPluginOptions = { onSetup: async ({ storage }) => {
+      void storage!.set("companion", "old").catch(() => {});
+      writing.resolve();
+      await new Promise(() => {});
+    } };
+    const rerun = vi.fn(async ({ storage }: PluginSetupContext) => { await storage!.set("companion", "new"); });
+    host.registerPlugin(manifest, first);
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const cancelled = host.runPluginSetup(manifest, first, { signal: controller.signal });
+      await writing.promise;
+      controller.abort();
+      await expect(cancelled).resolves.toBe("cancelled");
+
+      const refusedRun = host.runPluginSetup(manifest, { ...first, onSetup: rerun });
+      const refused = expect(refusedRun).rejects.toBeInstanceOf(PluginSetupTeardownPendingError);
+      await vi.advanceTimersByTimeAsync(PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS);
+      await refused;
+      expect(rerun).not.toHaveBeenCalled();
+      expect(host.isPluginSetupRunning(id)).toBe(false);
+
+      // The old write settles only after the bound; it lands on its own, before any rerun writes.
+      write.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(values.get("companion")).toBe("old");
+      await expect(host.runPluginSetup(manifest, { ...first, onSetup: rerun })).resolves.toBe("complete");
+      expect(rerun).toHaveBeenCalledOnce();
+      expect(values.get("companion")).toBe("new");
+    } finally {
+      write.resolve();
+      vi.useRealTimers();
+    }
   });
 
   it("waits for commands and assistant handlers, including an aborted handler that is still unwinding", async () => {

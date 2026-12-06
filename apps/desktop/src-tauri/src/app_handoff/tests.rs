@@ -1412,6 +1412,36 @@ fn install_stub(dir: &Path) -> (Platform, PathBuf, PathBuf) {
 
 #[cfg(any(target_os = "macos", windows))]
 #[test]
+fn only_the_authorized_companion_is_available_at_spawn() {
+    let dir = TestDir::new();
+    let (platform, path, tool) = install_stub(&dir.0);
+    let pipeline = pipeline();
+    let target = App::read(platform, &path, Some(&pipeline)).unwrap();
+    let replacement = dir.0.join("replacement");
+    fs::write(&replacement, b"changed companion").unwrap();
+    target
+        .with_verified_launch(platform, Some(&pipeline), |current| {
+            assert_eq!(
+                current.tool_for_spawn().unwrap(),
+                tool.canonicalize().unwrap()
+            );
+            #[cfg(target_os = "macos")]
+            {
+                fs::rename(&replacement, &tool).unwrap();
+                assert_eq!(current.tool_for_spawn(), Err(identity::Error::Changed));
+            }
+            #[cfg(windows)]
+            {
+                assert!(fs::rename(&replacement, &tool).is_err());
+                assert!(fs::OpenOptions::new().write(true).open(&tool).is_err());
+                assert!(current.tool_for_spawn().is_ok());
+            }
+        })
+        .unwrap();
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
 fn app_and_companion_swapped_after_initial_identity_check_never_launch() {
     let dir = TestDir::new();
     let (platform, path, tool) = install_stub(&dir.0);

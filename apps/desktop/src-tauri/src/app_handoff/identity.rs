@@ -47,6 +47,18 @@ fn file_hash(file: &mut fs::File) -> io::Result<String> {
 }
 
 impl ExecutableIdentity {
+    #[cfg(target_os = "macos")]
+    fn recheck_bytes(&self) -> Result<(), Error> {
+        if self.path.canonicalize().map_err(|_| Error::Changed)? != self.path {
+            return Err(Error::Changed);
+        }
+        let mut file = temp_files::open_plain_file(&self.path).map_err(|_| Error::Changed)?;
+        if file_hash(&mut file).map_err(|_| Error::Changed)? != self.sha256 {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
     fn measure(
         path: &Path,
         signed_object: &Path,
@@ -276,6 +288,15 @@ impl App {
             .map(|companion| companion.path.as_path())
     }
 
+    pub(super) fn tool_for_spawn(&self) -> Result<&Path, Error> {
+        let companion = self.identity.companion.as_ref().ok_or(Error::ToolMissing)?;
+        // Called inside the process registry's start callback. On Windows the handles from
+        // with_verified_launch still deny replacement; macOS needs a fresh path lookup and hash.
+        #[cfg(target_os = "macos")]
+        companion.recheck_bytes()?;
+        Ok(&companion.path)
+    }
+
     pub(super) fn with_verified_launch<T>(
         &self,
         platform: Platform,
@@ -413,13 +434,10 @@ impl App {
         let plist =
             temp_files::plain_path(&self.path, &Path::new("Contents").join("Info.plist"), false)?;
         let executable = bundle_executable(&self.path, &plist).map_err(|_| changed())?;
-        if executable != self.identity.main.path
-            || file_hash(&mut temp_files::open_plain_file(&executable)?)?
-                != self.identity.main.sha256
-        {
+        if executable != self.identity.main.path {
             return Err(changed());
         }
-        Ok(())
+        self.identity.main.recheck_bytes().map_err(|_| changed())
     }
 }
 

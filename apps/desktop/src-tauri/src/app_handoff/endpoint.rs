@@ -1340,15 +1340,12 @@ impl BuildHost for WebviewWindow {
         cwd: &Path,
         deadline: Instant,
     ) -> Result<runner::ChildProcess, runner::Failure> {
-        let tool = current.tool().ok_or_else(|| {
-            runner::Failure::new(
-                RunCode::ToolMissing,
-                "The declared companion executable is missing.",
-            )
-        })?;
-        self.state::<State>()
-            .processes
-            .start(|| runner::ChildProcess::spawn_before(tool, args, cwd, deadline, self.stopped()))
+        self.state::<State>().processes.start(|| {
+            let tool = current
+                .tool_for_spawn()
+                .map_err(|error| runner::Failure::new(run_identity_code(error), error.message()))?;
+            runner::ChildProcess::spawn_before(tool, args, cwd, deadline, self.stopped())
+        })
     }
 
     fn open(

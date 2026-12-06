@@ -191,9 +191,9 @@ fn an_unsafe_build_folder_reports_the_filesystem_refusal() {
         let mut job = stub_job(build("small"));
         let unsafe_dir = if use_workspace {
             job.pipeline = workspace_pipeline();
-            host.app_data().unwrap().join("companion-workspaces")
+            host.app_data().unwrap().join(workspace::ROOT_NAME)
         } else {
-            host.cache().unwrap().join("handoff")
+            host.cache().unwrap().join(temp_files::ROOT_NAME)
         };
         fs::create_dir_all(&unsafe_dir).unwrap();
         #[cfg(unix)]
@@ -380,7 +380,7 @@ fn workspace_output_and_workspace_folder_refuse_link_escape() {
 
     let other_app_data = dir.0.join("other-data");
     fs::create_dir(&other_app_data).unwrap();
-    link_dir(&outside, &other_app_data.join("companion-workspaces"));
+    link_dir(&outside, &other_app_data.join(workspace::ROOT_NAME));
     assert!(workspace::prepare(&other_app_data, PLUGIN, "build").is_err());
 }
 

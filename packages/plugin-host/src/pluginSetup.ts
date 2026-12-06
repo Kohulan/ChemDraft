@@ -19,6 +19,36 @@ type ChooseRequest = Parameters<PluginAppsAPI["chooseApp"]>[0];
 const SETUP_TIMEOUT_MS = 5 * 60_000;
 /** How long a rerun waits for the previous invocation's chooser release and storage writes. */
 export const PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS = 10_000;
+
+/**
+ * A rerun refused because an earlier invocation has not yet released its native chooser or drained its
+ * storage writes. Starting anyway could let an old write land over the rerun's settings, so the caller
+ * should retry once the earlier invocation has finished.
+ */
+export class PluginSetupTeardownPendingError extends Error {
+  readonly retryable = true;
+  constructor() {
+    super("The previous plugin setup is still closing the app chooser or saving settings. Run setup again in a moment.");
+    this.name = "PluginSetupTeardownPendingError";
+  }
+}
+
+/** Waits for earlier invocations to finish, up to the bound; past it, refuses rather than overlapping them. */
+function awaitTeardown(teardown: Promise<void>, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const finish = (error?: Error) => {
+      clearTimeout(bound);
+      signal.removeEventListener("abort", stopWaiting);
+      if (error) reject(error);
+      else resolve();
+    };
+    // On cancellation the caller's next abort check reports it; there is no rerun left to refuse.
+    const stopWaiting = () => finish();
+    const bound = setTimeout(() => finish(new PluginSetupTeardownPendingError()), PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS);
+    signal.addEventListener("abort", stopWaiting, { once: true });
+    void teardown.then(() => finish());
+  });
+}
 export type PluginSetupHandler = (context: PluginSetupContext, signal?: AbortSignal) => void | Promise<void>;
 export type PluginSetupAppChooser = (
   plugin: SetupPlugin,
@@ -56,10 +86,14 @@ export class PluginSetupLifecycle {
     result: Promise<PluginSetupResult>;
   }>();
   private readonly uses = new Map<string, Set<Promise<void>>>();
-  // Settles once an invocation has released its native chooser and drained its storage writes,
-  // which can be after its result has already reported cancellation. Bounded, so a native release
-  // that never answers cannot wedge setup for good.
+  // Settles once every invocation so far has released its native chooser and drained its storage
+  // writes, which can be after its result has already reported cancellation. Each invocation chains
+  // onto the previous entry, so one that never started its hook still waits for the older ones.
+  // Not bounded: a rerun waits only up to PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS and is then refused.
   private readonly teardowns = new Map<string, Promise<void>>();
+  // The invocation whose hook started last. An older invocation's late effects are dropped.
+  private readonly generations = new Map<string, number>();
+  private generation = 0;
 
   constructor(private readonly store = memoryStore(), private readonly onChange?: () => void) {}
 
@@ -123,14 +157,17 @@ export class PluginSetupLifecycle {
     const previousTeardown = this.teardowns.get(id);
     let settled: Promise<unknown> = Promise.resolve();
     const result = Promise.resolve().then(() => untilAborted(lifetime, () => (settled = (async (): Promise<PluginSetupResult> => {
-      // Cancellation stays prompt, but the next hook starts only after the previous one is torn down.
-      if (previousTeardown) await previousTeardown;
+      // Cancellation stays prompt, but the next hook starts only after the previous ones are torn down.
+      if (previousTeardown) await awaitTeardown(previousTeardown, lifetime);
       lifetime.throwIfAborted();
       const inUse = this.uses.get(id);
       if (inUse) {
         await Promise.all(inUse);
       }
       lifetime.throwIfAborted();
+      const generation = ++this.generation;
+      this.generations.set(id, generation);
+      const current = () => this.generations.get(id) === generation;
       let active = true;
       let cancelled = false;
       let choosing = false;
@@ -147,9 +184,10 @@ export class PluginSetupLifecycle {
       };
       const pending = new Set<Promise<unknown>>();
       const use = <T>(action: () => Promise<T>): Promise<T> => {
-        if (!active || lifetime.aborted) return Promise.reject(new Error("Plugin setup has ended."));
+        if (!active || lifetime.aborted || !current()) return Promise.reject(new Error("Plugin setup has ended."));
         const call = Promise.resolve().then(() => {
           lifetime.throwIfAborted();
+          if (!current()) throw new Error("Plugin setup has ended.");
           return action();
         });
         pending.add(call);
@@ -180,6 +218,7 @@ export class PluginSetupLifecycle {
             chooserSignal.throwIfAborted();
             const reply = await session.chooseApp(parsed.data);
             chooserSignal.throwIfAborted();
+            if (!current()) throw new Error("Plugin setup has ended.");
             const result = PluginAppHandoffSchemas.chooseApp.result.safeParse(reply);
             if (!result.success) throw new Error("The desktop returned an invalid apps.chooseApp result.");
             cancelled = result.data.status === "cancelled";
@@ -203,10 +242,10 @@ export class PluginSetupLifecycle {
         stopChoosing();
         await closing;
         await Promise.allSettled(pending);
-        if (!lifetime.aborted && cancelled) this.store.decline(id, version);
+        if (!lifetime.aborted && cancelled && current()) this.store.decline(id, version);
         if (abandoned) cancelled = true;
       }
-      if (cancelled || lifetime.aborted) return "cancelled";
+      if (cancelled || lifetime.aborted || !current()) return "cancelled";
       await this.store.complete(id, version, lifetime, storage);
       return "complete";
     })()))).catch((error: unknown) => {
@@ -216,13 +255,9 @@ export class PluginSetupLifecycle {
     });
     const invocation = { stop, signal: lifetime, result };
     this.running.set(id, invocation);
-    const teardown = result.then(() => {}, () => {}).then(() => new Promise<void>(resolve => {
-      const bound = setTimeout(resolve, PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS);
-      void settled.then(() => {}, () => {}).then(() => {
-        clearTimeout(bound);
-        resolve();
-      });
-    }));
+    // `settled` is assigned once the invocation starts, so read it only after the result is known.
+    const own = result.then(() => {}, () => {}).then(() => settled).then(() => {}, () => {});
+    const teardown = previousTeardown ? Promise.all([previousTeardown, own]).then(() => {}) : own;
     this.teardowns.set(id, teardown);
     void teardown.then(() => {
       if (this.teardowns.get(id) === teardown) this.teardowns.delete(id);

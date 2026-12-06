@@ -315,6 +315,9 @@ first step, and opening the output, also needs the menu click to be still live (
 0.1.29): closing or reloading the document window, choosing one of the plugin's menu commands again,
 or clearing the plugin's consents ends the build before its next step with `bad-param`, and the
 output is not opened. A step already running finishes within its time limit; quitting stops it.
+The companion must not detach helpers into a new session or process group (including `setsid` or
+daemonizing on macOS), or break away from the Job Object on Windows. On Stop, timeout and quit,
+the host stops and reaps the companion's process group or Job Object; it cannot supervise detached helpers.
 
 The native host asks for consent for the app and, for a companion, its pipeline. Consent is visible
 and revocable in Plugin Manager, and is cleared on uninstall or an update dropping `apps.handoff`.
@@ -330,14 +333,15 @@ as success.
 
 Declare `apiVersion: "^0.1.29"` and both handoff permissions. Use `{workspaceDir}` as a whole
 argument or after a fixed `key=` prefix. ChemDraft creates the directory on demand in its app
-data. Each plugin ID and companion pipeline ID has its own directory, which survives restarts and
-handoff cache cleanup. The companion app may write files there. Use distinct output paths for
-candidate builds so each result remains available until the user chooses one.
+data. Each plugin ID and companion pipeline ID has a persistent parent directory that survives
+restarts and handoff cache cleanup. Within it, ChemDraft creates a fresh private directory for every attempt and candidate.
+The companion may write files there, but files from one attempt are not available to the next.
+Candidate directories keep their results separate until the user chooses one.
 
 Set `open` on the pipeline to select a file reported by a step after preflight. The named step or
 an earlier step must receive `{workspaceDir}`. The step prints one JSON object within the 1 MiB
 stdout limit. Its `jsonField` is a top-level key containing an absolute file path. The host checks
-that the file exists, resolves inside this pipeline's workspace, matches the declared `extension`
+that the file exists, resolves inside this attempt or candidate's workspace, matches the declared `extension`
 from the handoff allowlist, and was written during that run or candidate. Paths through symlinks or
 Windows junctions are refused. ChemDraft records the file's identity, modification time, and size
 when the named step ends, and checks them again before opening. Absolute local paths are redacted
@@ -364,7 +368,7 @@ in reports returned to the plugin.
 For a single build, pass `openOutput: true` to open the verified result. For a batch, use
 `apps.openCompanionOutput({ candidate: index })` in the same invocation. Pass
 `includeFiled: true` to receive `filed` on a successful workspace open, for example
-`"Filed results/framework.cif"`. The path is relative to the workspace, uses `/` on both platforms,
+`"Filed results/framework.cif"`. The path is relative to that attempt or candidate's workspace, uses `/` on both platforms,
 and can be shown in a saved-file message. Requests without `includeFiled` keep the original result
 shape, including for plugins using earlier SDKs. Temporary outputs have no `filed` path.
 
@@ -494,7 +498,9 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   element; only its three coordinates, and the spaces or tabs between its fields, may differ. No
   atom may be more than 0.1 Å (`PluginAppHandoffLimits.retryDisplacementAngstroms`) from its
   position in the first input, and each alternative must move at least one atom from where every
-  earlier input has it. Before anything is shown or run, the host refuses any other request with
+  earlier input has it. Alternatives are refused when the first input has no bond records, or when
+  any tetrahedral, three-coordinate P/As/S/Se, double-bond or allene configuration would change or is near-planar.
+  Before anything is shown or run, the host refuses any other request with
   `bad-param`.
 - **Condition.** `when` is data, not code: a declared step ID, a row label of 1–80 plain characters
   (no control or invisible format characters, no line breaks, no leading or trailing spaces), and one

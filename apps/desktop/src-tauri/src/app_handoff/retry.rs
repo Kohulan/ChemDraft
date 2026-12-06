@@ -150,6 +150,7 @@ fn dot(a: Point, b: Point) -> f64 {
 enum Stereo {
     Tetrahedron([usize; 4]),
     DoubleBond([usize; 4]),
+    Axial([usize; 4]),
 }
 
 impl Stereo {
@@ -157,10 +158,10 @@ impl Stereo {
         let value = match self {
             Self::Tetrahedron(indices) => {
                 let [a, b, c, d] = indices.map(|i| positions[i]);
-                // Signed volume of the four neighbours, in cubic ångströms.
+                // Signed volume in cubic ångströms; d is the centre for a pyramid.
                 dot(difference(a, d), cross(difference(b, d), difference(c, d))) / 6.0
             }
-            Self::DoubleBond(indices) => {
+            Self::DoubleBond(indices) | Self::Axial(indices) => {
                 let [a, b, c, d] = indices.map(|i| positions[i]);
                 let axis = difference(c, b);
                 let left = cross(axis, difference(a, b));
@@ -172,7 +173,13 @@ impl Stereo {
                 if left_area < 1e-4 || right_area < 1e-4 {
                     return None;
                 }
-                dot(left, right) / (left_area * right_area)
+                if matches!(self, Self::Axial(_)) {
+                    // Axial handedness is the sign of sin(dihedral) along the terminal axis.
+                    dot(cross(left, right), axis)
+                        / (left_area * right_area * dot(axis, axis).sqrt())
+                } else {
+                    dot(left, right) / (left_area * right_area)
+                }
             }
         };
         // Refuse values at the sign boundary and non-finite results of coordinate arithmetic.
@@ -182,13 +189,17 @@ impl Stereo {
 
 fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &'static str> {
     let mut neighbours = vec![Vec::new(); origin.len()];
+    let mut double_degree = vec![0; origin.len()];
     let mut doubles = Vec::new();
+    let mut lines = first.lines().skip(2);
+    let elements: Vec<_> = lines
+        .by_ref()
+        .take(origin.len())
+        .map(|line| line.split_ascii_whitespace().next().ok_or(NOT_SAME_LAYOUT))
+        .collect::<Result<_, _>>()?;
+    let mut leaf_identity = vec![None; origin.len()];
     // composition() has already validated the zero-based bond records and their endpoints.
-    for line in first
-        .lines()
-        .skip(2 + origin.len())
-        .filter(|line| !line.trim().is_empty())
-    {
+    for line in lines.filter(|line| !line.trim().is_empty()) {
         let mut fields = line.split_ascii_whitespace();
         let a: usize = fields
             .next()
@@ -198,28 +209,78 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or(NOT_SAME_LAYOUT)?;
-        neighbours[a].push(b);
-        neighbours[b].push(a);
-        if fields.next() == Some("D") {
-            doubles.push((a, b));
+        let order = fields.next().ok_or(NOT_SAME_LAYOUT)?;
+        for (i, other) in [(a, b), (b, a)] {
+            neighbours[i].push(other);
+            // Only single-atom ligands can be proved equivalent from their element and bond
+            // alone. X marks a connection point whose identity can depend on its index.
+            leaf_identity[i] =
+                (neighbours[i].len() == 1 && elements[i] != "X").then_some((elements[i], order));
         }
+        if order == "D" {
+            doubles.push((a, b));
+            double_degree[a] += 1;
+            double_degree[b] += 1;
+        }
+    }
+    if neighbours.iter().all(Vec::is_empty) {
+        return Err("Companion retry requires bond records in the first input to verify connectivity and stereochemistry.");
     }
     let mut checks = Vec::new();
     let measured = |centre: Stereo| {
         let sign = centre.sign(origin).ok_or(AMBIGUOUS_STEREO)?;
         Ok::<_, &'static str>((centre, sign))
     };
-    for adjacent in &mut neighbours {
+    let equivalent =
+        |a: usize, b: usize| leaf_identity[a].is_some() && leaf_identity[a] == leaf_identity[b];
+    for (i, adjacent) in neighbours.iter_mut().enumerate() {
         adjacent.sort_unstable();
         if adjacent.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(AMBIGUOUS_STEREO);
         }
-        if let &[a, b, c, d] = adjacent.as_slice() {
-            checks.push(measured(Stereo::Tetrahedron([a, b, c, d]))?);
+        match *adjacent.as_slice() {
+            [a, b, c, d] => checks.push(measured(Stereo::Tetrahedron([a, b, c, d]))?),
+            [a, b, c]
+                if matches!(elements[i], "P" | "As" | "S" | "Se")
+                    && !equivalent(a, b)
+                    && !equivalent(b, c)
+                    && !equivalent(a, c) =>
+            {
+                checks.push(measured(Stereo::Tetrahedron([a, b, c, i]))?);
+            }
+            _ => {}
         }
     }
-    for (b, c) in doubles {
-        if neighbours[b].len() == 1 || neighbours[c].len() == 1 {
+    let interior = |i: usize| double_degree[i] == 2 && neighbours[i].len() == 2;
+    let equivalent_leaves = |end: usize, inward: usize| {
+        let mut ligands = neighbours[end].iter().copied().filter(|&i| i != inward);
+        matches!((ligands.next(), ligands.next(), ligands.next()), (Some(a), Some(b), None) if equivalent(a, b))
+    };
+    for (a, d) in doubles {
+        // Only start at a terminal bond. A cumulated chain is visited from each end at most,
+        // independently of bond record order. Measure the two terminal planes once.
+        let (b, first_inner) = if interior(a) { (d, a) } else { (a, d) };
+        if interior(b) {
+            continue;
+        }
+        let (mut last_inner, mut c) = (b, first_inner);
+        let mut length = 1;
+        while interior(c) {
+            let next = if neighbours[c][0] == last_inner {
+                neighbours[c][1]
+            } else {
+                neighbours[c][0]
+            };
+            (last_inner, c) = (c, next);
+            length += 1;
+        }
+        if neighbours[b].len() == 1
+            || neighbours[c].len() == 1
+            || (length > 1
+                && (b >= c
+                    || equivalent_leaves(b, first_inner)
+                    || equivalent_leaves(c, last_inner)))
+        {
             continue;
         }
         // Avoid quadratic expansion of an untrusted high-degree bond graph. Each stored
@@ -229,9 +290,14 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
         {
             return Err("The companion retry input defines too many double-bond torsions.");
         }
-        for &a in neighbours[b].iter().filter(|&&a| a != c) {
-            for &d in neighbours[c].iter().filter(|&&d| d != b) {
-                checks.push(measured(Stereo::DoubleBond([a, b, c, d]))?);
+        for &a in neighbours[b].iter().filter(|&&a| a != first_inner) {
+            for &d in neighbours[c].iter().filter(|&&d| d != last_inner) {
+                let indices = [a, b, c, d];
+                checks.push(measured(if length % 2 == 0 {
+                    Stereo::Axial(indices)
+                } else {
+                    Stereo::DoubleBond(indices)
+                })?);
             }
         }
     }
@@ -363,6 +429,62 @@ mod tests {
                 },
             },
         )
+    }
+
+    #[test]
+    fn bondless_xyz_cannot_establish_stereo_for_a_retry() {
+        let xyz = "2\n\nC 0 0 0\nF 1 0 0\n\n";
+        let error = check(xyz, vec![xyz.replace("F 1", "F 1.01")]).unwrap_err();
+        assert!(error.contains("bond records") && error.contains("connectivity"));
+    }
+
+    #[test]
+    fn pyramidal_retries_preserve_the_volume_relative_to_the_centre() {
+        for element in ["P", "As", "S", "Se"] {
+            let first = format!(
+                "4\n\n{element} 0 0 0.02\nF 1 0 0\nCl 0 1 0\nC -1 -1 0\n0 3 S\n0 1 S\n0 2 S\n"
+            );
+            assert!(check(&first, vec![first.replace("0.02", "0.03")]).is_ok());
+            for height in ["-0.02", "0.000001"] {
+                assert_eq!(
+                    check(&first, vec![first.replace("0.02", height)]).unwrap_err(),
+                    AMBIGUOUS_STEREO
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allene_retries_preserve_the_handedness_across_the_terminal_planes() {
+        let first = "7\n\nC -1 0 0\nC 0 0 0\nC 1 0 0\nF -2 1 0\nH -2 -1 0\nCl 2 0 0.04\nH 2 0 -0.04\n0 1 D\n2 1 D\n0 3 S\n2 5 S\n0 4 S\n2 6 S\n";
+        let valid = first.replace("F -2 1", "F -2 1.02");
+        assert!(check(first, vec![valid.clone()]).is_ok());
+        let inverted = first
+            .replace("Cl 2 0 0.04", "Cl 2 0 -0.04")
+            .replace("H 2 0 -0.04", "H 2 0 0.04");
+        assert_eq!(
+            check(first, vec![valid, inverted]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+
+        // Equivalent H ligands at one end remove the axial stereocentre.
+        let symmetric = first.replace("F -2", "H -2");
+        let planar = symmetric
+            .replace("2 0 0.04", "2 0.04 0")
+            .replace("2 0 -0.04", "2 -0.04 0");
+        assert!(check(&symmetric, vec![planar]).is_ok());
+
+        // A third cumulated double bond restores coplanar terminal substituents (E/Z).
+        let triene = "6\n\nC -1 0 0\nC 0 0 0\nC 1 0 0\nC 2 0 0\nF -2 1 0\nCl 3 0.04 0\n2 3 D\n2 1 D\n0 1 D\n0 4 S\n3 5 S\n";
+        assert!(check(triene, vec![triene.replace("F -2 1", "F -2 1.02")]).is_ok());
+        assert_eq!(
+            check(triene, vec![triene.replace("0.04", "-0.04")]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+
+        let ketene =
+            "5\n\nC -1 0 0\nC 0 0 0\nO 1 0 0\nF -2 1 0\nH -2 -1 0\n0 1 D\n2 1 D\n0 3 S\n0 4 S\n";
+        assert!(check(ketene, vec![ketene.replace("F -2 1", "F -2 1.02")]).is_ok());
     }
 
     #[test]

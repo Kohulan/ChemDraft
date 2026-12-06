@@ -88,6 +88,12 @@ impl Output {
     }
 }
 
+pub(super) const ROOT_NAME: &str = if cfg!(windows) {
+    "companion-workspaces-v2"
+} else {
+    "companion-workspaces"
+};
+
 pub(super) fn prepare(app_data: &Path, plugin_id: &str, companion_id: &str) -> io::Result<PathBuf> {
     if !super::plugin_id_valid(plugin_id) || !super::wire::id(companion_id) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -101,7 +107,7 @@ pub(super) fn prepare(app_data: &Path, plugin_id: &str, companion_id: &str) -> i
     hash.update([0]);
     hash.update(companion_id);
     let key = format!("{:x}", hash.finalize());
-    for component in ["companion-workspaces", &key] {
+    for component in [ROOT_NAME, &key] {
         directory.push(component);
         match temp_files::private_dir(&directory, false) {
             Ok(()) => {}
