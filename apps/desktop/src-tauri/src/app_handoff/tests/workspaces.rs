@@ -378,7 +378,11 @@ fn workspace_output_and_workspace_folder_refuse_link_escape() {
     );
     assert!(workspace::output(
         &workspace,
-        &workspace.join("..").join("escaped.cif"),
+        &std::path::PathBuf::from(format!(
+            "{}{sep}..{sep}escaped.cif",
+            workspace.display(),
+            sep = std::path::MAIN_SEPARATOR
+        )),
         Extension::Cif
     )
     .unwrap_err()
