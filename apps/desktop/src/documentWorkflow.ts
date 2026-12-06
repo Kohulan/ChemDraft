@@ -4,7 +4,7 @@ import { lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, native
 export { nativeChargePlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
 import {
   assertMolfileExportIdentity, type ComputeStructureIdentifiers, moleculeToInteropMolfile,
-  atomProblem, readNativeDocumentContents, formulaSpansFromText,
+  atomProblem, nativeAtomProblemDisplayState, readNativeDocumentContents, formulaSpansFromText,
   nativeElectronMarkAtomKey, nativeElectronMarkAssignments, electronMarkAtomContribution, isEditableNativeMoleculeGraph,
   nativeChargeValue, nativeChargeMarkCenter, nativeChargeAssociationRadiusPx, nativeChargeMarkMaxMagnitude,
   type NativeElectronMarkAssignmentOptions
@@ -969,13 +969,13 @@ export function nativeMoleculeInvalidAtomStates(
 ): NativeAtomValidationState[] {
   const resolution = nativeBondOrderResolution(molecule.atoms, molecule.bonds);
   return molecule.atoms
-    .map((atom) => nativeAtomValidationState(
+    .map((atom) => nativeAtomProblemDisplayState(atom, nativeAtomValidationState(
       atom,
       molecule.bonds,
       atom.formalCharge + (chargeByAtomId.get(atom.id) ?? 0),
       molecule.atoms,
       resolution
-    ))
+    )))
     .filter((state) => !state.valid);
 }
 

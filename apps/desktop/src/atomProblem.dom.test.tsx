@@ -150,6 +150,48 @@ describe.each(["MacIntel", "Win32"])("problem marker (%s shortcut host)", platfo
     expect(container.querySelector('[role="dialog"][aria-label="Atom problem"]')).toBeNull();
   });
 });
+const mismatchReason = "NH3+ isn't an element or a known group. The label states formal charge 1, but the atom stores formal charge -1.";
+const mismatchExplanation = `NH3+: 1 bonds, valence 1, formal charge -1. ${mismatchReason}`;
+function mismatchMolecule(suppressed = false) {
+  const source = problemMolecule("NH3+");
+  source.atoms[0]!.formalCharge = -1;
+  if (suppressed) source.atoms[0]!.warningSuppressed = true;
+  return source;
+}
+describe.each(["MacIntel", "Win32"])("a label stating a charge the atom does not store (%s shortcut host)", platform => {
+  beforeEach(() => Object.defineProperty(navigator, "platform", { configurable: true, value: platform }));
+  it("badges the atom once with the short reason, and the dialog adds only Ignore", async () => {
+    await mount(problemDocument(mismatchMolecule()));
+    expect(molecule().atoms[0]!.labelLiteral).toBeUndefined();
+    expect(container.querySelectorAll(`[data-invalid-atom-id="${target.atomId}"]`)).toHaveLength(1);
+    expect(badge().querySelector("title")!.textContent).toBe(mismatchReason);
+    const before = current().document;
+    await act(async () => { badge().focus(); badge().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(native.open).toHaveBeenCalledTimes(1);
+    expect(snapshot.dialogKind).toBe("atomProblem");
+    if (snapshot.dialogKind !== "atomProblem") throw new Error("Expected problem window");
+    expect(snapshot.data.explanation).toBe(mismatchExplanation);
+    expect(snapshot.data.fixes.map(fix => fix.action)).toEqual(["ignore"]);
+    expect(current().document).toEqual(before);
+  });
+  it("hides the badge once ignored but the context-menu dialog still reports it and offers only Restore", async () => {
+    await mount(problemDocument(mismatchMolecule(true)));
+    expect(badge()).toBeNull();
+    const atom = molecule().atoms[0]!;
+    const page = container.querySelector<HTMLElement>(".page")!;
+    page.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 792, bottom: 612, width: 792, height: 612, toJSON: () => ({}) });
+    const object = container.querySelector(`[data-object-id="${target.objectId}"]`)!;
+    await act(async () => { object.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: atom.x, clientY: atom.y })); });
+    const menu = container.querySelector<HTMLButtonElement>(`[role="menuitem"][data-command-id="${atomProblemCommandId(target)}"]`);
+    expect(menu).not.toBeNull();
+    await act(async () => menu!.click());
+    expect(native.open).toHaveBeenCalledTimes(1);
+    expect(snapshot.dialogKind).toBe("atomProblem");
+    if (snapshot.dialogKind !== "atomProblem") throw new Error("Expected problem window");
+    expect(snapshot.data.explanation).toBe(mismatchExplanation);
+    expect(snapshot.data.fixes).toEqual([{ action: "restore", label: "Restore warning" }]);
+  });
+});
 it.each([
   ["hydrogens", problemMolecule("S", ["O", "C"], ["double", "single"]), "C[SH]=O", 0, 1],
   ["hydrogens", problemMolecule("OH2"), "CO", 0, 1],
