@@ -139,11 +139,12 @@ jobs:
               libwayland-client0 libwayland-egl1 libwayland-cursor0 libwayland-server0
             # Avoid the Debian sid node-* transition (2026-12-06).
             node_version=v22.22.1
+            # The digest is pinned in reviewed code; update it together with node_version.
+            node_sha256=9a6bc82f9b491279147219f6a18add1e18424dce90d41d2a5fcd69d4924ba3aa
             node_archive="node-${node_version}-linux-x64.tar.xz"
             node_dir=$(mktemp -d)
             curl -fsSL "https://nodejs.org/dist/${node_version}/${node_archive}" -o "${node_dir}/${node_archive}"
-            curl -fsSL "https://nodejs.org/dist/${node_version}/SHASUMS256.txt" -o "${node_dir}/SHASUMS256.txt"
-            (cd "$node_dir" && grep -F "  ${node_archive}" SHASUMS256.txt | sha256sum -c -)
+            echo "${node_sha256}  ${node_dir}/${node_archive}" | sha256sum -c -
             tar -xJf "${node_dir}/${node_archive}" -C /usr/local --strip-components=1
             rm -rf "$node_dir"
             if [[ "$PACKAGE" == deb ]]; then

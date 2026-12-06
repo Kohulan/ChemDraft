@@ -111,10 +111,14 @@ test("the container smoke checks the installed sidecar from the .deb and the App
   // Every distro installs Node for the check.
   assert.match(container, /libgtk-3-0t64 libxdo3 \\\n/);
   assert.doesNotMatch(container, /libgtk-3-0t64 libxdo3 nodejs/);
-  assert.match(container, /node_version=v\d+\.\d+\.\d+/);
-  assert.match(container, /https:\/\/nodejs\.org\/dist\//);
-  assert.match(container, /sha256sum -c/);
-  assert.match(container, /tar -xJf [^\n]+ -C \/usr\/local/);
+  const debianSetup = container.slice(container.indexOf('if [[ "$DISTRO" == debian ]]'), container.indexOf('elif [[ "$DISTRO" == fedora ]]'));
+  assert.match(debianSetup, /node_version=v\d+\.\d+\.\d+/);
+  assert.match(debianSetup, /node_sha256=[0-9a-f]{64}(?:\n|$)/);
+  assert.doesNotMatch(debianSetup, /SHASUMS256\.txt/);
+  assert.match(debianSetup, /echo "\$\{node_sha256\}  \$\{node_dir\}\/\$\{node_archive\}" \| sha256sum -c -/);
+  const digestCheck = debianSetup.indexOf('sha256sum -c -');
+  const extraction = debianSetup.indexOf('tar -xJf "${node_dir}/${node_archive}" -C /usr/local');
+  assert.ok(digestCheck >= 0 && extraction >= 0 && digestCheck < extraction);
   assert.match(container, /xorg-x11-server-Xvfb \\\n\s+nodejs gtk3 libxdo/);
   assert.match(container, /pacman -Syu --noconfirm --needed bash dbus procps-ng shadow strace util-linux nodejs \\\n/);
   const check = read("scripts/check-engine3d-sidecar.mjs");
