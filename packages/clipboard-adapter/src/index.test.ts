@@ -1408,4 +1408,23 @@ describe("findSingleReadableSdRecord", () => {
     expect(findSingleReadableSdRecord(run(2_000_000))).toBeUndefined();
     expect(Date.now() - started).toBeLessThan(2000);
   });
+
+  it("counts separators after normalization: NUL-broken separator lines beyond the cap refuse quickly", () => {
+    const broken = "$$\0$$";
+    const run = (separators: number) => [...D, ...Array<string>(separators).fill(broken), ...CL].join(LF);
+    expect(findSingleReadableSdRecord(run(499))).toEqual(chlorine(1));
+    expect(findSingleReadableSdRecord(run(500))).toBeUndefined();
+    const started = Date.now();
+    expect(findSingleReadableSdRecord(run(2_000_000))).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("does not count `$$$$` inside a field value toward the cap", () => {
+    const field = [">  <NOTE>", "$$$$".repeat(499), ""];
+    expect(findSingleReadableSdRecord([...D, S, ...CL, ...field].join(LF)))
+      .toEqual({ text: [...CL, ...field].join(LF), format: "molfile-v2000", leftOut: 1 });
+    const many = [">  <NOTE>", "$$$$".repeat(5000), ""];
+    expect(findSingleReadableSdRecord([...D, S, ...CL, ...many].join(LF)))
+      .toEqual({ text: [...CL, ...many].join(LF), format: "molfile-v2000", leftOut: 1 });
+  });
 });

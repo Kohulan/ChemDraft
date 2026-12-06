@@ -1259,19 +1259,40 @@ interface SdClipboardRecord {
 const MAX_SD_RECOVERY_PIECES = 500;
 
 /**
+ * True when `text` (already normalized) has MAX_SD_RECOVERY_PIECES or more whole `$$$$` lines, the
+ * same rule the split uses (spaces and tabs allowed around it). A bounded scan by index: it stops at
+ * the cap and allocates no line or piece objects, so a huge run of separators never reaches the split.
+ */
+function hasTooManySdSeparatorLines(text: string): boolean {
+  let separators = 0;
+  let start = 0;
+  while (start <= text.length) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = text.length;
+    let from = start;
+    let to = end;
+    while (from < to && (text.charCodeAt(from) === 32 || text.charCodeAt(from) === 9)) from += 1;
+    while (to > from && (text.charCodeAt(to - 1) === 32 || text.charCodeAt(to - 1) === 9)) to -= 1;
+    if (to - from === 4 && text.startsWith("$$$$", from)) {
+      separators += 1;
+      if (separators >= MAX_SD_RECOVERY_PIECES) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
+/**
  * Split SD text at each whole `$$$$` line (spaces and tabs allowed around it) and classify every
  * nonblank piece on its own; blank pieces are dropped without being classified. The separator line
- * belongs to neither piece. Undefined without a separator, or when the text may hold more than
- * MAX_SD_RECOVERY_PIECES pieces (counted by a cheap substring scan before any splitting, which can
- * only over-count, so a huge run of separators never reaches the split).
+ * belongs to neither piece. Undefined without a separator, or when the text holds
+ * MAX_SD_RECOVERY_PIECES or more separator lines (counted on the normalized text, the text the split
+ * runs on, before any splitting; `$$$$` inside a field value is not a separator and is not counted).
  */
 function readSdClipboardRecords(text: string): SdClipboardRecord[] | undefined {
-  let marks = 0;
-  for (let at = text.indexOf("$$$$"); at !== -1; at = text.indexOf("$$$$", at + 4)) {
-    marks += 1;
-    if (marks >= MAX_SD_RECOVERY_PIECES) return undefined;
-  }
-  const lines = normalizeClipboardText(text).split("\n");
+  const normalized = normalizeClipboardText(text);
+  if (hasTooManySdSeparatorLines(normalized)) return undefined;
+  const lines = normalized.split("\n");
   const pieces: string[][] = [[]];
   let separated = false;
   for (const line of lines) {
