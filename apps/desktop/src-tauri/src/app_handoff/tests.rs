@@ -26,7 +26,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        OnceLock,
+        Mutex, MutexGuard, OnceLock,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -35,6 +35,33 @@ mod decisions;
 mod launch_race;
 mod parameters;
 mod workspaces;
+
+// Companion tests share a process budget, including compilation of the stub executable.
+static COMPANION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn companion_test_guard() -> MutexGuard<'static, ()> {
+    COMPANION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[test]
+fn companion_test_guard_serializes_and_recovers_from_poisoning() {
+    let guard = companion_test_guard();
+    assert!(std::thread::spawn(|| matches!(
+        COMPANION_TEST_LOCK.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ))
+    .join()
+    .unwrap());
+    drop(guard);
+    let _ = std::thread::spawn(|| {
+        let _guard = companion_test_guard();
+        panic!("poison the test guard");
+    })
+    .join();
+    drop(companion_test_guard());
+}
 
 const PLUGIN: &str = "org.chemdraft.handoff.crystalBuilder";
 const COMMAND: &str = "plugin.crystalBuilder.build";
@@ -1265,6 +1292,7 @@ fn rust_stub() -> &'static Path {
 
 #[test]
 fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let files = TempFiles::new(&dir.0, PLUGIN).unwrap();
     files.write(&files.stem, Extension::Xyz, XYZ).unwrap();
@@ -1340,6 +1368,7 @@ fn companion_does_not_spawn_if_authorization_uses_the_pipeline_deadline() {
 
 #[test]
 fn companion_concurrently_drains_full_pipes_and_stops_on_either_cap() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let stop = AtomicBool::new(false);
     for (args, limit) in [
@@ -1364,7 +1393,7 @@ fn companion_concurrently_drains_full_pipes_and_stops_on_either_cap() {
 // Start the capture deadline after the fixture has forked. A slow process start
 // otherwise exercises only the group leader, even when the watchdog works.
 fn wait_for_stub_descendant(directory: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !directory.join("child-ready").is_file() {
         assert!(Instant::now() < deadline, "stub descendant never started");
         std::thread::sleep(Duration::from_millis(10));
@@ -1373,6 +1402,7 @@ fn wait_for_stub_descendant(directory: &Path) {
 
 #[test]
 fn companion_watchdog_kills_descendants() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let mut child = ChildProcess::spawn(rust_stub(), &["tree".into()], &dir.0).unwrap();
     wait_for_stub_descendant(&dir.0);
@@ -1389,6 +1419,7 @@ fn companion_watchdog_kills_descendants() {
 /// path can; then it sets the flag and reports the exit. A run with no stop still succeeds.
 #[test]
 fn companion_stop_set_before_its_exit_is_seen_wins_over_the_exit() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     for stopping in [false, true] {
         let stop = AtomicBool::new(false);
@@ -1419,6 +1450,7 @@ fn companion_stop_set_before_its_exit_is_seen_wins_over_the_exit() {
 #[cfg(unix)]
 #[test]
 fn companion_capture_times_out_when_a_detached_descendant_holds_pipes_open() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let mut child = ChildProcess::spawn(rust_stub(), &["detached-tree".into()], &dir.0).unwrap();
     wait_for_stub_descendant(&dir.0);
@@ -1491,6 +1523,7 @@ fn install_stub(dir: &Path) -> (Platform, PathBuf, PathBuf) {
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn only_the_authorized_companion_is_available_at_spawn() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let (platform, path, tool) = install_stub(&dir.0);
     let pipeline = pipeline();
@@ -1521,6 +1554,7 @@ fn only_the_authorized_companion_is_available_at_spawn() {
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn app_and_companion_swapped_after_initial_identity_check_never_launch() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let (platform, path, tool) = install_stub(&dir.0);
     let pipeline = pipeline();
@@ -1567,6 +1601,7 @@ fn app_and_companion_swapped_after_initial_identity_check_never_launch() {
 #[cfg(target_os = "macos")]
 #[test]
 fn symlink_to_the_exact_same_bundle_is_refused_at_launch() {
+    let _guard = companion_test_guard();
     use std::os::unix::fs::symlink;
     let dir = TestDir::new();
     let (platform, path, _) = install_stub(&dir.0);
@@ -1583,6 +1618,7 @@ fn symlink_to_the_exact_same_bundle_is_refused_at_launch() {
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn failed_consent_cleanup_requires_fresh_approval_after_reinstall() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let (platform, path, _) = install_stub(&dir.0);
     let pipeline = pipeline();
@@ -2203,6 +2239,7 @@ fn revocation_disarms_only_the_matching_consent_box() {
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn pipeline_only_consent_keeps_file_send_available_after_companion_disappears() {
+    let _guard = companion_test_guard();
     use super::endpoint::{load_target, target_status};
 
     let dir = TestDir::new();
@@ -2252,6 +2289,7 @@ fn pipeline_only_consent_keeps_file_send_available_after_companion_disappears() 
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn status_and_identity_handle_send_and_pipeline_independently() {
+    let _guard = companion_test_guard();
     use super::endpoint::{load_target, target_status};
     use std::io::Write;
 
@@ -2803,6 +2841,7 @@ fn consent_store_refuses_an_existing_file_with_inherited_acl() {
 #[test]
 #[cfg(any(target_os = "macos", windows))]
 fn consent_survives_disable_but_changed_template_app_revoke_and_uninstall_refuse() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let (platform, app, tool) = install_stub(&dir.0);
     let pipeline = pipeline();
@@ -3011,6 +3050,7 @@ fn companion_path_and_output_refuse_windows_junctions() {
 
 #[test]
 fn companion_clears_parent_overrides_and_uses_null_stdin() {
+    let _guard = companion_test_guard();
     const MARKER: &str = "CHEMDRAFT_HANDOFF_STUB_ENV_TEST";
     if std::env::var_os(MARKER).is_none() {
         let parent = Command::new(std::env::current_exe().unwrap())
@@ -3499,6 +3539,7 @@ fn stub_sequence(
 
 #[test]
 fn retry_runs_real_attempts_and_keeps_only_the_final_output() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let pipeline = pipeline();
     // Launch every step unconditionally; the gating tests below wrap this.
@@ -3580,6 +3621,7 @@ fn retry_runs_real_attempts_and_keeps_only_the_final_output() {
 
 #[test]
 fn revocation_between_attempts_stops_the_next_launch() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let store = Store::new(&dir.0.join("consent"));
     let grant = stored_grant();
@@ -3616,6 +3658,7 @@ fn revocation_between_attempts_stops_the_next_launch() {
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn a_changed_companion_between_attempts_is_never_launched() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let (platform, path, tool) = install_stub(&dir.0);
     let pipeline = pipeline();
@@ -3992,6 +4035,7 @@ fn click_enders() -> Vec<ClickEnder> {
 
 #[test]
 fn a_single_run_launches_every_step_and_opens_while_its_click_is_live() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let arms = State::default();
     let approved = build("small");
@@ -4011,6 +4055,7 @@ fn a_single_run_launches_every_step_and_opens_while_its_click_is_live() {
 
 #[test]
 fn a_single_run_stops_before_any_later_step_or_open_once_its_click_ends() {
+    let _guard = companion_test_guard();
     for (case, end) in click_enders() {
         // Ended after the preflight exited, at the check before the build step, after the build
         // step exited, before inspect, before the open. `launch_race::run_holding` covers ending
@@ -4058,6 +4103,7 @@ fn a_single_run_stops_before_any_later_step_or_open_once_its_click_ends() {
 
 #[test]
 fn a_retry_stops_before_any_later_step_attempt_or_open_once_its_click_ends() {
+    let _guard = companion_test_guard();
     // Three poor attempts: checks 1-3 are attempt 0, 4 is before attempt 1, 5-7 its steps,
     // 8 before attempt 2, 9-11 its steps, 12 the open.
     let poor = || retry_build("small", &[2.0, 3.0]);
@@ -4117,6 +4163,7 @@ fn a_retry_stops_before_any_later_step_attempt_or_open_once_its_click_ends() {
 
 #[test]
 fn closing_the_document_window_stops_running_work_but_not_the_next_click() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let state = Endpoint::default();
     let approved = retry_build("small", &[2.0, 3.0]);
@@ -4220,6 +4267,7 @@ fn the_document_window_close_request_stops_handoff_work_on_every_platform() {
 
 #[test]
 fn a_rebuild_stops_before_any_later_step_once_the_click_ends() {
+    let _guard = companion_test_guard();
     for (case, end) in click_enders() {
         // Ended while the result box was open: no rebuild at all.
         let arms = State::default();
@@ -4389,6 +4437,7 @@ fn shared_output_job() -> BuildJob {
 
 #[test]
 fn overlapping_runs_open_their_own_files_with_the_same_basename() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let started = std::sync::Barrier::new(2);
     let run = || {
@@ -4419,6 +4468,7 @@ fn overlapping_runs_open_their_own_files_with_the_same_basename() {
 
 #[test]
 fn opening_the_first_candidate_with_a_reused_basename_returns_its_private_receipt() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
     let arms = State::default();
@@ -4460,7 +4510,7 @@ fn opening_the_first_candidate_with_a_reused_basename_returns_its_private_receip
 
 fn wait_for_writers(directory: &Path) -> [u32; 2] {
     ["parent.ticks", "descendant.ticks"].map(|name| {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(contents) = fs::read_to_string(directory.join(name)) {
                 if contents.contains('.') {
@@ -4518,6 +4568,7 @@ fn assert_writers_exited(pids: [u32; 2]) {
 
 #[test]
 fn assistant_stop_and_deadline_reap_the_active_writing_step() {
+    let _guard = companion_test_guard();
     rust_stub();
     for stop in [true, false] {
         let dir = TestDir::new();
@@ -4564,12 +4615,14 @@ fn assistant_stop_and_deadline_reap_the_active_writing_step() {
 
 #[test]
 fn shutdown_reaps_writers_even_before_the_worker_enters_capture() {
+    let _guard = companion_test_guard();
     assert_shutdown_reaps_writers(Endpoint::shutdown);
 }
 
 #[cfg(windows)]
 #[test]
 fn forced_windows_quit_reaps_the_job_before_process_exit() {
+    let _guard = companion_test_guard();
     assert_shutdown_reaps_writers(Endpoint::stop_processes);
 }
 
@@ -4689,6 +4742,7 @@ fn disabling_the_menu_during_verification_retires_the_approved_launch() {
 
 #[test]
 fn combined_reports_refuse_individually_valid_steps_across_candidates() {
+    let _guard = companion_test_guard();
     for (mode, steps_started) in [("report-bytes", 10), ("report-nodes", 3)] {
         let dir = TestDir::new();
         let host = StubHost::new(&dir.0, |_| {});

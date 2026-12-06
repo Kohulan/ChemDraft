@@ -520,6 +520,7 @@ fn a_compatible_install_committed_during_verification_refuses_the_pending_launch
 #[test]
 #[cfg(any(target_os = "macos", windows))]
 fn file_send_refuses_a_compatible_install_committed_after_target_verification() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let save = install_fixture(&dir.0);
     save(Some('a'));
@@ -709,6 +710,7 @@ fn candidate_job() -> BuildJob {
 
 #[test]
 fn batch_preflights_once_continues_after_failure_and_opens_only_once() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
     let state = State::default();

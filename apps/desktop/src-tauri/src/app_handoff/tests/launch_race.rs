@@ -272,6 +272,7 @@ fn assert_stopped_after_the_paused_launch(
 
 #[test]
 fn ending_a_click_waits_for_a_first_launch_already_inside_the_boundary() {
+    let _guard = companion_test_guard();
     rust_stub();
     for end in ENDS {
         let state = Endpoint::default();
@@ -291,6 +292,7 @@ fn ending_a_click_waits_for_a_first_launch_already_inside_the_boundary() {
 
 #[test]
 fn ending_a_click_waits_for_a_later_step_already_inside_the_boundary() {
+    let _guard = companion_test_guard();
     rust_stub();
     for end in ENDS {
         let state = Endpoint::default();
@@ -310,6 +312,7 @@ fn ending_a_click_waits_for_a_later_step_already_inside_the_boundary() {
 
 #[test]
 fn ending_a_click_waits_for_a_later_attempt_already_inside_the_boundary() {
+    let _guard = companion_test_guard();
     rust_stub();
     for end in ENDS {
         let state = Endpoint::default();
@@ -331,6 +334,7 @@ fn ending_a_click_waits_for_a_later_attempt_already_inside_the_boundary() {
 
 #[test]
 fn ending_a_rebuild_waits_for_its_launch_already_inside_the_boundary() {
+    let _guard = companion_test_guard();
     rust_stub();
     // The rebuild's own click never leaves Rust, so no finish message can end it.
     for end in ENDS.into_iter().filter(|end| *end != End::Finished) {
@@ -362,6 +366,7 @@ fn ending_a_rebuild_waits_for_its_launch_already_inside_the_boundary() {
 
 #[test]
 fn ending_a_click_waits_for_the_output_open_already_inside_the_boundary() {
+    let _guard = companion_test_guard();
     rust_stub();
     for end in ENDS {
         for approved in [build("small"), retry_build("small", &[2.0, 3.0])] {
@@ -506,6 +511,7 @@ fn a_click_ended_before_the_boundary_launches_nothing() {
 /// (next test).
 #[test]
 fn revoking_consent_waits_for_a_first_launch_already_inside_the_boundary() {
+    let _guard = companion_test_guard();
     rust_stub();
     let state = Endpoint::default();
     let (_, proof) = shown_click(&state, None);
@@ -614,6 +620,7 @@ impl Invalidation {
 /// reports the setup's own error, and the child ends killed.
 #[test]
 fn a_child_whose_start_failed_is_reaped_outside_the_launch_gate_and_every_lock() {
+    let _guard = companion_test_guard();
     rust_stub();
     for invalidation in INVALIDATIONS {
         let case = format!("{invalidation:?}");
@@ -835,6 +842,7 @@ fn join_within<T>(handle: thread::ScopedJoinHandle<'_, T>, what: &str) -> T {
 /// output open launches.
 #[test]
 fn ending_a_click_while_its_process_runs_returns_and_launches_nothing_after() {
+    let _guard = companion_test_guard();
     rust_stub();
     let retry = || retry_build("small", &[2.0, 3.0]);
     // (with retry, held process, its step, attempts when stopped). With retry, process 3 ends the

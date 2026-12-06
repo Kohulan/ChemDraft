@@ -11,7 +11,8 @@
  *   No `\d`, `\w`, `\s`, `\b`, backreferences, or other escapes: their meaning differs.
  * - `.` (any character except a line terminator; the host spells it out so `\r`, U+2028 and U+2029
  *   are refused the same way on both sides), anchors `^` and `$`, alternation `|`.
- * - Groups `( … )` and `(?: … )`, never empty. No lookaround, named groups or inline flags.
+ * - Groups `( … )` and `(?: … )`, never empty. A quantified group cannot contain a zero-width
+ *   assertion, including in nested groups or alternatives. No lookaround, named groups or inline flags.
  * - Classes `[…]` and `[^…]`, never empty, holding literals, escapes and ascending ranges `a-z`. A
  *   literal `-` goes first or last; `[`, `&`, `~` and a later `^` are refused (Rust set syntax).
  * - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (n ≤ m ≤ 1000), each optionally lazy (`?`), after
@@ -22,8 +23,7 @@
  *   its alternatives, and a quantifier multiplies by its upper bound (or its lower bound plus one
  *   when unbounded). An item is a literal, an escape, a range or a literal `-`. The host computes the
  *   same size from the same text and refuses a pattern over the bound before compiling it; its
- *   1 MiB compile limit stays as a backstop, with at least 1.7 times headroom for any accepted
- *   pattern.
+ *   1 MiB compile limit stays as a backstop.
  */
 export const PluginCompanionPatternLimits = { characters: 200, count: 1000, size: 1000 } as const;
 
@@ -32,10 +32,14 @@ const metaCharacters = "\\^$.|?*+()[]{}";
 const classRefused = "\\[]-^&~";
 const quantifierPattern = /^\{([0-9]{1,4})(?:(,)([0-9]{1,4})?)?\}/u;
 
-/** @internal Returns the expanded size of a supported pattern, or undefined when it is refused. */
-export function companionPatternSize(pattern: string): number | undefined {
+const quantifiedAssertion = "A quantified companion parameter group cannot contain a zero-width assertion.";
+
+function parsePattern(pattern: string): number | typeof quantifiedAssertion | undefined {
   if (pattern.length > PluginCompanionPatternLimits.characters || !/^[\x20-\x7e]*$/u.test(pattern)) return undefined;
   let at = 0;
+  let assertions = 0;
+  let unsupportedAssertionEscape = false;
+  let quantifiedGroupHasAssertion = false;
 
   const classAtom = (): string | undefined => {
     const character = pattern[at++];
@@ -106,14 +110,21 @@ export function companionPatternSize(pattern: string): number | undefined {
     let items = 0;
     while (at < pattern.length && pattern[at] !== "|" && pattern[at] !== ")") {
       const character = pattern[at++];
+      const assertionsBefore = assertions;
       let size = 1;
       let quantifiable = true;
       if (character === "^" || character === "$") {
+        assertions++;
         size = 0;
         quantifiable = false;
       } else if (character === "\\") {
         const escaped = pattern[at++];
-        if (escaped === undefined || !syntaxEscapes.includes(escaped)) return undefined;
+        if (escaped !== undefined && "bBAz".includes(escaped)) {
+          // Defer this refusal until an enclosing group has had its quantifier checked.
+          assertions++;
+          unsupportedAssertionEscape = true;
+          quantifiable = false;
+        } else if (escaped === undefined || !syntaxEscapes.includes(escaped)) return undefined;
       } else if (character === ".") {
         size = 2;
       } else if (character === "[") {
@@ -132,6 +143,10 @@ export function companionPatternSize(pattern: string): number | undefined {
       }
       const factor = quantifier();
       if (factor === undefined || (factor !== null && !quantifiable)) return undefined;
+      if (character === "(" && factor !== null && assertions > assertionsBefore) {
+        quantifiedGroupHasAssertion = true;
+        return undefined;
+      }
       total += size * (factor ?? 1);
       items++;
     }
@@ -150,7 +165,21 @@ export function companionPatternSize(pattern: string): number | undefined {
   };
 
   const size = alternation();
+  if (quantifiedGroupHasAssertion) return quantifiedAssertion;
+  if (unsupportedAssertionEscape) return undefined;
   return size !== undefined && at === pattern.length && size <= PluginCompanionPatternLimits.size ? size : undefined;
+}
+
+/** @internal Returns the specific group assertion error when this is the reason for refusal. */
+export function companionPatternAssertionIssue(pattern: string): string | undefined {
+  const result = parsePattern(pattern);
+  return typeof result === "string" ? result : undefined;
+}
+
+/** @internal Returns the expanded size of a supported pattern, or undefined when it is refused. */
+export function companionPatternSize(pattern: string): number | undefined {
+  const result = parsePattern(pattern);
+  return typeof result === "number" ? result : undefined;
 }
 
 /** Whether a companion parameter pattern stays inside the grammar both the SDK and the native host accept. */

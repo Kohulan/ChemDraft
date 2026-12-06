@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import pathFixture from "./__fixtures__/companion-path-like.json";
+import patternFixture from "./__fixtures__/companion-parameter-patterns.json";
 import reportBytes from "./__fixtures__/companion-report-bytes.json";
+import { companionPatternAssertionIssue } from "./companionPattern";
 import {
   PluginAppHandoffLimits as limits,
   PluginCompanionRetryConditionSchema,
@@ -9,6 +11,12 @@ import {
 } from "./index";
 
 const encoder = new TextEncoder();
+
+describe("companion parameter pattern refusals shared with the native host", () => {
+  it.each(patternFixture.cases.filter(fixture => fixture.reason))("explains $pattern", ({ pattern, reason }) => {
+    expect(companionPatternAssertionIssue(pattern)).toBe(reason);
+  });
+});
 
 // The native host runs the same labels (runner.rs, shared_path_fixture_refuses_the_same_labels_as_the_sdk).
 describe("companion path detection shared with the native host", () => {

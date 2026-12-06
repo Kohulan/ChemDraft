@@ -9,8 +9,10 @@ use super::{
 use crate::local_engine::platform;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    cell::OnceCell,
+    collections::HashMap,
     ffi::OsString,
+    fs::File,
     io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
@@ -250,6 +252,17 @@ fn execute_steps(
     let mut final_output = None;
     let mut selected_output = None;
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
+    // Both folders are fresh for this run. Pin them before any companion step gets their paths.
+    let folders = std::iter::once(files.temp.root.as_path())
+        .chain(files.workspace)
+        .map(PinnedFolder::capture)
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| {
+            Failure::new(
+                RunCode::WriteFailed,
+                "Could not verify the companion run folder.",
+            )
+        })?;
     for index in range {
         let step = &pipeline.steps[index];
         let temp = files.temp;
@@ -314,7 +327,7 @@ fn execute_steps(
                 )
             })?;
         // Redact paths under the run's own folders as they are now, after the step.
-        let roots = RunRoots::read(std::iter::once(temp.root.as_path()).chain(files.workspace));
+        let roots = RunRoots::read(&folders)?;
         let open = pipeline.open.as_ref().filter(|open| open.step == step.id);
         let parsed = parse_output_in(
             &captured.stdout,
@@ -1019,75 +1032,322 @@ fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) 
 /// What a path-like string in a companion report becomes before ChemDraft returns the report.
 pub(super) const REDACTED_PATH: &str = "[local path removed]";
 
-/// At most this many entries of each run folder are read for redaction.
+/// Keep the original handle live so a removed folder's identity cannot be recycled mid-run.
+struct PinnedFolder<'a> {
+    path: &'a Path,
+    _original: File,
+    identity: (u64, u64),
+}
+
+impl<'a> PinnedFolder<'a> {
+    fn capture(path: &'a Path) -> io::Result<Self> {
+        let file = open_directory(path, None, false)?;
+        Ok(Self {
+            path,
+            identity: directory_identity(&file)?,
+            _original: file,
+        })
+    }
+
+    fn verify(&self) -> io::Result<File> {
+        let file = open_directory(self.path, None, true)?;
+        if directory_identity(&file)? != self.identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(unix)]
+fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The directory handle is live, and info is writable for the whole call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber.into(),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+#[cfg(unix)]
+fn open_directory(
+    path: &Path,
+    parent: Option<&ReportDirectory>,
+    _scanning: bool,
+) -> io::Result<File> {
+    use std::{
+        ffi::CString,
+        os::fd::{AsRawFd, FromRawFd},
+        os::unix::ffi::OsStrExt,
+    };
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    let parent = parent.map_or(libc::AT_FDCWD, |dir| dir.file.as_raw_fd());
+    // Children use a single entry name relative to the live parent. A replaced name can
+    // neither redirect this open through a link nor block it on a FIFO.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // openat returned a new descriptor owned by this File.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(windows)]
+fn open_directory(
+    path: &Path,
+    parent: Option<&ReportDirectory>,
+    scanning: bool,
+) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let mut options = File::options();
+    options
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    if scanning {
+        // read_dir uses the pathname. Keep this directory and each scanned ancestor from
+        // being renamed or turned into a reparse point while that pathname is in use.
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let child_path = parent.map(|dir| dir.path.join(path));
+    let file = options.open(child_path.as_deref().unwrap_or(path))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || temp_files::reparse(&metadata) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+/// At most this many names per directory are inspected. Subdirectories are opened only when
+/// the report names them, so checking a label never requires walking the entire workspace.
 const ROOT_ENTRIES: usize = 1024;
 
-/// The run's own folders: the handoff folder, which is the companion's working directory, and
-/// the attempt workspace. A companion can name a file there by a relative path such as
-/// `run/output.cif`, which `path_like` cannot tell from `P21/c`; these folders can.
-#[derive(Default)]
-pub(super) struct RunRoots {
-    /// Each folder's absolute path, `normalized`.
-    paths: Vec<String>,
-    /// Each folder's own name and the names of the entries in it, `normalized`.
-    names: HashSet<String>,
-    /// The longest of `names`, in bytes.
+#[cfg(unix)]
+fn directory_names(file: &File, _path: &Path) -> io::Result<Vec<OsString>> {
+    use std::{
+        ffi::CStr,
+        os::fd::{FromRawFd, IntoRawFd},
+        os::unix::ffi::OsStrExt,
+    };
+    let fd = file.try_clone()?.into_raw_fd();
+    // fdopendir takes ownership only on success. Each verified handle is enumerated once.
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let error = io::Error::last_os_error();
+        drop(unsafe { File::from_raw_fd(fd) });
+        return Err(error);
+    }
+    let mut names = Vec::new();
+    while names.len() < ROOT_ENTRIES {
+        // dir is private to this call. Copy the name before advancing the stream.
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(std::ffi::OsStr::from_bytes(name).to_owned());
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    Ok(names)
+}
+
+#[cfg(windows)]
+fn directory_names(_file: &File, path: &Path) -> io::Result<Vec<OsString>> {
+    std::fs::read_dir(path)?
+        .take(ROOT_ENTRIES)
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+struct ReportEntry {
+    name: OsString,
+    directory: OnceCell<Option<Box<ReportDirectory>>>,
+}
+
+struct ReportDirectory {
+    file: File,
+    path: PathBuf,
+    entries: HashMap<String, ReportEntry>,
     longest: usize,
 }
 
-impl RunRoots {
-    pub(super) fn read<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
-        let mut found = Self::default();
-        for root in roots {
-            let path = normalized(&root.to_string_lossy());
-            // A canonical Windows path carries the verbatim prefix, which tools do not print.
-            found.paths.push(
-                path.strip_prefix("//?/")
-                    .map_or(path.clone(), str::to_owned),
+impl ReportDirectory {
+    fn read(file: File, path: PathBuf) -> io::Result<Self> {
+        let mut dir = Self {
+            file,
+            path,
+            entries: HashMap::new(),
+            longest: 0,
+        };
+        for name in directory_names(&dir.file, &dir.path)? {
+            let key = normalized(&name.to_string_lossy());
+            dir.longest = dir.longest.max(key.len());
+            dir.entries.insert(
+                key,
+                ReportEntry {
+                    name,
+                    directory: OnceCell::new(),
+                },
             );
-            found.names.extend(
-                root.file_name()
-                    .map(|name| normalized(&name.to_string_lossy())),
-            );
-            if let Ok(entries) = std::fs::read_dir(root) {
-                found.names.extend(
-                    entries
-                        .take(ROOT_ENTRIES)
-                        .filter_map(Result::ok)
-                        .map(|entry| normalized(&entry.file_name().to_string_lossy())),
-                );
-            }
         }
-        found.names.retain(|name| !name.is_empty());
-        found.longest = found.names.iter().map(String::len).max().unwrap_or(0);
-        found
+        Ok(dir)
     }
 
-    /// Whether `text` must not reach the plugin: `path_like`, or it names a path under one of
-    /// these folders, absolute or relative, with either separator and in any letter case (as on
-    /// Windows and default macOS volumes). A relative path counts when an entry name, at the start
-    /// of a word, is followed by a separator; a bare name such as `run` is plain text.
+    fn child(&self, name: &str) -> Option<&Self> {
+        let entry = self.entries.get(name)?;
+        entry
+            .directory
+            .get_or_init(|| {
+                let file = open_directory(Path::new(&entry.name), Some(self), true).ok()?;
+                Self::read(file, self.path.join(&entry.name))
+                    .ok()
+                    .map(Box::new)
+            })
+            .as_deref()
+    }
+
+    // Match each full component against that directory's entries. A period ending a sentence
+    // may follow the last name, while a longer extension or another component cannot.
+    fn contains(&self, mut tail: &str) -> bool {
+        let mut dir = self;
+        loop {
+            if tail.is_empty() {
+                return true; // A trailing separator names the directory we just opened.
+            }
+            let (name, next) = tail
+                .split_once('/')
+                .map_or((tail, None), |(name, next)| (name, Some(next)));
+            for (end, _) in name
+                .char_indices()
+                .take_while(|(end, _)| *end <= dir.longest)
+            {
+                if path_ends(&tail[end..]) && dir.entries.contains_key(&name[..end]) {
+                    return true;
+                }
+            }
+            let Some(rest) = next else {
+                return dir.entries.contains_key(name);
+            };
+            let Some(child) = dir.child(name) else {
+                return false;
+            };
+            dir = child;
+            tail = rest;
+        }
+    }
+}
+
+fn path_word(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+')
+}
+
+fn path_ends(tail: &str) -> bool {
+    let tail = tail.strip_prefix('.').unwrap_or(tail);
+    tail.chars()
+        .next()
+        .is_none_or(|ch| ch != '/' && !path_word(ch))
+}
+
+#[derive(Default)]
+pub(super) struct RunRoots {
+    folders: Vec<(String, String, ReportDirectory)>,
+}
+
+impl RunRoots {
+    fn read(pinned: &[PinnedFolder<'_>]) -> Result<Self, Failure> {
+        // Verify both names before enumerating either one.
+        let verified = pinned
+            .iter()
+            .map(PinnedFolder::verify)
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|_| {
+                Failure::new(
+                    RunCode::BadOutput,
+                    "The companion run folder changed before its report could be checked.",
+                )
+            })?;
+        let mut folders = Vec::new();
+        for (root, file) in pinned.iter().zip(verified) {
+            let path = normalized(&root.path.to_string_lossy());
+            let absolute = path.strip_prefix("//?/").unwrap_or(&path).to_owned();
+            let leaf = normalized(&root.path.file_name().unwrap_or_default().to_string_lossy());
+            let directory = ReportDirectory::read(file, root.path.to_owned()).map_err(|_| {
+                Failure::new(
+                    RunCode::BadOutput,
+                    "Could not read the companion run folder to check its report.",
+                )
+            })?;
+            folders.push((absolute, leaf, directory));
+        }
+        Ok(Self { folders })
+    }
+
     pub(super) fn redacts(&self, text: &str) -> bool {
         if path_like(text) {
             return true;
         }
-        if self.paths.is_empty() || !text.contains(['/', '\\']) {
+        if self.folders.is_empty() || !text.contains('/') {
             return false;
         }
         let text = normalized(text);
-        let word_start = |start: usize| {
-            text.is_char_boundary(start)
-                && text[..start].chars().next_back().is_none_or(|previous| {
-                    !(previous.is_alphanumeric() || matches!(previous, '_' | '-' | '.' | '+'))
+        self.folders.iter().any(|(absolute, leaf, dir)| {
+            if text.match_indices(absolute.as_str()).any(|(start, _)| {
+                let tail = &text[start + absolute.len()..];
+                path_ends(tail)
+                    || tail
+                        .strip_prefix('/')
+                        .is_some_and(|tail| dir.contains(tail))
+            }) {
+                return true;
+            }
+            text.match_indices('/').any(|(separator, _)| {
+                let before = &text[..separator];
+                let tail = &text[separator + 1..];
+                if before.strip_suffix(leaf.as_str()).is_some_and(|prefix| {
+                    prefix.chars().next_back().is_none_or(|ch| !path_word(ch))
+                }) && dir.contains(tail)
+                {
+                    return true;
+                }
+                (separator.saturating_sub(dir.longest)..separator).any(|start| {
+                    text.is_char_boundary(start)
+                        && text[..start]
+                            .chars()
+                            .next_back()
+                            .is_none_or(|ch| ch != '/' && !path_word(ch))
+                        && dir
+                            .child(&before[start..])
+                            .is_some_and(|child| child.contains(tail))
                 })
-        };
-        // Look up the text before each separator that starts a word and is no longer than the
-        // longest entry name, so the cost does not grow with the number of entries.
-        self.paths.iter().any(|path| text.contains(path.as_str()))
-            || text.match_indices('/').any(|(separator, _)| {
-                (separator.saturating_sub(self.longest)..separator)
-                    .any(|start| word_start(start) && self.names.contains(&text[start..separator]))
             })
+        })
     }
 }
 
@@ -1134,6 +1394,14 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
+    fn report_roots(handoff: &Path, workspace: &Path) -> RunRoots {
+        RunRoots::read(&[
+            PinnedFolder::capture(handoff).unwrap(),
+            PinnedFolder::capture(workspace).unwrap(),
+        ])
+        .unwrap()
+    }
+
     fn redacted_report(text: &str, roots: &RunRoots) -> bool {
         let bytes = serde_json::to_vec(&json!({ "message": text })).unwrap();
         let (value, _) = parse_output_in(&bytes, None, roots).unwrap();
@@ -1150,6 +1418,77 @@ mod tests {
         let stderr = failure.diagnostic.unwrap().stderr_tail.unwrap();
         assert!(stderr == text || stderr == STDERR_REDACTED, "{stderr}");
         stderr == STDERR_REDACTED
+    }
+
+    fn assert_replaced_folder_refused(workspace: bool, replace: impl Fn(&Path, &Path)) {
+        let dir = TestDirectory::new();
+        let temp = TempFiles::new(&dir.0, "org.test.runner").unwrap();
+        let attempt = workspace.then(|| {
+            let root = workspace::prepare(&dir.0, "org.test.runner", "build").unwrap();
+            workspace::attempt(&root).unwrap()
+        });
+        let fixture = fixture(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-pipelines.json"
+        ));
+        let pipeline = serde_json::from_value(fixture["base"].clone()).unwrap();
+        let failure = run_range(
+            &pipeline,
+            Values {
+                combination: "default",
+                parameters: None,
+            },
+            RunFiles {
+                temp: &temp,
+                workspace: attempt.as_deref(),
+            },
+            |_, cwd, _, _| {
+                let root = attempt.as_deref().unwrap_or(cwd);
+                let saved = root.with_file_name("saved");
+                std::fs::rename(root, &saved).unwrap();
+                replace(root, &saved);
+                // A successful child with no report: folder verification must fail first.
+                ChildProcess::spawn(
+                    &std::env::current_exe().unwrap(),
+                    &["--list".into(), "--exact".into(), "no-such-test".into()],
+                    &dir.0,
+                )
+                .map_err(|e| Failure::new(RunCode::BadOutput, e.to_string()))
+            },
+            &AtomicBool::new(false),
+            Instant::now() + PIPELINE_LIMIT,
+            (0..1, &mut ReportBudget::default()),
+        )
+        .err()
+        .unwrap()
+        .1;
+        assert_eq!(failure.code, RunCode::BadOutput);
+        assert_eq!(
+            failure.message,
+            "The companion run folder changed before its report could be checked."
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_run_folder_replaced_by_symlink_before_reading_report() {
+        assert_replaced_folder_refused(false, |root, saved| {
+            std::os::unix::fs::symlink(saved, root).unwrap()
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_run_folder_replaced_by_junction_before_reading_report() {
+        assert_replaced_folder_refused(false, |root, saved| {
+            crate::local_engine::handoff_test_junction(saved, root).unwrap()
+        });
+    }
+
+    #[test]
+    fn refuses_attempt_workspace_replaced_by_another_directory() {
+        assert_replaced_folder_refused(true, |root, _| {
+            temp_files::private_dir(root, false).unwrap()
+        });
     }
 
     #[test]
@@ -1234,7 +1573,17 @@ mod tests {
             let folder = if index % 2 == 0 { &handoff } else { &workspace };
             std::fs::create_dir(folder.0.join(entry.as_str().unwrap())).unwrap();
         }
-        let roots = RunRoots::read([handoff.0.as_path(), workspace.0.as_path()]);
+        for (folder, relative) in [
+            (&handoff, "run/output.cif"),
+            (&handoff, "run/a.cif"),
+            (&handoff, "run/x"),
+            (&handoff, "work dir/x.cif"),
+            (&workspace, "Output.CIF/x"),
+            (&workspace, "out.cif"),
+        ] {
+            std::fs::write(folder.0.join(relative), []).unwrap();
+        }
+        let roots = report_roots(&handoff.0, &workspace.0);
         let root = handoff.0.to_string_lossy().replace('\\', "/");
         let leaf = workspace.0.file_name().unwrap().to_string_lossy();
         for case in fixture["cases"].as_array().unwrap() {
@@ -1254,6 +1603,49 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn retry_label_survives_a_partial_path_match_in_either_run_folder() {
+        let handoff = TestDirectory::new();
+        let workspace = TestDirectory::new();
+        std::fs::write(handoff.0.join("Energy"), []).unwrap();
+        std::fs::create_dir(workspace.0.join("Energy")).unwrap();
+        std::fs::write(workspace.0.join("Energy").join("atom.txt"), []).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&workspace.0, handoff.0.join("linked")).unwrap();
+        #[cfg(windows)]
+        crate::local_engine::handoff_test_junction(&workspace.0, &handoff.0.join("linked"))
+            .unwrap();
+        let roots = report_roots(&handoff.0, &workspace.0);
+        for (text, expected) in [
+            ("Energy/atom", false),
+            ("Energy/", true),
+            ("Energy/atom.txt", true),
+            ("ENERGY/ATOM.TXT", true),
+            (r"energy\ATOM.TXT", true),
+            ("Energy/atom.txt.extra", false),
+            ("Energy/atom.txt/extra", false),
+            ("missing/Energy/atom.txt", false),
+            ("linked/Energy/atom.txt", false),
+        ] {
+            assert_eq!(redacted_report(text, &roots), expected, "{text}");
+            assert_eq!(redacted_stderr(text, &roots), expected, "{text}");
+        }
+        let bytes = br#"{"tables":[{"rows":[{"label":"Energy/atom","value":1}]}]}"#;
+        let (json, _) = parse_output_in(bytes, None, &roots).unwrap();
+        let condition = RetryCondition {
+            step: "build".into(),
+            label: "Energy/atom".into(),
+            not_equal: 0.0,
+        };
+        assert!(retry::wants_retry(
+            &[StepResult {
+                id: "build".into(),
+                json
+            }],
+            &condition
+        ));
     }
 
     // The SDK runs the same fixture (plugin-api companionParity.test.ts): both count the bytes of

@@ -128,6 +128,7 @@ fn workspace_placeholder_renders_a_single_argument_and_workspace_survives_cache_
 
 #[test]
 fn workspace_json_selects_a_file_and_keeps_host_paths_out_of_reports() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
     let arms = State::default();
@@ -155,6 +156,7 @@ fn workspace_json_selects_a_file_and_keeps_host_paths_out_of_reports() {
 
 #[test]
 fn workspace_json_refuses_bad_reports_and_paths() {
+    let _guard = companion_test_guard();
     for (mode, expected) in [
         ("bad-json", "one bounded JSON value"),
         (
@@ -185,6 +187,7 @@ fn workspace_json_refuses_bad_reports_and_paths() {
 
 #[test]
 fn an_unsafe_build_folder_reports_the_filesystem_refusal() {
+    let _guard = companion_test_guard();
     for use_workspace in [false, true] {
         let dir = TestDir::new();
         let host = StubHost::new(&dir.0, |_| {});
@@ -224,6 +227,7 @@ fn an_unsafe_build_folder_reports_the_filesystem_refusal() {
 
 #[test]
 fn a_file_from_an_earlier_run_cannot_count_as_a_new_output() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
     let arms = State::default();
@@ -247,6 +251,7 @@ fn a_file_from_an_earlier_run_cannot_count_as_a_new_output() {
 
 #[test]
 fn workspace_candidate_keeps_its_own_output_and_returns_a_relative_receipt() {
+    let _guard = companion_test_guard();
     for (mode, selected, expected) in [
         ("shared", 0, "shared.cif"),
         ("shared", 1, "shared.cif"),
@@ -301,6 +306,7 @@ fn workspace_candidate_keeps_its_own_output_and_returns_a_relative_receipt() {
 
 #[test]
 fn workspace_candidate_is_rechecked_before_opening() {
+    let _guard = companion_test_guard();
     let dir = TestDir::new();
     let host = StubHost::new(&dir.0, |_| {});
     let arms = State::default();

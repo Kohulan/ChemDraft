@@ -27,7 +27,7 @@ test('authoring guide states companion isolation and retry safety rules', () => 
   for (const rule of [
     /fresh private directory for every attempt and candidate/,
     /files from one attempt are not available to the next/,
-    /path is relative to that attempt or candidate's workspace/,
+    /path is relative to the persistent pipeline workspace/,
     /must not detach helpers into a new session or process group/,
     /Stop, timeout and quit/,
     /cannot supervise detached helpers/,

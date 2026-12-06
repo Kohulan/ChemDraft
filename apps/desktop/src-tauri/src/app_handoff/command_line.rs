@@ -125,9 +125,7 @@ impl Parameter {
         // The SDK validates the same grammar and size bound (plugin-api companionPattern.ts), so a
         // manifest the SDK accepts compiles here with the same meaning, and one it refuses is
         // refused here, before compiling. The compile limits below are only a backstop.
-        let pattern = supported_pattern(&self.pattern).ok_or(
-            "A companion parameter pattern is outside the supported grammar: no lookaround, backreferences, named groups, inline flags or class escapes.",
-        )?;
+        let pattern = supported_pattern(&self.pattern)?;
         let compile = |pattern: &str| {
             RegexBuilder::new(pattern)
                 .size_limit(1024 * 1024)
@@ -145,6 +143,9 @@ impl Parameter {
 const PATTERN_CHARACTERS: usize = 200;
 const PATTERN_COUNT: usize = 1000;
 const PATTERN_SIZE: usize = 1000;
+const UNSUPPORTED_PATTERN: &str = "A companion parameter pattern is outside the supported grammar: no lookaround, backreferences, named groups, inline flags or class escapes.";
+const QUANTIFIED_ASSERTION: &str =
+    "A quantified companion parameter group cannot contain a zero-width assertion.";
 const SYNTAX_ESCAPES: &[u8] = br"\^$.|?*+()[]{}/";
 const META_CHARACTERS: &[u8] = br"\^$.|?*+()[]{}";
 const CLASS_REFUSED: &[u8] = br"\[]-^&~";
@@ -155,25 +156,34 @@ const ANY_CHARACTER: &str = r"[^\n\r\x{2028}\x{2029}]";
 /// (`packages/plugin-api/src/companionPattern.ts`, which documents it) and returns the same
 /// pattern in Rust `regex` syntax, with `.` spelled out and `\/` unescaped. Shared fixtures in
 /// `companion-parameter-patterns.json` keep both sides identical.
-pub(super) fn supported_pattern(pattern: &str) -> Option<String> {
+pub(super) fn supported_pattern(pattern: &str) -> Result<String, &'static str> {
     if pattern.len() > PATTERN_CHARACTERS
         || !pattern.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
     {
-        return None;
+        return Err(UNSUPPORTED_PATTERN);
     }
     let mut parser = PatternParser {
         bytes: pattern.as_bytes(),
         at: 0,
         out: String::with_capacity(pattern.len()),
+        assertions: 0,
+        issue: None,
     };
-    let size = parser.alternation()?;
-    (parser.at == parser.bytes.len() && size <= PATTERN_SIZE).then_some(parser.out)
+    let size = parser.alternation();
+    if let Some(issue) = parser.issue {
+        return Err(issue);
+    }
+    (parser.at == parser.bytes.len() && size.is_some_and(|size| size <= PATTERN_SIZE))
+        .then_some(parser.out)
+        .ok_or(UNSUPPORTED_PATTERN)
 }
 
 struct PatternParser<'a> {
     bytes: &'a [u8],
     at: usize,
     out: String,
+    assertions: usize,
+    issue: Option<&'static str>,
 }
 
 impl PatternParser<'_> {
@@ -314,10 +324,12 @@ impl PatternParser<'_> {
         let mut items = 0;
         while let Some(byte) = self.peek().filter(|byte| !matches!(byte, b'|' | b')')) {
             self.at += 1;
+            let assertions_before = self.assertions;
             let mut size = 1;
             let mut quantifiable = true;
             match byte {
                 b'^' | b'$' => {
+                    self.assertions += 1;
                     size = 0;
                     quantifiable = false;
                     self.out.push(byte as char);
@@ -328,7 +340,12 @@ impl PatternParser<'_> {
                 }
                 b'\\' => {
                     let escaped = self.next()?;
-                    if !SYNTAX_ESCAPES.contains(&escaped) {
+                    if matches!(escaped, b'b' | b'B' | b'A' | b'z') {
+                        // Defer this refusal until an enclosing group has had its quantifier checked.
+                        self.assertions += 1;
+                        self.issue = Some(UNSUPPORTED_PATTERN);
+                        quantifiable = false;
+                    } else if !SYNTAX_ESCAPES.contains(&escaped) {
                         return None;
                     }
                     self.escaped(escaped);
@@ -352,6 +369,10 @@ impl PatternParser<'_> {
             }
             let factor = self.quantifier()?;
             if factor.is_some() && !quantifiable {
+                return None;
+            }
+            if byte == b'(' && factor.is_some() && self.assertions > assertions_before {
+                self.issue = Some(QUANTIFIED_ASSERTION);
                 return None;
             }
             total = total.saturating_add(size.saturating_mul(factor.unwrap_or(1)));
@@ -926,7 +947,7 @@ mod pattern_tests {
                     head.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 0
                 });
             assert_eq!(
-                anchored && supported_pattern(pattern).is_some(),
+                anchored && supported_pattern(pattern).is_ok(),
                 case["valid"].as_bool().unwrap(),
                 "{pattern}"
             );
@@ -945,12 +966,12 @@ mod pattern_tests {
                 format!("^ok$|^{class}{{{repeat}}}$"),
                 format!("^(?:ok|(?:{class}){{{repeat}}})$"),
             ] {
-                assert!(supported_pattern(&pattern).is_some(), "{pattern}");
+                assert!(supported_pattern(&pattern).is_ok(), "{pattern}");
                 assert!(parameter(&pattern).compile().is_ok(), "{pattern}");
                 // One more repetition is over the bound, and refused before compiling.
                 let over =
                     pattern.replace(&format!("{{{repeat}}}"), &format!("{{{}}}", repeat + 1));
-                assert!(supported_pattern(&over).is_none(), "{over}");
+                assert!(supported_pattern(&over).is_err(), "{over}");
             }
         }
     }
@@ -965,6 +986,13 @@ mod pattern_tests {
         for case in fixture["cases"].as_array().unwrap() {
             let pattern = case["pattern"].as_str().unwrap();
             let compiled = parameter(pattern).compile();
+            if let Some(reason) = case["reason"].as_str() {
+                assert_eq!(
+                    compiled.as_ref().err().map(String::as_str),
+                    Some(reason),
+                    "{pattern}"
+                );
+            }
             assert_eq!(
                 compiled.is_ok(),
                 case["valid"].as_bool().unwrap(),

@@ -154,7 +154,7 @@ enum Stereo {
 }
 
 impl Stereo {
-    fn sign(&self, positions: &[Point]) -> Option<bool> {
+    fn sign(&self, positions: &[Point]) -> Result<Option<bool>, &'static str> {
         let value = match self {
             Self::Tetrahedron(indices) => {
                 let [a, b, c, d] = indices.map(|i| positions[i]);
@@ -171,7 +171,7 @@ impl Stereo {
                 let left_area = dot(left, left).sqrt();
                 let right_area = dot(right, right).sqrt();
                 if left_area < 1e-4 || right_area < 1e-4 {
-                    return None;
+                    return Err(AMBIGUOUS_STEREO);
                 }
                 if matches!(self, Self::Axial(_)) {
                     // Axial handedness is the sign of sin(dihedral) along the terminal axis.
@@ -182,8 +182,10 @@ impl Stereo {
                 }
             }
         };
-        // Refuse values at the sign boundary and non-finite results of coordinate arithmetic.
-        (value.is_finite() && value.abs() > 1e-4).then(|| value.is_sign_positive())
+        if !value.is_finite() {
+            return Err(AMBIGUOUS_STEREO);
+        }
+        Ok((value.abs() > 1e-4).then_some(value.is_sign_positive()))
     }
 }
 
@@ -227,10 +229,6 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
         return Err("Companion retry requires bond records in the first input to verify connectivity and stereochemistry.");
     }
     let mut checks = Vec::new();
-    let measured = |centre: Stereo| {
-        let sign = centre.sign(origin).ok_or(AMBIGUOUS_STEREO)?;
-        Ok::<_, &'static str>((centre, sign))
-    };
     let equivalent =
         |a: usize, b: usize| leaf_identity[a].is_some() && leaf_identity[a] == leaf_identity[b];
     for (i, adjacent) in neighbours.iter_mut().enumerate() {
@@ -238,17 +236,16 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
         if adjacent.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(AMBIGUOUS_STEREO);
         }
-        match *adjacent.as_slice() {
-            [a, b, c, d] => checks.push(measured(Stereo::Tetrahedron([a, b, c, d]))?),
-            [a, b, c]
-                if matches!(elements[i], "P" | "As" | "S" | "Se")
-                    && !equivalent(a, b)
-                    && !equivalent(b, c)
-                    && !equivalent(a, c) =>
-            {
-                checks.push(measured(Stereo::Tetrahedron([a, b, c, i]))?);
-            }
-            _ => {}
+        let indices = match *adjacent.as_slice() {
+            [a, b, c, d] => [a, b, c, d],
+            [a, b, c, ..] => [a, b, c, i],
+            _ => continue,
+        };
+        // Preserve every element's drawn handedness, even for an ordinary pyramidal amine.
+        // A planar original has no handedness to preserve.
+        let centre = Stereo::Tetrahedron(indices);
+        if let Some(sign) = centre.sign(origin)? {
+            checks.push((centre, sign));
         }
     }
     let interior = |i: usize| double_degree[i] == 2 && neighbours[i].len() == 2;
@@ -293,11 +290,13 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
         for &a in neighbours[b].iter().filter(|&&a| a != first_inner) {
             for &d in neighbours[c].iter().filter(|&&d| d != last_inner) {
                 let indices = [a, b, c, d];
-                checks.push(measured(if length % 2 == 0 {
+                let torsion = if length % 2 == 0 {
                     Stereo::Axial(indices)
                 } else {
                     Stereo::DoubleBond(indices)
-                })?);
+                };
+                let sign = torsion.sign(origin)?.ok_or(AMBIGUOUS_STEREO)?;
+                checks.push((torsion, sign));
             }
         }
     }
@@ -329,11 +328,10 @@ pub(super) fn variants(first: &Input, retry: &Retry) -> Result<Vec<Input>, Strin
         if placed.contains(&atoms) {
             return Err(NOT_MOVED.into());
         }
-        if stereo
-            .iter()
-            .any(|(centre, sign)| centre.sign(&atoms) != Some(*sign))
-        {
-            return Err(AMBIGUOUS_STEREO.into());
+        for (centre, sign) in &stereo {
+            if centre.sign(&atoms)? != Some(*sign) {
+                return Err(AMBIGUOUS_STEREO.into());
+            }
         }
         placed.push(atoms);
         inputs.push(input);
@@ -443,6 +441,18 @@ mod tests {
         )
     }
 
+    // A rigid translation preserves the geometry and meets the distinct-input requirement.
+    fn translated(first: &str) -> String {
+        let mut lines: Vec<_> = first.split('\n').map(str::to_owned).collect();
+        let count = lines[0].parse::<usize>().unwrap();
+        for line in &mut lines[2..2 + count] {
+            let atom = atom(line).unwrap();
+            let [x, y, z] = atom.position;
+            *line = format!("{} {} {y} {z}", atom.element, x + 0.01);
+        }
+        lines.join("\n")
+    }
+
     #[test]
     fn bondless_xyz_cannot_establish_stereo_for_a_retry() {
         let xyz = "2\n\nC 0 0 0\nF 1 0 0\n\n";
@@ -452,18 +462,63 @@ mod tests {
 
     #[test]
     fn pyramidal_retries_preserve_the_volume_relative_to_the_centre() {
-        for element in ["P", "As", "S", "Se"] {
+        for element in ["Sb", "Bi", "P", "As", "S", "Se"] {
             let first = format!(
                 "4\n\n{element} 0 0 0.02\nF 1 0 0\nCl 0 1 0\nC -1 -1 0\n0 3 S\n0 1 S\n0 2 S\n"
             );
             assert!(check(&first, vec![first.replace("0.02", "0.03")]).is_ok());
+            assert!(check(&first, vec![translated(&first)]).is_ok(), "{element}");
             for height in ["-0.02", "0.000001"] {
                 assert_eq!(
                     check(&first, vec![first.replace("0.02", height)]).unwrap_err(),
-                    AMBIGUOUS_STEREO
+                    AMBIGUOUS_STEREO,
+                    "{element}"
                 );
             }
         }
+        let ammonia = "4\n\nN 0 0 0.02\nH 1 0 0\nH 0 1 0\nH -1 -1 0\n0 1 S\n0 2 S\n0 3 S\n";
+        assert_eq!(
+            check(ammonia, vec![ammonia.replace("0.02", "-0.02")]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+    }
+
+    #[test]
+    fn substituted_aziridine_preserves_pyramidal_nitrogen() {
+        // The ring fluorine distinguishes the two paths around the ring from nitrogen.
+        let first = "5\n\nN 0 0 0.02\nC -0.75 -0.6 0\nC 0.75 -0.6 0\nC 0 1.4 0\nF 1.4 -1 1\n0 3 S\n1 2 S\n0 1 S\n2 4 S\n0 2 S\n";
+        let valid = translated(first);
+        assert!(check(first, vec![valid.clone()]).is_ok());
+        for height in ["-0.02", "0.000001"] {
+            let changed = first.replace("N 0 0 0.02", &format!("N 0 0 {height}"));
+            assert_eq!(
+                check(first, vec![valid.clone(), changed]).unwrap_err(),
+                AMBIGUOUS_STEREO
+            );
+        }
+    }
+
+    #[test]
+    fn planar_amide_nitrogen_can_move_within_its_plane() {
+        let first = "5\n\nN 0 0 0\nC 1.3 0 0\nO 1.9 1 0\nH -0.5 0.9 0\nC -0.7 -1.2 0\n1 2 D\n0 3 S\n0 1 S\n0 4 S\n";
+        assert!(check(first, vec![first.replace("N 0 0 0", "N 0.04 0 0")]).is_ok());
+    }
+
+    #[test]
+    fn higher_coordination_uses_the_first_three_neighbours_in_atom_order() {
+        let first = "6\n\nFe 0 0 0.02\nCl 1 0 0\nCl 0 1 0\nCl -1 -1 0\nCl 0 0 1\nCl 0 0 -1\n0 4 S\n0 2 S\n0 5 S\n0 3 S\n0 1 S\n";
+        assert!(check(first, vec![translated(first)]).is_ok());
+        assert_eq!(
+            check(first, vec![first.replace("Fe 0 0 0.02", "Fe 0 0 -0.02")]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+    }
+
+    #[test]
+    fn an_overflowing_volume_cannot_qualify_as_near_planar() {
+        let first = "4\n\nN 0 0 0\nF 1e200 0 0\nCl 0 1e200 0\nC 0 0 1e200\n0 1 S\n0 2 S\n0 3 S\n";
+        let moved = first.replace("N 0 0 0", "N 0 0 0.01");
+        assert_eq!(check(first, vec![moved]).unwrap_err(), AMBIGUOUS_STEREO);
     }
 
     #[test]
@@ -500,18 +555,16 @@ mod tests {
     }
 
     #[test]
-    fn tetrahedral_retries_require_a_defined_and_preserved_signed_volume() {
+    fn tetrahedral_retries_preserve_an_initially_defined_signed_volume() {
         // Four distinct ligands in a fixed order. The Br height sets the sign.
         let flat =
             "5\n\nC 0 0 0\nF 1 0 0\nCl 0 1 0\nH -1 0 0\nBr 0 -1 0.02\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n";
         let height = |z: &str| flat.replace("Br 0 -1 0.02", &format!("Br 0 -1 {z}"));
-        for (first, alt) in [
-            (height("0.02"), height("-0.02")),
-            (height("0.000001"), height("0.02")),
-            (height("0.02"), height("0.000001")),
-        ] {
-            assert_eq!(check(&first, vec![alt]).unwrap_err(), AMBIGUOUS_STEREO);
+        for z in ["-0.02", "0.000001"] {
+            assert_eq!(check(flat, vec![height(z)]).unwrap_err(), AMBIGUOUS_STEREO);
         }
+        assert!(check(flat, vec![translated(flat)]).is_ok());
+        assert!(check(&height("0.000001"), vec![height("0.02")]).is_ok());
         let tetra = "5\n\nC 0 0 0\nF 1 1 1\nCl -1 -1 1\nH -1 1 -1\nBr 1 -1 -1\n0 4 S\n0 1 S\n0 3 S\n0 2 S\n";
         assert!(check(tetra, vec![tetra.replace("F 1 1 1", "F 1 1 1.03")]).is_ok());
     }

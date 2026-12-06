@@ -368,8 +368,9 @@ in reports returned to the plugin.
 For a single build, pass `openOutput: true` to open the verified result. For a batch, use
 `apps.openCompanionOutput({ candidate: index })` in the same invocation. Pass
 `includeFiled: true` to receive `filed` on a successful workspace open, for example
-`"Filed results/framework.cif"`. The path is relative to that attempt or candidate's workspace, uses `/` on both platforms,
-and can be shown in a saved-file message. Requests without `includeFiled` keep the original result
+`"Filed a1b2c3d4e5f60718293a4b5c6d7e8f90/results/framework.cif"`. The path is relative to the persistent pipeline workspace,
+includes the random attempt or candidate directory name, uses `/` on both platforms, and can be
+shown in a saved-file message. Requests without `includeFiled` keep the original result
 shape, including for plugins using earlier SDKs. Temporary outputs have no `filed` path.
 
 On macOS, a pipeline that declares `open` passes the verified file as a startup argument on cold
