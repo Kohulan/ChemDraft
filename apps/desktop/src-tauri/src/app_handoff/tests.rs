@@ -3356,6 +3356,44 @@ fn every_accepted_retry_label_survives_report_redaction() {
     }
 }
 
+/// Absolute paths glued to a diagnostic prefix, after a spaced root, or as a backslashed file URL
+/// are redacted as values and refused as keys; a network URL's query stays whole either way.
+#[test]
+fn report_redaction_reads_urls_as_whole_tokens() {
+    let value = |text: &str| {
+        let report = json!({"message": text});
+        runner::parse_output(report.to_string().as_bytes(), None)
+            .unwrap()
+            .0["message"]
+            .clone()
+    };
+    let key = |text: &str| {
+        let report = json!({"nested": {(text): 1}});
+        runner::parse_output(report.to_string().as_bytes(), None)
+    };
+    for text in [
+        "wrote / Lab Files/result.cif",
+        "Saved://server/share/x.cif",
+        r"file:\C:\Lab%20Files\x.cif",
+    ] {
+        assert_eq!(value(text), runner::REDACTED_PATH, "{text}");
+        assert!(key(text).is_none(), "{text}");
+        assert!(runner::path_like(text), "{text}");
+    }
+    let url = "https://example.org/?next=/dashboard";
+    assert_eq!(value(url), url);
+    assert_eq!(key(url).unwrap().0["nested"][url], 1);
+    for text in [
+        "P2(1)/c",
+        "Signal/noise-ratio",
+        "Width (/ right)",
+        "results/missing",
+    ] {
+        assert_eq!(value(text), text);
+        assert_eq!(key(text).unwrap().0["nested"][text], 1);
+    }
+}
+
 #[test]
 fn retry_inputs_keep_atoms_and_bonds_and_differ_from_earlier_inputs() {
     let first = build("small").input.unwrap();

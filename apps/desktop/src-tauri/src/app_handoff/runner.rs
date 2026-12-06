@@ -1215,25 +1215,217 @@ fn short_path(path: &Path) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&buf[..len as usize]).into())
 }
 
+/// Whether `text` names an absolute local path anywhere: a drive, UNC (including verbatim and
+/// forward-slash forms), home (`~`) or root path at the start of a token, a `file:` URL in any
+/// form, or the user's home folder anywhere. Network URLs are read as whole tokens, so the
+/// slashes in their path, query and fragment are not paths.
 fn contains_absolute_path(text: &str) -> bool {
-    // At the start of a token, recognize a drive, UNC (including verbatim), home, or
-    // POSIX root. Consume URI schemes together so the slashes in https:// stay in the URL.
-    static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?x)
-            (?P<scheme>[A-Za-z][A-Za-z0-9.+-]*) : //
-          | (?: ^ | ["'\x60\p{Pi}=] ) /
-          | (?: ^ | [\s\p{Ps}\p{Pi}"'\x60=:;,|—–<>] )
-            (?: [A-Za-z]:[\\/] | \\\\ [^\\/\s]+ [\\/] | ~/ | /(?:\S|$) )
-        "#,
-        )
-        .expect("absolute path prefixes")
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    let mut after_url = false;
+    while index < chars.len() {
+        if let Some(end) = network_url_end(&chars, index) {
+            if embeds_file_url(&chars[index..end]) {
+                return true;
+            }
+            index = end;
+            after_url = true;
+            continue;
+        }
+        let character = chars[index];
+        let may_start = is_separator(character)
+            || character == '~'
+            || character.is_ascii_alphabetic() && chars.get(index + 1) == Some(&':');
+        let boundary = if !may_start {
+            None
+        } else if after_url {
+            Some(Boundary::Weak)
+        } else {
+            index
+                .checked_sub(1)
+                .map_or(Some(Boundary::Strong), |previous| {
+                    boundary_after(chars[previous])
+                })
+        };
+        if boundary.is_some_and(|boundary| path_starts(&chars[index..], boundary)) {
+            return true;
+        }
+        index += 1;
+        after_url = false;
+    }
+    contains_home(text)
+}
+
+/// Network URL schemes. A URL with one of these is one token and is left intact. Any other word
+/// before a colon, `file` included, is ordinary text, so `Saved://server/share` and `file:///x`
+/// both read as a prefix followed by an absolute path.
+const NETWORK_SCHEMES: [&str; 7] = ["http", "https", "ftp", "ftps", "sftp", "ws", "wss"];
+
+/// What may precede a root separator for it to start a path.
+#[derive(Clone, Copy, PartialEq)]
+enum Boundary {
+    /// Start of text, a quote or `=`: any separator starts a path.
+    Strong,
+    /// Whitespace, an opening bracket, or punctuation such as the colon ending a diagnostic
+    /// prefix: a separator followed by a space starts a path only when the path goes on.
+    Weak,
+}
+
+fn in_class(class: &regex::Regex, character: char) -> bool {
+    class.is_match(character.encode_utf8(&mut [0; 4]))
+}
+
+fn boundary_after(previous: char) -> Option<Boundary> {
+    if previous.is_alphanumeric() {
+        return None;
+    }
+    static STRONG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"^["'\x60=\p{Pi}]$"#).expect("strong path boundaries")
     });
-    PREFIX.captures_iter(text).any(|prefix| {
-        prefix
-            .name("scheme")
-            .is_none_or(|scheme| scheme.as_str().eq_ignore_ascii_case("file") || scheme.len() == 1)
+    static WEAK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[\s\p{Ps}\p{Pf}:;,|<>!?—–]$").expect("weak path boundaries")
+    });
+    if in_class(&STRONG, previous) {
+        Some(Boundary::Strong)
+    } else if in_class(&WEAK, previous) {
+        Some(Boundary::Weak)
+    } else {
+        None
+    }
+}
+
+/// Backslashes count as slashes for detection only; the text itself is never rewritten.
+fn is_separator(character: char) -> bool {
+    matches!(character, '/' | '\\')
+}
+
+/// Whether an absolute path begins at the start of `rest`, which follows `boundary`.
+fn path_starts(rest: &[char], boundary: Boundary) -> bool {
+    let at = |index: usize| rest.get(index).copied();
+    match rest[0] {
+        drive if drive.is_ascii_alphabetic() => {
+            at(1) == Some(':') && at(2).is_some_and(is_separator)
+        }
+        '~' => at(1).is_some_and(is_separator),
+        root if is_separator(root) => match at(1) {
+            _ if boundary == Boundary::Strong => true,
+            Some(next) if next.is_whitespace() => path_continues(&rest[1..]),
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// After a root separator and a space, as in `/ Lab Files/x.cif`: whether another separator
+/// joined to a name follows before the line, clause or enclosing bracket ends. `Width (/ right)`
+/// and `a / b` stay prose.
+fn path_continues(rest: &[char]) -> bool {
+    static END: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"^[\n\r\p{Pe}\p{Pf}"'\x60|;,<>]$"#).expect("path run ends")
+    });
+    let mut previous = ' ';
+    for &character in rest {
+        if in_class(&END, character) {
+            return false;
+        }
+        if is_separator(character) && !previous.is_whitespace() {
+            return true;
+        }
+        previous = character;
+    }
+    false
+}
+
+/// The end of a network URL (`scheme://authority/path?query#fragment`) starting at `start`.
+fn network_url_end(chars: &[char], start: usize) -> Option<usize> {
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    if !chars[start].is_ascii_alphabetic()
+        || start
+            .checked_sub(1)
+            .is_some_and(|previous| scheme_char(chars[previous]))
+    {
+        return None;
+    }
+    let colon = start
+        + chars[start..]
+            .iter()
+            .position(|&c| !scheme_char(c))
+            .unwrap_or(chars.len() - start);
+    let scheme: String = chars[start..colon].iter().collect();
+    if chars.get(colon..colon + 3) != Some(&[':', '/', '/'])
+        || chars
+            .get(colon + 3)
+            .is_none_or(|&c| is_separator(c) || c.is_whitespace())
+        || !NETWORK_SCHEMES
+            .iter()
+            .any(|network| network.eq_ignore_ascii_case(&scheme))
+    {
+        return None;
+    }
+    static END: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"^[\s\\"'\x60<>|\p{Pi}\p{Pf}]$"#).expect("URL ends"));
+    Some(
+        colon
+            + chars[colon..]
+                .iter()
+                .position(|&c| in_class(&END, c))
+                .unwrap_or(chars.len() - colon),
+    )
+}
+
+/// A `file:` URL carried inside a network URL, such as in its query.
+fn embeds_file_url(url: &[char]) -> bool {
+    url.windows(6).any(|window| {
+        window[..5]
+            .iter()
+            .zip("file:".chars())
+            .all(|(&c, expected)| c.eq_ignore_ascii_case(&expected))
+            && is_separator(window[5])
     })
+}
+
+/// The user's home folder, in every spelling the host can name, compared case-insensitively
+/// with forward slashes.
+static HOME: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let Some(home) = std::env::home_dir() else {
+        return Vec::new();
+    };
+    let mut paths = vec![home.clone()];
+    paths.extend(home.canonicalize().ok());
+    // Windows can also name the folder by its 8.3 short path.
+    #[cfg(windows)]
+    paths.extend(short_path(&home).ok());
+    let mut spellings = Vec::new();
+    for path in paths {
+        if !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let text = comparable(&path.to_string_lossy());
+        let text = text.trim_end_matches('/');
+        let text = if let Some(unc) = text.strip_prefix("//?/unc/") {
+            format!("//{unc}")
+        } else {
+            text.strip_prefix("//?/").unwrap_or(text).to_owned()
+        };
+        if !spellings.contains(&text) {
+            spellings.push(text);
+        }
+    }
+    spellings
+});
+
+fn comparable(text: &str) -> String {
+    text.replace('\\', "/").to_lowercase()
+}
+
+fn contains_home(text: &str) -> bool {
+    !HOME.is_empty() && {
+        let text = comparable(text);
+        HOME.iter().any(|home| text.contains(home.as_str()))
+    }
 }
 
 /// The SDK's request-time restriction on declared retry labels (API 0.1.29).
@@ -1241,6 +1433,7 @@ pub(super) fn path_like(text: &str) -> bool {
     // Keep crystallography strings such as P2(1)/c and ordinary numeric fractions.
     text.contains('\\')
         || text.contains("file:")
+        || contains_home(text)
         || text.char_indices().any(|(index, ch)| {
             ch == '/'
                 && text[..index].chars().next_back().is_none_or(|previous| {
@@ -1476,8 +1669,48 @@ mod tests {
             r"saved to C:\PROGRA~1\CHEMDR~1\OUT.CIF",
             "missing file:///some/output",
             "missing FILE://server/share/x.cif",
+            "wrote / Lab Files/result.cif",
+            "Saved://server/share/x.cif",
+            r"file:\C:\Lab%20Files\x.cif",
+            r"File:\C:\Lab%20Files\x.cif",
+            "File:/C:/Lab%20Files/x.cif",
+            "see https://example.org/?u=file:///private/x.cif",
+            "Saved:https://example.org/x /private/x.cif",
         ] {
             assert_report_text(text, &RunRoots::default(), true);
+        }
+    }
+
+    #[test]
+    fn network_urls_and_prose_slashes_stay_whole() {
+        for text in [
+            "https://example.org/?next=/dashboard",
+            "see https://example.org/?next=/dashboard#/x, then retry",
+            "HTTPS://Example.org/a?b=//c",
+            "Width (/ right)",
+            "a / b",
+            "a / b, c/d",
+            "x\\y",
+            "file:relative",
+            "1/2",
+        ] {
+            assert_report_text(text, &RunRoots::default(), false);
+        }
+    }
+
+    #[test]
+    fn the_home_folder_is_private_anywhere_in_report_text() {
+        let Some(home) = std::env::home_dir() else {
+            return;
+        };
+        let home = home.to_str().unwrap();
+        for text in [
+            format!("x{home}y"),
+            format!("x{}y", home.to_uppercase()),
+            format!("x{}y", home.replace('\\', "/")),
+        ] {
+            assert_report_text(&text, &RunRoots::default(), true);
+            assert!(path_like(&text), "{text}");
         }
     }
 
