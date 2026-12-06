@@ -6167,6 +6167,13 @@ function createVerified3dMolPaste(document: ChemDraftDocument, point: PagePoint,
   });
 }
 
+const molPasteUnrepresentableFeaturePattern =
+  /^V3000 (?:bond -?\d+ is a bond with several end points|atom -?\d+ is a query atom list) \(".+"\), which ChemDraft cannot represent\.$/;
+
+function isMolPasteUnrepresentableFeatureError(error: unknown): boolean {
+  return error instanceof Error && molPasteUnrepresentableFeaturePattern.test(error.message);
+}
+
 function createClipboardMolfileMolecule(document: ChemDraftDocument, point: PagePoint,
   payload: Extract<ClipboardDetectedPayload, { kind: "molfile" }>): MoleculeObject {
   const { text, format } = payload;
@@ -6177,7 +6184,8 @@ function createClipboardMolfileMolecule(document: ChemDraftDocument, point: Page
   try {
     graph = parseMolfileGraph(text, { includeZ: depth });
   } catch (error) {
-    if (!depth || (error instanceof Error && error.message.startsWith(molPaste3dPrefix))) throw error;
+    if (!depth || (error instanceof Error && error.message.startsWith(molPaste3dPrefix)) ||
+      isMolPasteUnrepresentableFeatureError(error)) throw error;
     throw new Error(table.unreadRecords ? molPaste3dSkipped : molPaste3dUnverifiable);
   }
   if (!depth) return createNativeMolfileMolecule(document, point, text, format, graph);
