@@ -2,18 +2,13 @@ use super::{
     arming::ApprovedBuild,
     command_line::{Pipeline, Values},
     temp_files::{self, TempFiles},
-    wire::{
-        Diagnostic, RetryCondition, RunCode, StepResult, INPUT_BYTES, STDERR_BYTES,
-        STDERR_TAIL_BYTES,
-    },
+    wire::{Diagnostic, RunCode, StepResult, INPUT_BYTES, STDERR_BYTES, STDERR_TAIL_BYTES},
     workspace,
 };
 #[cfg(unix)]
 use crate::local_engine::platform;
 use serde_json::Value;
 use std::{
-    cell::OnceCell,
-    collections::HashMap,
     ffi::OsString,
     fs::File,
     io::{self, Read},
@@ -22,7 +17,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
+        Arc, LazyLock, Mutex, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -208,12 +203,7 @@ pub(super) fn run(
         start_step,
         stopped,
         deadline,
-        (
-            &mut steps,
-            0..pipeline.steps.len(),
-            &mut budget,
-            build.retry.as_ref().map(|retry| &retry.when),
-        ),
+        (&mut steps, 0..pipeline.steps.len(), &mut budget),
     )?;
     Ok(Completed { steps, output })
 }
@@ -237,7 +227,7 @@ pub(super) fn run_range(
         start_step,
         stopped,
         deadline,
-        (&mut results, range, budget, None),
+        (&mut results, range, budget),
     );
     match output {
         Ok(output) => Ok(Completed {
@@ -255,12 +245,7 @@ fn execute_steps(
     mut start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
     stopped: &dyn Stop,
     deadline: Instant,
-    (results, range, budget, retry): (
-        &mut Vec<StepResult>,
-        Range<usize>,
-        &mut ReportBudget,
-        Option<&RetryCondition>,
-    ),
+    (results, range, budget): (&mut Vec<StepResult>, Range<usize>, &mut ReportBudget),
 ) -> Result<Option<Output>, Failure> {
     let mut previous = None;
     let mut final_output = None;
@@ -356,11 +341,7 @@ fn execute_steps(
                     &RunRoots::default(),
                 )
             })?;
-        // Redact paths under the run's own folders as they are now, after the step.
-        let retry_label = retry
-            .filter(|condition| condition.step == step.id)
-            .map(|condition| condition.label.as_str());
-        let roots = RunRoots::read(&folders, retry_label)?;
+        let roots = RunRoots::read(&folders)?;
         let open = pipeline.open.as_ref().filter(|open| open.step == step.id);
         let parsed = parse_output_in(
             &captured.stdout,
@@ -944,7 +925,7 @@ fn drain(
     Ok(output)
 }
 
-/// `parse_output_in` with no run folders: only the context-free `path_like` redaction.
+/// `parse_output_in` without run-folder names.
 #[cfg(test)]
 pub(super) fn parse_output(
     bytes: &[u8],
@@ -969,10 +950,7 @@ pub(super) fn parse_output_in(
         path = Some(std::mem::replace(text, REDACTED_PATH.into()));
     }
     let mut nodes = 0;
-    // Only tables[].rows[].label supplies a retry reading. None denotes an array element.
-    let label_path = [Some("tables"), None, Some("rows"), None, Some("label")];
-    (redact(&mut value, 0, &mut nodes, roots, Some(&label_path))
-        && sdk_json_bytes(&value) <= INPUT_BYTES)
+    (redact(&mut value, 0, &mut nodes, roots) && sdk_json_bytes(&value) <= INPUT_BYTES)
         .then_some((value, path))
 }
 
@@ -1040,23 +1018,13 @@ fn js_number_bytes(number: f64) -> usize {
     usize::from(number < 0.0) + length as usize
 }
 
-fn redact(
-    value: &mut Value,
-    depth: usize,
-    nodes: &mut usize,
-    roots: &RunRoots,
-    label_path: Option<&[Option<&str>]>,
-) -> bool {
+fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) -> bool {
     *nodes += 1;
     if depth > 32 || *nodes > RESULT_NODES {
         return false;
     }
-    let descend = |key: Option<&str>| {
-        let (next, rest) = label_path?.split_first()?;
-        (*next == key).then_some(rest)
-    };
     match value {
-        Value::String(text) if roots.redacts_text(text, label_path == Some(&[])) => {
+        Value::String(text) if roots.redacts(text) => {
             *text = REDACTED_PATH.into();
             true
         }
@@ -1065,12 +1033,12 @@ fn redact(
                 && entries.iter_mut().all(|(key, value)| {
                     !matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
                         && !roots.redacts(key)
-                        && redact(value, depth + 1, nodes, roots, descend(Some(key)))
+                        && redact(value, depth + 1, nodes, roots)
                 })
         }
         Value::Array(entries) => entries
             .iter_mut()
-            .all(|value| redact(value, depth + 1, nodes, roots, descend(None))),
+            .all(|value| redact(value, depth + 1, nodes, roots)),
         _ => true,
     }
 }
@@ -1086,7 +1054,7 @@ pub(super) struct PinnedFolder {
 
 impl PinnedFolder {
     pub(super) fn capture(path: &Path) -> io::Result<Self> {
-        let file = open_directory(path, None, false)?;
+        let file = open_directory(path, false)?;
         Ok(Self {
             identity: directory_identity(&file)?,
             original: file,
@@ -1098,7 +1066,7 @@ impl PinnedFolder {
     }
 
     pub(super) fn verify(&self, path: &Path) -> io::Result<File> {
-        let file = open_directory(path, None, true)?;
+        let file = open_directory(path, true)?;
         if directory_identity(&file)? != self.identity {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -1131,44 +1099,16 @@ fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn open_directory(
-    path: &Path,
-    parent: Option<&ReportDirectory>,
-    _scanning: bool,
-) -> io::Result<File> {
-    use std::{
-        ffi::CString,
-        os::fd::{AsRawFd, FromRawFd},
-        os::unix::ffi::OsStrExt,
-    };
-    let name = CString::new(path.as_os_str().as_bytes())?;
-    let parent = parent.map_or(libc::AT_FDCWD, |dir| dir.file.as_raw_fd());
-    // Children use a single entry name relative to the live parent. A replaced name can
-    // neither redirect this open through a link nor block it on a FIFO.
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_RDONLY
-                | libc::O_DIRECTORY
-                | libc::O_NOFOLLOW
-                | libc::O_NONBLOCK
-                | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // openat returned a new descriptor owned by this File.
-    Ok(unsafe { File::from_raw_fd(fd) })
+fn open_directory(path: &Path, _verifying: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
 }
 
 #[cfg(windows)]
-fn open_directory(
-    path: &Path,
-    parent: Option<&ReportDirectory>,
-    scanning: bool,
-) -> io::Result<File> {
+fn open_directory(path: &Path, verifying: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
@@ -1177,13 +1117,11 @@ fn open_directory(
     options
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    if scanning {
-        // read_dir uses the pathname. Keep this directory and each scanned ancestor from
-        // being renamed or turned into a reparse point while that pathname is in use.
+    if verifying {
+        // Keep the verified folder in place while checking this step's report and output.
         options.share_mode(FILE_SHARE_READ);
     }
-    let child_path = parent.map(|dir| dir.path.join(path));
-    let file = options.open(child_path.as_deref().unwrap_or(path))?;
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || temp_files::reparse(&metadata) {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -1191,212 +1129,115 @@ fn open_directory(
     Ok(file)
 }
 
-/// At most this many names per directory are inspected. Subdirectories are opened only when
-/// the report names them, so checking a label never requires walking the entire workspace.
-const ROOT_ENTRIES: usize = 1024;
-
-#[cfg(unix)]
-fn directory_names(file: &File, _path: &Path) -> io::Result<Vec<OsString>> {
-    use std::{
-        ffi::CStr,
-        os::fd::{FromRawFd, IntoRawFd},
-        os::unix::ffi::OsStrExt,
-    };
-    let fd = file.try_clone()?.into_raw_fd();
-    // fdopendir takes ownership only on success. Each verified handle is enumerated once.
-    let dir = unsafe { libc::fdopendir(fd) };
-    if dir.is_null() {
-        let error = io::Error::last_os_error();
-        drop(unsafe { File::from_raw_fd(fd) });
-        return Err(error);
-    }
-    let mut names = Vec::new();
-    while names.len() < ROOT_ENTRIES {
-        // dir is private to this call. Copy the name before advancing the stream.
-        let entry = unsafe { libc::readdir(dir) };
-        if entry.is_null() {
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." {
-            names.push(std::ffi::OsStr::from_bytes(name).to_owned());
-        }
-    }
-    unsafe { libc::closedir(dir) };
-    Ok(names)
-}
-
-#[cfg(windows)]
-fn directory_names(_file: &File, path: &Path) -> io::Result<Vec<OsString>> {
-    std::fs::read_dir(path)?
-        .take(ROOT_ENTRIES)
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect()
-}
-
-struct ReportEntry {
-    name: OsString,
-    directory: OnceCell<Option<File>>,
-}
-
-struct ReportDirectory {
-    file: File,
-    path: PathBuf,
-    entries: HashMap<String, ReportEntry>,
-    longest: usize,
-}
-
-impl ReportDirectory {
-    fn read(file: File, path: PathBuf) -> io::Result<Self> {
-        let mut dir = Self {
-            file,
-            path,
-            entries: HashMap::new(),
-            longest: 0,
-        };
-        for name in directory_names(&dir.file, &dir.path)? {
-            let key = normalized(&name.to_string_lossy());
-            dir.longest = dir.longest.max(key.len());
-            dir.entries.insert(
-                key,
-                ReportEntry {
-                    name,
-                    directory: OnceCell::new(),
-                },
-            );
-        }
-        Ok(dir)
-    }
-
-    fn has_directory(&self, name: &str) -> bool {
-        self.entries.get(name).is_some_and(|entry| {
-            entry
-                .directory
-                .get_or_init(|| open_directory(Path::new(&entry.name), Some(self), true).ok())
-                .is_some()
-        })
-    }
-}
-
-fn path_word(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+')
-}
-
-fn path_ends(tail: &str) -> bool {
-    let tail = tail.strip_prefix('.').unwrap_or(tail);
-    tail.chars()
-        .next()
-        .is_none_or(|ch| ch != '/' && !path_word(ch))
-}
-
 #[derive(Default)]
-pub(super) struct RunRoots<'a> {
-    folders: Vec<(String, String, ReportDirectory)>,
-    retry_label: Option<&'a str>,
+pub(super) struct RunRoots {
+    // Retain the verified handles through report and output processing for this step.
+    _verified: Vec<File>,
+    private_names: Vec<String>,
 }
 
-impl<'a> RunRoots<'a> {
-    fn read(
-        pinned: &[(&Path, &PinnedFolder)],
-        retry_label: Option<&'a str>,
-    ) -> Result<Self, Failure> {
-        // Verify both names before enumerating either one.
+impl RunRoots {
+    fn read(pinned: &[(&Path, &PinnedFolder)]) -> Result<Self, Failure> {
         let verified = pinned
             .iter()
             .map(|(path, pin)| pin.verify(path))
-            .collect::<io::Result<Vec<_>>>()
+            .collect::<io::Result<_>>()
             .map_err(|_| {
                 Failure::new(
                     RunCode::BadOutput,
                     "The companion run folder changed before its report could be checked.",
                 )
             })?;
-        let mut folders = Vec::new();
-        for (&(root, _), file) in pinned.iter().zip(verified) {
-            let path = normalized(&root.to_string_lossy());
-            let absolute = path.strip_prefix("//?/").unwrap_or(&path).to_owned();
-            let leaf = normalized(&root.file_name().unwrap_or_default().to_string_lossy());
-            let directory = ReportDirectory::read(file, root.to_owned()).map_err(|_| {
-                Failure::new(
-                    RunCode::BadOutput,
-                    "Could not read the companion run folder to check its report.",
-                )
-            })?;
-            folders.push((absolute, leaf, directory));
+        let mut private_names = Vec::new();
+        for &(path, _) in pinned {
+            // Each folder ends in a host-generated nonce, including its canonical path.
+            let nonce = path.file_name().expect("generated run directory");
+            private_names.push(nonce.to_string_lossy().to_ascii_lowercase());
+            #[cfg(windows)]
+            {
+                // The 8.3 spelling can omit the nonce entirely. Match the whole alias even
+                // when it is embedded in another word, in either slash style.
+                let short = short_path(path).map_err(|_| {
+                    Failure::new(
+                        RunCode::BadOutput,
+                        "Could not verify the companion run folder's short path.",
+                    )
+                })?;
+                let short = short.to_string_lossy().replace('\\', "/").to_lowercase();
+                if let Some(unc) = short.strip_prefix("//?/unc/") {
+                    private_names.push(format!("//{unc}"));
+                } else if let Some(drive) = short.strip_prefix("//?/") {
+                    private_names.push(drive.to_owned());
+                }
+                private_names.push(short);
+            }
         }
         Ok(Self {
-            folders,
-            retry_label,
+            _verified: verified,
+            private_names,
         })
     }
 
-    pub(super) fn redacts(&self, text: &str) -> bool {
-        self.redacts_text(text, false)
-    }
-
-    fn redacts_text(&self, text: &str, row_label: bool) -> bool {
-        if path_like(text) {
+    fn redacts(&self, text: &str) -> bool {
+        if contains_absolute_path(text) {
             return true;
         }
-        if self.folders.is_empty() || !text.contains('/') {
+        if self.private_names.is_empty() {
             return false;
         }
-        // A table row carries the caller's exact label. Diagnostics may echo a bare label
-        // on its own, optionally followed by a full stop.
-        let retry_label = self.retry_label.is_some_and(|label| {
-            if row_label {
-                text == label
-            } else {
-                !label.contains(char::is_whitespace)
-                    && (text == label || text.strip_suffix('.') == Some(label))
-            }
-        });
-        let text = normalized(text);
-        self.folders.iter().any(|(absolute, leaf, dir)| {
-            if text.match_indices(absolute.as_str()).any(|(start, _)| {
-                let tail = &text[start + absolute.len()..];
-                path_ends(tail) || tail.starts_with('/')
-            }) {
-                return true;
-            }
-            text.match_indices('/').any(|(separator, _)| {
-                let before = &text[..separator];
-                let tail = &text[separator + 1..];
-                if before.strip_suffix(leaf.as_str()).is_some_and(|prefix| {
-                    prefix.chars().next_back().is_none_or(|ch| !path_word(ch))
-                }) {
-                    return true;
-                }
-                (separator.saturating_sub(dir.longest)..separator).any(|start| {
-                    text.is_char_boundary(start)
-                        && text[..start]
-                            .chars()
-                            .next_back()
-                            .is_none_or(|ch| ch != '/' && !path_word(ch))
-                        && dir.has_directory(&before[start..])
-                        && !(retry_label && ratio_token(&text[..start], tail))
-                })
-            })
-        })
+        #[cfg(windows)]
+        let text = text.replace('\\', "/").to_lowercase();
+        #[cfg(not(windows))]
+        let text = text.to_ascii_lowercase();
+        self.private_names.iter().any(|name| text.contains(name))
     }
 }
 
-// A label can contain a word/word ratio after a space. Filename extensions, additional
-// separators, and a path introduced by punctuation still count as paths in a label.
-fn ratio_token(prefix: &str, tail: &str) -> bool {
-    let end = tail
-        .find(|ch: char| !ch.is_alphanumeric())
-        .unwrap_or(tail.len());
-    prefix.chars().next_back().is_none_or(char::is_whitespace) && end > 0 && path_ends(&tail[end..])
+#[cfg(windows)]
+fn short_path(path: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // The first call sizes the buffer. The second returns the length without its NUL.
+    let size = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0; size as usize];
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), size) };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(OsString::from_wide(&buf[..len as usize]).into())
 }
 
-/// Lowercase, with forward slashes, so paths compare as either platform writes them.
-fn normalized(text: &str) -> String {
-    text.to_lowercase().replace('\\', "/")
+fn contains_absolute_path(text: &str) -> bool {
+    // At the start of a token, recognize a drive, UNC (including verbatim), home, or
+    // POSIX root. Consume URI schemes together so the slashes in https:// stay in the URL.
+    static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?x)
+            (?P<scheme>[A-Za-z][A-Za-z0-9.+-]*) : //
+          | (?: ^ | ["'\x60\p{Pi}=] ) /
+          | (?: ^ | [\s\p{Ps}\p{Pi}"'\x60=:;,|—–<>] )
+            (?: [A-Za-z]:[\\/] | \\\\ [^\\/\s]+ [\\/] | ~/ | /(?:\S|$) )
+        "#,
+        )
+        .expect("absolute path prefixes")
+    });
+    PREFIX.captures_iter(text).any(|prefix| {
+        prefix
+            .name("scheme")
+            .is_none_or(|scheme| scheme.as_str().eq_ignore_ascii_case("file") || scheme.len() == 1)
+    })
 }
 
+/// The SDK's request-time restriction on declared retry labels (API 0.1.29).
 pub(super) fn path_like(text: &str) -> bool {
-    // Do not return toolkit filenames or paths from tool-produced output or traceback text.
     // Keep crystallography strings such as P2(1)/c and ordinary numeric fractions.
     text.contains('\\')
         || text.contains("file:")
@@ -1423,7 +1264,7 @@ mod tests {
     use crate::app_handoff::{
         retry,
         temp_files::TestDirectory,
-        wire::{Extension, Input, Retry},
+        wire::{Extension, Input, Retry, RetryCondition},
     };
     use serde_json::json;
 
@@ -1433,37 +1274,55 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
-    fn report_roots<'a>(
-        handoff: &Path,
-        workspace: &Path,
-        retry_label: Option<&'a str>,
-    ) -> RunRoots<'a> {
-        RunRoots::read(
-            &[
-                (handoff, &PinnedFolder::capture(handoff).unwrap()),
-                (workspace, &PinnedFolder::capture(workspace).unwrap()),
-            ],
-            retry_label,
-        )
+    fn report_roots(handoff: &Path, workspace: &Path) -> RunRoots {
+        RunRoots::read(&[
+            (handoff, &PinnedFolder::capture(handoff).unwrap()),
+            (workspace, &PinnedFolder::capture(workspace).unwrap()),
+        ])
         .unwrap()
     }
 
-    fn redacted_report(text: &str, roots: &RunRoots) -> bool {
-        let bytes = serde_json::to_vec(&json!({ "message": text })).unwrap();
-        let (value, _) = parse_output_in(&bytes, None, roots).unwrap();
-        value["message"] != text
+    fn colliding_report_roots(handoff: &Path, workspace: &Path) -> RunRoots {
+        for (root, name) in [
+            (handoff, "P2(1)"),
+            (workspace, "Energy"),
+            (handoff, "Signal"),
+            (workspace, "results"),
+        ] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        std::fs::write(workspace.join("Energy").join("atom"), []).unwrap();
+        report_roots(handoff, workspace)
     }
 
-    fn redacted_stderr(text: &str, roots: &RunRoots) -> bool {
+    fn assert_report_text(text: &str, roots: &RunRoots, redacted: bool) {
+        let bytes = serde_json::to_vec(&json!({ "message": [text] })).unwrap();
+        let (value, _) = parse_output_in(&bytes, None, roots).unwrap();
+        assert_eq!(
+            value["message"][0],
+            if redacted { REDACTED_PATH } else { text },
+            "{text}"
+        );
+
+        let bytes = serde_json::to_vec(&json!({ "nested": { (text): 42 } })).unwrap();
+        let report = parse_output_in(&bytes, None, roots);
+        if redacted {
+            assert!(report.is_none(), "accepted key {text}");
+        } else {
+            assert_eq!(report.unwrap().0["nested"][text], 42, "{text}");
+        }
+
         let failure = Failure::new(RunCode::ExitNonzero, "failed").step(
             "build",
             (Some(1), None),
             text.as_bytes(),
             roots,
         );
-        let stderr = failure.diagnostic.unwrap().stderr_tail.unwrap();
-        assert!(stderr == text || stderr == STDERR_REDACTED, "{stderr}");
-        stderr == STDERR_REDACTED
+        assert_eq!(
+            failure.diagnostic.unwrap().stderr_tail.as_deref(),
+            Some(if redacted { STDERR_REDACTED } else { text }),
+            "{text}"
+        );
     }
 
     fn assert_replaced_folder_refused(workspace: bool, replace: impl Fn(&Path, &Path)) {
@@ -1597,33 +1456,32 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_redact_punctuation_adjacent_paths_in_json_and_stderr() {
-        for (text, redacted) in [
-            ("Saved:/Users/name/x.cif", true),
-            ("output:/Users/My Files/x.cif", true),
-            (r"output:C:\Users\name\x.cif", true),
-            (r"Saved:\\server\share\x.cif", true),
-            ("Saved:C:/Users/name/file.cif", true),
-            ("error,/private/tmp/file", true),
-            ("details—/Users/name/x.cif", true),
-            ("P2(1)/c", false),
-            ("P6(3)/mmc", false),
-            ("1/2", false),
-            ("P2(1)/c at 1/2 occupancy", false),
+    fn absolute_paths_in_values_keys_and_stderr() {
+        for text in [
+            "/",
+            "Saved:/Users/name/x.cif",
+            "output:/Users/My Files/x.cif",
+            "error,/private/tmp/file",
+            "details—/Users/name/x.cif",
+            "failed reading '/outside/any/run'",
+            "/ leading space",
+            "failed reading '/ leading space'",
+            "missing [~/Lab Files/x.cif]",
+            r"output:C:\Users\name\x.cif",
+            "Saved:C:/Users/name/file.cif",
+            r"Saved:\\server\share\x.cif",
+            "output=//server/share/x.cif",
+            r"opening \\?\C:\Lab Files\x.cif",
+            r"opening \\?\UNC\server\share\x.cif",
+            r"saved to C:\PROGRA~1\CHEMDR~1\OUT.CIF",
+            "missing file:///some/output",
+            "missing FILE://server/share/x.cif",
         ] {
-            let bytes = serde_json::to_vec(&serde_json::json!({"message":text})).unwrap();
-            let (value, _) = parse_output(&bytes, None).unwrap();
-            assert_eq!(
-                value["message"],
-                if redacted { REDACTED_PATH } else { text }
-            );
-            assert_eq!(redacted_stderr(text, &RunRoots::default()), redacted);
+            assert_report_text(text, &RunRoots::default(), true);
         }
     }
 
-    // The SDK runs the same labels (plugin-api companionParity.test.ts): it refuses a retry label
-    // exactly when the host's path_like holds, and the host refuses the same labels and redacts
-    // the same texts in reports and diagnostics.
+    // The SDK and the host use the same request validation for declared labels.
     #[test]
     fn shared_path_fixture_refuses_the_same_labels_as_the_sdk() {
         let fixture = fixture(include_str!(
@@ -1650,178 +1508,119 @@ mod tests {
                 expected,
                 "label {text}"
             );
-            assert_eq!(
-                redacted_report(text, &RunRoots::default()),
-                expected,
-                "{text}"
-            );
-            assert_eq!(
-                redacted_stderr(text, &RunRoots::default()),
-                expected,
-                "{text}"
-            );
-        }
-    }
-
-    // Host only: text naming an entry of the run's own folders is redacted, relative or
-    // absolute, in reports and stderr; crystallographic notation and fractions pass.
-    #[test]
-    fn diagnostics_redact_relative_and_absolute_paths_under_the_run_folders() {
-        let fixture = fixture(include_str!(
-            "../../../../../packages/plugin-api/src/__fixtures__/companion-path-like.json"
-        ));
-        let fixture = &fixture["runRoots"];
-        let handoff = TestDirectory::new();
-        let workspace = TestDirectory::new();
-        for (index, entry) in fixture["entries"].as_array().unwrap().iter().enumerate() {
-            // Entries in either folder count.
-            let folder = if index % 2 == 0 { &handoff } else { &workspace };
-            std::fs::create_dir(folder.0.join(entry.as_str().unwrap())).unwrap();
-        }
-        for (folder, relative) in [
-            (&handoff, "run/output.cif"),
-            (&handoff, "run/a.cif"),
-            (&handoff, "run/x"),
-            (&handoff, "work dir/x.cif"),
-            (&workspace, "Output.CIF/x"),
-            (&workspace, "out.cif"),
-        ] {
-            std::fs::write(folder.0.join(relative), []).unwrap();
-        }
-        let roots = report_roots(&handoff.0, &workspace.0, None);
-        let root = handoff.0.to_string_lossy().replace('\\', "/");
-        let leaf = workspace.0.file_name().unwrap().to_string_lossy();
-        for case in fixture["cases"].as_array().unwrap() {
-            let text = case["text"]
-                .as_str()
-                .unwrap()
-                .replace("{root}", &root)
-                .replace("{leaf}", &leaf);
-            let expected = case["redacted"].as_bool().unwrap();
-            assert_eq!(roots.redacts(&text), expected, "{text}");
-            assert_eq!(redacted_report(&text, &roots), expected, "{text}");
-            assert_eq!(redacted_stderr(&text, &roots), expected, "{text}");
-            // Without the run folders only path_like applies, and relative paths pass.
-            assert_eq!(
-                RunRoots::default().redacts(&text),
-                path_like(&text),
-                "{text}"
-            );
         }
     }
 
     #[test]
-    fn diagnostics_redact_paths_to_missing_and_deleted_files() {
+    fn relative_report_text_survives_even_when_the_folders_contain_matching_entries() {
         let handoff = TestDirectory::new();
         let workspace = TestDirectory::new();
-        let results = workspace.0.join("results");
-        std::fs::create_dir(&results).unwrap();
-        let deleted = results.join("deleted.cif");
-        std::fs::write(&deleted, []).unwrap();
-        std::fs::remove_file(deleted).unwrap();
-        let roots = report_roots(&handoff.0, &workspace.0, None);
-        let leaf = workspace.0.file_name().unwrap().to_string_lossy();
+        let roots = colliding_report_roots(&handoff.0, &workspace.0);
         for text in [
-            "failed writing results/missing.cif".into(),
-            "results/deleted.cif".into(),
-            "failed writing results/missing".into(),
-            "results/missing".into(),
-            "(results/missing).".into(),
-            "results/missing/nested-file".into(),
-            format!("x/{leaf}/missing"),
-            format!("x{}/missing", normalized(&workspace.0.to_string_lossy())),
+            "P2(1)/c",
+            "P6(3)/mmc",
+            "P2(1)/c at 1/2 occupancy",
+            "Energy/atom",
+            "Mean Energy/atom",
+            "Signal/noise-ratio",
+            "results/missing",
+            "failed writing results/missing.cif",
+            "(results/missing).",
+            "wrote ./Energy/atom",
+            "../results/missing",
+            r"Energy\atom",
+            r"C:results\missing",
+            "file:relative",
+            "https://example.org/results/output.cif",
+            "Energy (eV)/atom",
+            "a / b",
         ] {
-            assert!(redacted_report(&text, &roots), "{text}");
-            assert!(redacted_stderr(&text, &roots), "{text}");
+            assert_report_text(text, &roots, false);
         }
     }
 
     #[test]
-    fn a_multiword_table_row_label_can_start_the_next_attempt() {
+    fn run_names_and_absolute_roots_are_private_anywhere_in_report_text() {
         let handoff = TestDirectory::new();
         let workspace = TestDirectory::new();
-        std::fs::create_dir(workspace.0.join("Energy")).unwrap();
-        std::fs::create_dir(workspace.0.join("results")).unwrap();
-        let label = "Mean Energy/atom";
-        let roots = report_roots(&handoff.0, &workspace.0, Some(label));
-        let condition = RetryCondition {
-            step: "build".into(),
-            label: label.into(),
-            not_equal: 0.0,
-        };
-        let (attempts, result) = retry::run_sequence(
-            2,
-            |index| {
-                let report = json!({
-                    "label": label,
-                    "tables": [{"rows": [
-                        {"label": label, "value": 1 - index},
-                        {"label": "results/missing", "value": 0}
-                    ]}]
-                });
-                let (json, _) =
-                    parse_output_in(report.to_string().as_bytes(), None, &roots).unwrap();
-                assert_eq!(json["label"], REDACTED_PATH);
-                assert_eq!(json["tables"][0]["rows"][1]["label"], REDACTED_PATH);
-                (
-                    true,
-                    Ok::<_, ()>([StepResult {
-                        id: "build".into(),
-                        json,
-                    }]),
-                )
-            },
-            |steps| retry::wants_retry(steps, &condition),
-        );
-        assert_eq!(attempts, 2);
-        assert_eq!(
-            result.unwrap()[0].json["tables"][0]["rows"][0]["label"],
-            label
-        );
+        let roots = report_roots(&handoff.0, &workspace.0);
+        for root in [&handoff.0, &workspace.0] {
+            let name = root.file_name().unwrap().to_str().unwrap();
+            for text in [
+                name.to_owned(),
+                format!("prefix{name}suffix"),
+                format!("prefix{}suffix", root.display()),
+                format!("prefix{}suffix", root.canonicalize().unwrap().display()),
+            ] {
+                assert_report_text(&text, &roots, true);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_absolute_run_paths_are_private_anywhere_in_report_text() {
+        let handoff = TestDirectory::new();
+        let workspace = TestDirectory::new();
+        let roots = report_roots(&handoff.0, &workspace.0);
+        for root in [&handoff.0, &workspace.0] {
+            let short = short_path(root).unwrap();
+            let short = short.to_str().unwrap();
+            for path in [short.to_owned(), short.replace('\\', "/")] {
+                assert_report_text(&format!("prefix{path}suffix"), &roots, true);
+            }
+        }
     }
 
     #[test]
-    fn retry_label_survives_a_partial_path_match_in_either_run_folder() {
+    fn each_declared_label_can_start_the_next_attempt_despite_folder_name_collisions() {
         let handoff = TestDirectory::new();
         let workspace = TestDirectory::new();
-        std::fs::write(handoff.0.join("Energy"), []).unwrap();
-        std::fs::create_dir(workspace.0.join("Energy")).unwrap();
-        std::fs::write(workspace.0.join("Energy").join("atom.txt"), []).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&workspace.0, handoff.0.join("linked")).unwrap();
-        #[cfg(windows)]
-        crate::local_engine::handoff_test_junction(&workspace.0, &handoff.0.join("linked"))
-            .unwrap();
-        let condition = RetryCondition {
-            step: "build".into(),
-            label: "Energy/atom".into(),
-            not_equal: 0.0,
+        let input = Input {
+            extension: Extension::Xyz,
+            text: "1\n\nC 0 0 0\n".into(),
         };
-        let roots = report_roots(&handoff.0, &workspace.0, Some(&condition.label));
-        for (text, expected) in [
-            ("Energy/atom", false),
-            ("Energy/atom.", false),
-            ("Energy/", true),
-            ("Energy/atom.txt", true),
-            ("ENERGY/ATOM.TXT", true),
-            (r"energy\ATOM.TXT", true),
-            ("Energy/atom.txt.extra", true),
-            ("Energy/atom.txt/extra", true),
-            ("missing/Energy/atom.txt", false),
-            ("linked/Energy/atom.txt", false),
+        let roots = colliding_report_roots(&handoff.0, &workspace.0);
+        for label in [
+            "Signal/noise-ratio",
+            "P2(1)/c",
+            "Energy/atom",
+            "Mean Energy/atom",
+            "results/missing",
         ] {
-            assert_eq!(redacted_report(text, &roots), expected, "{text}");
-            assert_eq!(redacted_stderr(text, &roots), expected, "{text}");
+            let retry = Retry {
+                inputs: vec!["1\n\nC 0 0 0.05\n".into()],
+                when: RetryCondition {
+                    step: "build".into(),
+                    label: label.into(),
+                    not_equal: 0.0,
+                },
+            };
+            retry::check_request(&retry, Some(&input)).unwrap();
+            let (attempts, result) = retry::run_sequence(
+                2,
+                |index| {
+                    let report =
+                        json!({"tables": [{"rows": [{"label": label, "value": 1 - index}]}]});
+                    let (json, _) =
+                        parse_output_in(&serde_json::to_vec(&report).unwrap(), None, &roots)
+                            .unwrap();
+                    (
+                        true,
+                        Ok::<_, ()>([StepResult {
+                            id: "build".into(),
+                            json,
+                        }]),
+                    )
+                },
+                |steps| retry::wants_retry(steps, &retry.when),
+            );
+            assert_eq!(attempts, 2, "{label}");
+            assert_eq!(
+                result.unwrap()[0].json["tables"][0]["rows"][0],
+                json!({"label": label, "value": 0})
+            );
         }
-        let bytes = br#"{"tables":[{"rows":[{"label":"Energy/atom","value":1}]}]}"#;
-        let (json, _) = parse_output_in(bytes, None, &roots).unwrap();
-        assert!(retry::wants_retry(
-            &[StepResult {
-                id: "build".into(),
-                json
-            }],
-            &condition
-        ));
     }
 
     // The SDK runs the same fixture (plugin-api companionParity.test.ts): both count the bytes of

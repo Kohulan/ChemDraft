@@ -776,7 +776,7 @@ impl Submission {
                 shown,
                 confirming: pending,
                 ..
-            } if self.0.live() && (*shown || Instant::now() < self.0.expires) => {
+            } if self.0.live() && (*shown || now() < self.0.expires) => {
                 *shown = true;
                 *pending = confirming;
                 trace_arm("presentation authorized");
@@ -905,7 +905,7 @@ impl Submission {
         let mut stage = self.0.stage.lock().unwrap();
         match *stage {
             Stage::Pending { shown, .. }
-                if (shown || Instant::now() < self.0.expires)
+                if (shown || now() < self.0.expires)
                     && (!self.0.is_assistant() || self.0.consent_approved.get().is_some()) =>
             {
                 let output = self.0.while_live(launch).ok_or(NO_ARMING)?;
@@ -1044,8 +1044,9 @@ impl<T> ResultSession<T> {
     }
 }
 
-/// The time an assistant click's deadline is compared with. A test moves one thread's clock past a
-/// deadline at an exact point (`test_clock::pass`) instead of waiting for the deadline.
+/// The time a click's deadline is compared with when it is presented, launched or checked for
+/// liveness. A test freezes one thread's clock (`test_clock::freeze`) and moves it past a deadline
+/// at an exact point (`test_clock::pass`) instead of waiting for the deadline.
 #[cfg(not(test))]
 fn now() -> Instant {
     Instant::now()
@@ -1055,30 +1056,46 @@ fn now() -> Instant {
 use test_clock::now;
 
 /// Lets a deadline test expire a click at the exact point it is testing, on the launching thread.
+/// While frozen, this thread's click clock stands still, so time spent before that point (a pause,
+/// a slow bundle check) cannot expire the click early.
 #[cfg(test)]
 pub(super) mod test_clock {
     use std::{
         cell::Cell,
+        marker::PhantomData,
         time::{Duration, Instant},
     };
 
     thread_local! {
-        static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static FROZEN: Cell<Option<Instant>> = const { Cell::new(None) };
     }
 
-    /// This thread's clock, as click liveness sees it.
+    /// This thread's clock, as click liveness sees it: the frozen time, else real time.
     pub(in crate::app_handoff) fn now() -> Instant {
-        Instant::now() + AHEAD.get()
+        FROZEN.get().unwrap_or_else(Instant::now)
     }
 
-    /// Moves this thread's clock just past `deadline`.
+    /// Stops this thread's clock at `at` until the returned guard drops.
+    #[must_use = "the clock runs again when the guard drops"]
+    pub(in crate::app_handoff) fn freeze(at: Instant) -> Frozen {
+        FROZEN.set(Some(at));
+        Frozen(PhantomData)
+    }
+
+    /// Moves this thread's frozen clock just past `deadline`.
     pub(in crate::app_handoff) fn pass(deadline: Instant) {
-        AHEAD.set(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+        assert!(FROZEN.get().is_some(), "freeze the click clock first");
+        FROZEN.set(Some(deadline + Duration::from_millis(1)));
     }
 
-    /// Puts this thread's clock back to real time.
-    pub(in crate::app_handoff) fn reset() {
-        AHEAD.set(Duration::ZERO);
+    /// Puts this thread's clock back to real time when dropped. Not `Send`: it belongs to the
+    /// thread whose clock it froze.
+    pub(in crate::app_handoff) struct Frozen(PhantomData<*const ()>);
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            FROZEN.set(None);
+        }
     }
 }
 

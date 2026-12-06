@@ -849,6 +849,8 @@ mod tests {
         let target = bundle(&parent.0.join("Selected.app"));
         let state = State::default();
         let now = Instant::now();
+        // The click's clock stands still until the hashing hook moves it past the deadline.
+        let clock = test_clock::freeze(now);
         let invocation = state
             .arm_assistant(
                 "org.chemdraft.handoff.crystalBuilder",
@@ -885,7 +887,7 @@ mod tests {
             })
             .unwrap();
         hashing::on_hash(|| {});
-        test_clock::reset();
+        drop(clock);
         assert!(hashed.get(), "the open never rehashed the executable");
         assert!(
             matches!(result, Ok(Ok(None))),

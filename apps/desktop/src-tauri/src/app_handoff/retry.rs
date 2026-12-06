@@ -158,13 +158,27 @@ impl Stereo {
     fn sign(&self, positions: &[Point]) -> Result<Option<bool>, &'static str> {
         let value = match self {
             Self::Plane(indices) => {
-                let [a, b, c, ..] = indices.as_slice() else {
+                let [a, ..] = indices.as_slice() else {
                     return Err(AMBIGUOUS_STEREO);
                 };
-                let (a, b, c) = (positions[*a], positions[*b], positions[*c]);
-                let normal = cross(difference(b, a), difference(c, a));
-                let scale = dot(normal, normal).sqrt();
-                if !scale.is_finite() || scale == 0.0 {
+                let a = positions[*a];
+                let mut normal = [0.0; 3];
+                let mut scale = 0.0;
+                for (offset, &b) in indices[1..].iter().enumerate() {
+                    for &c in &indices[offset + 2..] {
+                        let (b, c) = (positions[b], positions[c]);
+                        let candidate = cross(difference(b, a), difference(c, a));
+                        let candidate_scale = dot(candidate, candidate).sqrt();
+                        if !candidate_scale.is_finite() {
+                            return Err(AMBIGUOUS_STEREO);
+                        }
+                        if candidate_scale > scale {
+                            normal = candidate;
+                            scale = candidate_scale;
+                        }
+                    }
+                }
+                if scale == 0.0 {
                     return Err(AMBIGUOUS_STEREO);
                 }
                 for &i in indices {
@@ -624,6 +638,22 @@ mod tests {
             ("Cl -1 0 0", "Cl -1 0 0.02"),
             ("Cl 0 -1 0", "Cl 0 -1 0.02"),
             ("Cl 1 1 0", "Cl 1 1 0.02"),
+        ] {
+            let moved = first.replace(ligand, moved);
+            assert_eq!(check(first, vec![moved]).unwrap_err(), AMBIGUOUS_STEREO);
+        }
+    }
+
+    #[test]
+    fn near_planar_plane_uses_ligands_beyond_a_collinear_first_triple() {
+        let first = "6\n\nFe 0 0 0\nCl 1 0 0\nCl -1 0 0\nCl 2 0 0\nCl 0 1 0\nCl 0 -1 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+        assert!(check(first, vec![translated(first)]).is_ok());
+        for (ligand, moved) in [
+            ("Cl 1 0 0", "Cl 1 0 0.02"),
+            ("Cl -1 0 0", "Cl -1 0 0.02"),
+            ("Cl 2 0 0", "Cl 2 0 0.02"),
+            ("Cl 0 1 0", "Cl 0 1 0.02"),
+            ("Cl 0 -1 0", "Cl 0 -1 0.02"),
         ] {
             let moved = first.replace(ligand, moved);
             assert_eq!(check(first, vec![moved]).unwrap_err(), AMBIGUOUS_STEREO);
