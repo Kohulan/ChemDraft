@@ -85,15 +85,22 @@ type ArmKey = (String, Option<String>);
 const NO_ARMING: &str = "Start app handoff from the plugin's native menu.";
 
 // For a packaged-app reproduction. Log only fixed events, elapsed time and the Rust call site.
+fn trace_line(elapsed_ms: u128, event: &str, caller: impl std::fmt::Display) -> String {
+    format!("[app handoff +{elapsed_ms}ms] {event} ({caller})\n")
+}
+
 #[track_caller]
 fn trace_arm(event: &'static str) {
-    if std::env::var_os("CHEMDRAFT_TRACE_APP_HANDOFF").as_deref() == Some("1".as_ref()) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var_os("CHEMDRAFT_TRACE_APP_HANDOFF").as_deref() == Some("1".as_ref())
+    });
+    if enabled {
         static START: OnceLock<Instant> = OnceLock::new();
         let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
-        eprintln!(
-            "[app handoff +{elapsed}ms] {event} ({})",
-            std::panic::Location::caller()
-        );
+        let line = trace_line(elapsed, event, std::panic::Location::caller());
+        // A closed stderr must never panic here: the caller may hold an arming lock.
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
 }
 
@@ -1132,5 +1139,16 @@ pub(super) mod lock_wait {
                 hook();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod trace_format_tests {
+    #[test]
+    fn trace_line_has_the_documented_format() {
+        assert_eq!(
+            super::trace_line(42, "refused", "src/a.rs:1:2"),
+            "[app handoff +42ms] refused (src/a.rs:1:2)\n"
+        );
     }
 }
