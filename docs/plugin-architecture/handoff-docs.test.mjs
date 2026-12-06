@@ -20,6 +20,7 @@ test('authoring guide documents the shared companion pattern grammar', () => {
   for (const rule of ['Printable ASCII only', 'No `\\d`, `\\w`, `\\s`, `\\b`', 'never empty', 'ascending ranges', 'optionally lazy', 'expanded size of at most 1000']) {
     assert.ok(text.includes(rule), `Missing grammar rule: ${rule}`);
   }
+  assert.match(text.replace(/\s+/gu, ' '), /zero-width assertions are refused anywhere inside a quantified group/i);
 });
 
 test('authoring guide states companion isolation and retry safety rules', () => {
@@ -32,7 +33,7 @@ test('authoring guide states companion isolation and retry safety rules', () => 
     /Stop, timeout and quit/,
     /cannot supervise detached helpers/,
     /first input has no bond records/,
-    /tetrahedral, three-coordinate P\/As\/S\/Se, double-bond or allene configuration/,
-    /would change or is near-planar/,
+    /every atom with three or more bonded neighbours, regardless of element/,
+    /centres near-planar in the first input are skipped/,
   ]) assert.match(text, rule);
 });

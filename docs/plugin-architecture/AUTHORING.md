@@ -415,6 +415,9 @@ The SDK and native host accept the same patterns, with the same meaning in JavaS
   `a-z`. A literal `-` goes first or last; `[`, `&`, `~` and a later `^` are refused.
 - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (n ≤ m ≤ 1000) are each optionally lazy (`?`)
   and follow a literal, escape, `.`, class or group, never an anchor or another quantifier.
+  Zero-width assertions are refused anywhere inside a quantified group, including nested groups and
+  alternatives; this includes `^`, `$`, `\b`, `\B` and similar assertions. Assertion escapes such as
+  `\b` and `\B` are also refused outside quantified groups.
 - The expanded size of at most 1000 keeps the native automaton within its compile limit. Each atom
   counts 1 (an anchor 0; `.` 2; a negated class 2 + floor(items / 8)). An item is a literal, an
   escape, a range or a literal `-`. A group counts the sum of its alternatives, and a quantifier
@@ -500,7 +503,9 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   atom may be more than 0.1 Å (`PluginAppHandoffLimits.retryDisplacementAngstroms`) from its
   position in the first input, and each alternative must move at least one atom from where every
   earlier input has it. Alternatives are refused when the first input has no bond records, or when
-  any tetrahedral, three-coordinate P/As/S/Se, double-bond or allene configuration would change or is near-planar.
+  the host detects a changed or near-planar double-bond or allene configuration. It also checks every
+  atom with three or more bonded neighbours, regardless of element, and refuses an alternative that
+  inverts or flattens a centre non-planar in the first input; centres near-planar in the first input are skipped.
   Before anything is shown or run, the host refuses any other request with
   `bad-param`.
 - **Condition.** `when` is data, not code: a declared step ID, a row label of 1–80 plain characters
