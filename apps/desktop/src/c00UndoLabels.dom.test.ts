@@ -42,7 +42,10 @@ afterAll(() => resetRdkitForTesting());
 
 describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 step 2 undo labels on $platform", ({ platform }) => {
   let container: HTMLDivElement, root: Root;
+  // The pointers the page and each pointer's target report as still captured (none unless a case says so).
+  const heldCaptures = new Set<number>();
   beforeEach(() => {
+    heldCaptures.clear();
     const storage = new MemoryStorage();
     storage.setItem(KEYBINDING_STORAGE_KEY, JSON.stringify({ scheme: "chemdraw" }));
     vi.stubGlobal("localStorage", storage);
@@ -81,15 +84,15 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
   const atomPoint = (molecule: MoleculeObject, atomId: string): Point =>
     transformPointForObject(molecule, molecule.atoms.find(atom => atom.id === atomId)!);
 
-  async function pointer(type: string, point: Point, target: Element = page()) {
+  async function pointer(type: string, point: Point, target: Element = page(), pointerId = 7) {
     for (const element of [target, page()] as Array<Element & Partial<HTMLElement>>) {
       element.setPointerCapture = () => {};
       element.releasePointerCapture = () => {};
-      element.hasPointerCapture = () => false;
+      element.hasPointerCapture = (id: number) => heldCaptures.has(id);
     }
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
       buttons: type === "pointerdown" ? 1 : 0, clientX: point.x, clientY: point.y });
-    Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
+    Object.defineProperties(event, { pointerId: { value: pointerId }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
     await act(async () => { target.dispatchEvent(event); });
     stubGeometry();
   }
@@ -503,6 +506,188 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     await command("edit.redo");
     expect(status()).toBe("Redid Add Bond");
     expect(objects()).toEqual(second);
+  });
+
+  // Something outside the app (an app switch while the button is held) can take the pointer away, so
+  // that no release ever reaches the drag. The drag then ends as its own cancel ends it, with no Undo
+  // step, and Undo and Redo work again (Q:undo-guard-stale-ref-after-capture-loss).
+  it("lost capture (a): a Tape Measure drag ends as its cancel, and Undo and Redo then work", async () => {
+    await mount();
+    await pointer("pointermove", { x: 300, y: 300 });
+    await pointer("pointerdown", { x: 300, y: 300 });
+    await pointer("pointermove", { x: 340, y: 300 });
+    await pointer("pointerup", { x: 340, y: 300 });
+    const bond = objects();
+    expect(molecules()).toHaveLength(1);
+    await command("tool.art.measure");
+    expect(agent().activeToolCommandId).toBe("tool.art.measure");
+    await pointer("pointerdown", { x: 200, y: 500 });
+    await pointer("pointermove", { x: 320, y: 500 });
+    expect(container.querySelector(".tape-measure-overlay")).not.toBeNull();
+
+    await pointer("lostpointercapture", { x: 320, y: 500 });
+    expect(container.querySelector(".tape-measure-overlay")).toBeNull();
+    expect(status()).toBe("Measurement canceled");
+    expect(objects()).toEqual(bond);
+    expect(agent().activeToolCommandId).toBe("tool.art.measure");
+
+    expect(await shortcut(undoShortcut)).toBe(true);
+    expect(status()).toBe("Undid Add Bond");
+    expect(objects()).toEqual([]);
+    expect(await shortcut(redoShortcut)).toBe(true);
+    expect(status()).toBe("Redid Add Bond");
+    expect(objects()).toEqual(bond);
+
+    await pointer("pointerup", { x: 320, y: 500 });
+    expect(container.querySelector(".tape-measure-overlay")).toBeNull();
+    expect(objects()).toEqual(bond);
+    await expectHistory([{ label: "Add Bond", before: [], after: bond }]);
+  });
+
+  it("lost capture (g): a held Bond press on an atom ends as Escape ends it; the release sprouts nothing", async () => {
+    await mount(insertNativeSingleBondMolecule(createPhase4Document("C-00 lost atom bond"), { x: 300, y: 300 }));
+    const beforeCharge = objects();
+    await chargeFirstAtom();
+    const afterCharge = objects();
+    await command("tool.bond");
+    const molecule = molecules()[0]!;
+    const point = atomPoint(molecule, molecule.atoms[1]!.id);
+    await pointer("pointermove", point, visual(molecule.id));
+    await pointer("pointerdown", point, visual(molecule.id));
+
+    await pointer("lostpointercapture", point, visual(molecule.id));
+    expect(status()).toBe("Bond canceled");
+    expect(objects()).toEqual(afterCharge);
+    expect(await shortcut(undoShortcut)).toBe(true);
+    expect(status()).toBe("Undid Add Charge");
+    expect(objects()).toEqual(beforeCharge);
+    expect(await shortcut(redoShortcut)).toBe(true);
+    expect(status()).toBe("Redid Add Charge");
+    expect(objects()).toEqual(afterCharge);
+
+    await pointer("pointerup", point, visual(molecule.id));
+    expect(objects()).toEqual(afterCharge);
+    await expectHistory([{ label: "Add Charge", before: beforeCharge, after: afterCharge }]);
+  });
+
+  /** A bond placement on an empty drawing, pressed and dragged but not released (pointer 7). */
+  async function holdPlacement() {
+    await mount();
+    await pointer("pointermove", { x: 300, y: 300 });
+    await pointer("pointerdown", { x: 300, y: 300 });
+    await pointer("pointermove", { x: 340, y: 300 });
+    expect(molecules()).toHaveLength(1);
+  }
+  async function expectEmptyHistory() {
+    await command("edit.undo");
+    expect(status()).toBe("Nothing to undo");
+    await command("edit.redo");
+    expect(status()).toBe("Nothing to redo");
+  }
+
+  it("lost capture (i): a held placement is abandoned with no Undo step, and its late release places nothing", async () => {
+    await holdPlacement();
+    await pointer("lostpointercapture", { x: 340, y: 300 });
+    expect(objects()).toEqual([]);
+    await expectEmptyHistory();
+
+    await pointer("pointermove", { x: 360, y: 300 });
+    await pointer("pointerup", { x: 360, y: 300 });
+    expect(objects()).toEqual([]);
+    await expectEmptyHistory();
+  });
+
+  it("lost capture (k2): a loss after the release changes nothing; the bond stays committed once", async () => {
+    await holdPlacement();
+    await pointer("pointerup", { x: 340, y: 300 });
+    const drawn = objects();
+    expect(molecules()).toHaveLength(1);
+    const after = status();
+    await pointer("lostpointercapture", { x: 340, y: 300 });
+    expect(status()).toBe(after);
+    expect(objects()).toEqual(drawn);
+    await expectHistory([{ label: "Add Bond", before: [], after: drawn }]);
+  });
+
+  it("lost capture (k3): a loss after a pointercancel changes nothing", async () => {
+    await holdPlacement();
+    await pointer("pointercancel", { x: 340, y: 300 });
+    expect(objects()).toEqual([]);
+    const after = status();
+    await pointer("lostpointercapture", { x: 340, y: 300 });
+    expect(status()).toBe(after);
+    expect(objects()).toEqual([]);
+    await expectEmptyHistory();
+  });
+
+  it("lost capture (k4): the next press of the same pointer draws one bond, not the abandoned placement", async () => {
+    await holdPlacement();
+    await pointer("lostpointercapture", { x: 340, y: 300 });
+
+    await pointer("pointermove", { x: 300, y: 450 });
+    await pointer("pointerdown", { x: 300, y: 450 });
+    await pointer("pointermove", { x: 340, y: 450 });
+    await pointer("pointerup", { x: 340, y: 450 });
+    expect(molecules()).toHaveLength(1);
+    await expectHistory([{ label: "Add Bond", before: [], after: objects() }]);
+  });
+
+  it("lost capture (k5): a lostpointercapture without a pointer id changes nothing and throws nothing", async () => {
+    const errors: unknown[] = [];
+    const record = (event: ErrorEvent) => { errors.push(event.error ?? event.message); };
+    window.addEventListener("error", record);
+    try {
+      await holdPlacement();
+      await act(async () => { canvas().dispatchEvent(new Event("lostpointercapture", { bubbles: true })); });
+      expect(errors).toEqual([]);
+      expect(molecules()).toHaveLength(1);
+      await command("edit.undo");
+      expect(status()).toBe(BLOCKED);
+      await pointer("pointerup", { x: 340, y: 300 });
+      expect(molecules()).toHaveLength(1);
+      await expectHistory([{ label: "Add Bond", before: [], after: objects() }]);
+      expect(errors).toEqual([]);
+    } finally {
+      window.removeEventListener("error", record);
+    }
+  });
+
+  // Review of the capture-loss fix: a Bond placement held on one pointer and a Pencil stroke started on
+  // another (its start document holds the placement's preview bond). Had each loss canceled its own
+  // gesture, the placement's cancel would drop the bond and the stroke's cancel would restore it with
+  // no Undo step: a molecule Undo could not remove. While another pointer still holds its capture, a
+  // loss does nothing. Once that pointer has lost its capture too, it holds nothing: the second loss
+  // ends its own stroke, back to a start document that still holds the placement's live preview.
+  it("lost capture (m): with two pointers held, a loss leaves both gestures armed and Undo removes everything", async () => {
+    await holdPlacement();
+    const placed = objects();
+    await command("tool.art.pencil");
+    await pointer("pointerdown", { x: 150, y: 500 }, page(), 8);
+    await pointer("pointermove", { x: 200, y: 520 }, page(), 8);
+    await pointer("pointermove", { x: 260, y: 540 }, page(), 8);
+    // The stroke previews outside the drawing; its start document holds the preview bond.
+    const drawing = objects();
+    expect(drawing).toEqual(placed);
+    expect(molecules()).toHaveLength(1);
+
+    heldCaptures.add(8);
+    await pointer("lostpointercapture", { x: 340, y: 300 }, page(), 7);
+    expect(objects()).toEqual(drawing);
+    await command("edit.undo");
+    expect(status()).toBe(BLOCKED);
+    heldCaptures.delete(8);
+    await pointer("lostpointercapture", { x: 260, y: 540 }, page(), 8);
+    expect(objects()).toEqual(drawing);
+    await command("edit.undo");
+    expect(status()).toBe(BLOCKED);
+    expect(objects()).toEqual(drawing);
+
+    await pointer("pointerup", { x: 340, y: 300 }, page(), 7);
+    await pointer("pointerup", { x: 260, y: 540 }, page(), 8);
+    expect(molecules()).toHaveLength(1);
+    for (let step = 0; step < 4 && status() !== "Nothing to undo"; step += 1) await command("edit.undo");
+    expect(status()).toBe("Nothing to undo");
+    expect(objects()).toEqual([]);
   });
 
   // Review of the C-00 fix: a ring placed on a chain atom was labelled "Add Spiro Ring" although it
