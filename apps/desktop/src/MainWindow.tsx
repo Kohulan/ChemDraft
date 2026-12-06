@@ -1950,6 +1950,8 @@ export function MainWindow({
   const spinRafRef = useRef<number | null>(null);
   // Pointer moves applied to the current rotate grab, for the CHEMDRAFT_ENGINE3D_LOG release line.
   const spinRotateMovesRef = useRef(0);
+  // The pointer that pressed the current rotate grab; only its release ends the rotation.
+  const spinRotatePointerIdRef = useRef<number | undefined>(undefined);
   const groupTransformMachineRef = useRef<InteractionState>(initialInteractionState());
   const gestureStartScaleRef = useRef(1);
   const lastCanvasPointerClientPointRef = useRef<ClientPoint | undefined>(undefined);
@@ -6195,6 +6197,7 @@ export function MainWindow({
     }
     logEngine3dDiagnostic(`press ${event.pointerId} at ${pageX.toFixed(1)}, ${pageY.toFixed(1)}: rotate`);
     spinRotateMovesRef.current = 0;
+    spinRotatePointerIdRef.current = event.pointerId;
     applySpin({ ...state, dragging: true, lastClient: { x: event.clientX, y: event.clientY } });
   }, [applySpin, captureGesturePointer, commitSpinFlatten, spinOverlayTugHit]);
 
@@ -6287,7 +6290,8 @@ export function MainWindow({
     if (settleSpin3dTug(event.pointerId, "release")) return;
     // Releasing ends the rotation but STAYS in spin mode — grab inside the box again
     // to keep rotating, or click outside to flatten (handled in pointer-down). Esc cancels.
-    if (state.dragging) {
+    // Another pointer's release (a tug held beside the rotation) does not end it.
+    if (state.dragging && spinRotatePointerIdRef.current === event.pointerId) {
       logEngine3dDiagnostic(`release ${event.pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
       applySpin({ ...state, dragging: false, lastClient: undefined });
     }
@@ -15687,6 +15691,16 @@ export function MainWindow({
       if (!(event.target instanceof Element) || !event.target.isConnected) return;
       if (pointerCaptureOwnersRef.current.get(pointerId)?.hasPointerCapture?.(pointerId) ||
         pageRef.current?.hasPointerCapture?.(pointerId) || canvasRegionRef.current?.hasPointerCapture?.(pointerId)) return;
+      // While another pointer holds a gesture, the loss does nothing: that gesture's preview may sit
+      // in this one's start document (or the reverse), so a cancel here could restore the other
+      // gesture's preview with no Undo step. This gesture stays armed and ends on its own pointerup,
+      // pointercancel or Escape, as before. A lasso or marquee region previews nothing in the document
+      // and does not count.
+      const heldElsewhere = [...snapshotDragRefs, nativeBondDragRef, tapeMeasureDragRef, mechanismArrowDragRef,
+        bezierArtNodeDragRef, spin3dTugDragRef].some(ref => ref.current && ref.current.pointerId !== pointerId);
+      const lastQueuedPress = deferredSpinGesturesRef.current.at(-1);
+      if (heldElsewhere || (spin3dStateRef.current?.dragging && spinRotatePointerIdRef.current !== pointerId) ||
+        (lastQueuedPress && !lastQueuedPress.up && lastQueuedPress.down.pointerId !== pointerId)) return;
 
       // A held Spin 3D tug settles as its release does; a queued press that loses its capture is
       // recorded as released at its last recorded position, and the ordinary replay decides what it does.
@@ -15738,7 +15752,7 @@ export function MainWindow({
     return () => window.removeEventListener("lostpointercapture", endGestureOnLostCapture, true);
   }, [cancelFreehandArtDrag, cancelGraphicCornerRadiusDrag, cancelMechanismArrowDrag, cancelNativePlacementDrag,
     cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag,
-    settleSpin3dTug]);
+    settleSpin3dTug, snapshotDragRefs]);
 
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current

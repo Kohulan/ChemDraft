@@ -81,7 +81,7 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
   const atomPoint = (molecule: MoleculeObject, atomId: string): Point =>
     transformPointForObject(molecule, molecule.atoms.find(atom => atom.id === atomId)!);
 
-  async function pointer(type: string, point: Point, target: Element = page()) {
+  async function pointer(type: string, point: Point, target: Element = page(), pointerId = 7) {
     for (const element of [target, page()] as Array<Element & Partial<HTMLElement>>) {
       element.setPointerCapture = () => {};
       element.releasePointerCapture = () => {};
@@ -89,7 +89,7 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     }
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
       buttons: type === "pointerdown" ? 1 : 0, clientX: point.x, clientY: point.y });
-    Object.defineProperties(event, { pointerId: { value: 7 }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
+    Object.defineProperties(event, { pointerId: { value: pointerId }, pointerType: { value: "mouse" }, isPrimary: { value: true } });
     await act(async () => { target.dispatchEvent(event); });
     stubGeometry();
   }
@@ -647,6 +647,39 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     } finally {
       window.removeEventListener("error", record);
     }
+  });
+
+  // Review of the capture-loss fix: a Bond placement held on one pointer and a Pencil stroke started on
+  // another (its start document holds the placement's preview bond). Had each loss canceled its own
+  // gesture, the placement's cancel would drop the bond and the stroke's cancel would restore it with
+  // no Undo step: a molecule Undo could not remove. While another pointer holds a gesture, a loss
+  // does nothing; each gesture ends on its own release.
+  it("lost capture (m): with two pointers held, a loss leaves both gestures armed and Undo removes everything", async () => {
+    await holdPlacement();
+    const placed = objects();
+    await command("tool.art.pencil");
+    await pointer("pointerdown", { x: 150, y: 500 }, page(), 8);
+    await pointer("pointermove", { x: 200, y: 520 }, page(), 8);
+    await pointer("pointermove", { x: 260, y: 540 }, page(), 8);
+    // The stroke previews outside the drawing; its start document holds the preview bond.
+    const drawing = objects();
+    expect(drawing).toEqual(placed);
+    expect(molecules()).toHaveLength(1);
+
+    await pointer("lostpointercapture", { x: 340, y: 300 }, page(), 7);
+    expect(objects()).toEqual(drawing);
+    await pointer("lostpointercapture", { x: 260, y: 540 }, page(), 8);
+    expect(objects()).toEqual(drawing);
+    await command("edit.undo");
+    expect(status()).toBe(BLOCKED);
+    expect(objects()).toEqual(drawing);
+
+    await pointer("pointerup", { x: 340, y: 300 }, page(), 7);
+    await pointer("pointerup", { x: 260, y: 540 }, page(), 8);
+    expect(molecules()).toHaveLength(1);
+    for (let step = 0; step < 4 && status() !== "Nothing to undo"; step += 1) await command("edit.undo");
+    expect(status()).toBe("Nothing to undo");
+    expect(objects()).toEqual([]);
   });
 
   // Review of the C-00 fix: a ring placed on a chain atom was labelled "Add Spiro Ring" although it

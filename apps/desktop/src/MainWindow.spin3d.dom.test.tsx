@@ -283,6 +283,87 @@ describe("Spin 3D on the canvas", () => {
       { diagnostic: "release 1: rotate ended after 1 moves" }));
   });
 
+  it("a tug beside a held rotation: its lost capture and its release leave the rotation to its own pointer", async () => {
+    // Review of the capture-loss fix: a tug on pointer 2 beside a rotation held on pointer 1 lost its
+    // capture, which cleared the tug, so pointer 2's release fell through and ended pointer 1's rotation.
+    const initial = modeledDrawing();
+    const molecule = getSelectedMolecule(initial)!;
+    const ids = molecule.atoms.map(atom => atom.id);
+    const pairs: [number, number][] = molecule.bonds.map(bond => [ids.indexOf(bond.fromAtomId), ids.indexOf(bond.toAtomId)]);
+    const placement = {
+      centerX: molecule.atoms.reduce((sum, a) => sum + a.x, 0) / ids.length,
+      centerY: molecule.atoms.reduce((sum, a) => sum + a.y, 0) / ids.length,
+      scale: orientedOverlayScale(molecule.atoms, seed, pairs, quatToViewMatrix(orientation))
+    };
+    const requests: Engine3DRequest[] = [];
+    let revision = 0;
+    vi.mocked(invoke).mockImplementation(async (name, args) => {
+      if (name === "engine3d_sidecar_status") return { available: true, source: "bundled", logEnabled: true };
+      if (!name.startsWith("engine3d_sidecar_")) return undefined;
+      const line = (args as { lines?: string[] })?.lines?.[0];
+      const request = line ? JSON.parse(line) as Engine3DRequest : undefined;
+      if (request) requests.push(request);
+      const output: Engine3dSidecarSessionOutput = { processSessionId: "process", stdoutLines: [], stderr: "", exited: false };
+      if (!request) return output;
+      const envelope = { protocolVersion: Engine3DProtocolVersion, sessionId: "session", requestId: request.requestId };
+      output.stdoutLines.push(JSON.stringify({ ...envelope, type: "response", ok: true, result: { sessionId: "session" } }));
+      const reason = request.type === "createSession" ? "embed" : request.type === "updateDrag" ? "drag"
+        : request.type === "endDrag" ? "settle" : undefined;
+      if (reason) output.stdoutLines.push(JSON.stringify({ ...envelope, type: "event", eventType: "coordinatesChanged", reason,
+        coordinateRevision: ++revision, coords3dByAtomId: positionMap(ids, seed) }));
+      return output;
+    });
+    const diagnostics = () => vi.mocked(invoke).mock.calls
+      .filter(([name]) => name === "engine3d_sidecar_status")
+      .map(([, args]) => (args as { diagnostic?: string } | undefined)?.diagnostic)
+      .filter((line): line is string => typeof line === "string");
+    await mount(initial);
+    await command("structure.openInteractive3d");
+    await vi.waitFor(() => expect(status()).toContain(`${interactive3dPhaseLabel("ready")} · `));
+
+    const atoms = projectSpin(seed, pairs, orientation, placement).atoms;
+    const pullRadius = Math.max(6, 0.5 * placement.scale * medianBondLength3d(seed, pairs));
+    const clearance = (point: { x: number; y: number }) =>
+      Math.min(...atoms.map(atom => Math.hypot(atom.sx - point.x, atom.sy - point.y)));
+    const candidates = [0, 0.25, 0.5, 0.75, 1].flatMap(fx => [0, 0.25, 0.5, 0.75, 1].map(fy => ({
+      x: molecule.x - 12 + fx * (molecule.width + 24),
+      y: molecule.y - 12 + fy * (molecule.height + 24)
+    })));
+    const spot = candidates.reduce((best, point) => clearance(point) > clearance(best) ? point : best);
+    expect(clearance(spot)).toBeGreaterThan(pullRadius);
+    const grab = atoms[0]!;
+
+    const svg = overlay()!;
+    svg.getBoundingClientRect = () => rectFor(initial);
+    await act(async () => pointerAs(1, svg, "pointerdown", spot.x, spot.y));
+    await act(async () => {
+      pointerAs(2, svg, "pointerdown", grab.sx, grab.sy);
+      pointerAs(2, svg, "pointermove", grab.sx, grab.sy - 5);
+    });
+    await vi.waitFor(() => expect(requests.map(request => request.type)).toEqual(["createSession", "beginDrag", "updateDrag"]));
+
+    await act(async () => pointerAs(2, svg, "lostpointercapture", grab.sx, grab.sy - 5, 0));
+    await act(async () => pointerAs(2, svg, "pointerup", grab.sx, grab.sy - 5));
+    await vi.waitFor(() => expect(requests.map(request => request.type))
+      .toEqual(["createSession", "beginDrag", "updateDrag", "endDrag"]));
+    await vi.waitFor(() => expect(diagnostics()).toContain(`release 2: pull of atom ${ids[0]} ended`));
+    expect(diagnostics().filter(line => line.startsWith("lost capture "))).toEqual([]);
+    expect(diagnostics().filter(line => line.includes("rotate ended"))).toEqual([]);
+
+    // The rotation is still pointer 1's: it follows pointer 1 and ends on pointer 1's release.
+    const held = svg.innerHTML;
+    await act(async () => pointerAs(1, svg, "pointermove", spot.x + 40, spot.y + 25));
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(svg.innerHTML).not.toBe(held);
+    await act(async () => pointerAs(1, svg, "pointerup", spot.x + 40, spot.y + 25));
+    await vi.waitFor(() => expect(diagnostics()).toContain("release 1: rotate ended after 1 moves"));
+    expect(requests).toHaveLength(4);
+    expect(overlay()).toBe(svg);
+    await command("edit.undo");
+    expect(overlay()).toBeNull();
+    expect(status()).toContain("Interactive 3D canceled");
+  });
+
   it("names the view Esc and Undo close: Interactive 3D canceled, Spin canceled", async () => {
     // Linux 1.2.2 retest: Esc in Interactive 3D left the drawing unchanged but said "Spin canceled".
     const initial = modeledDrawing();
