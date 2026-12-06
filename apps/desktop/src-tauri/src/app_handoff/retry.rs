@@ -189,7 +189,10 @@ impl Stereo {
     }
 }
 
-fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &'static str> {
+fn stereo_checks(
+    first: &str,
+    origin: &[Point],
+) -> Result<Vec<(Stereo, Option<bool>)>, &'static str> {
     let mut neighbours = vec![Vec::new(); origin.len()];
     let mut double_degree = vec![0; origin.len()];
     let mut doubles = Vec::new();
@@ -242,9 +245,11 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
             _ => continue,
         };
         // Preserve every element's drawn handedness, even for an ordinary pyramidal amine.
-        // A planar original has no handedness to preserve.
+        // A planar original with three neighbours has no handedness to preserve. With four or
+        // more, an alternative must remain planar because its configuration is ambiguous.
         let centre = Stereo::Tetrahedron(indices);
-        if let Some(sign) = centre.sign(origin)? {
+        let sign = centre.sign(origin)?;
+        if sign.is_some() || adjacent.len() >= 4 {
             checks.push((centre, sign));
         }
     }
@@ -296,7 +301,7 @@ fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &
                     Stereo::DoubleBond(indices)
                 };
                 let sign = torsion.sign(origin)?.ok_or(AMBIGUOUS_STEREO)?;
-                checks.push((torsion, sign));
+                checks.push((torsion, Some(sign)));
             }
         }
     }
@@ -329,7 +334,7 @@ pub(super) fn variants(first: &Input, retry: &Retry) -> Result<Vec<Input>, Strin
             return Err(NOT_MOVED.into());
         }
         for (centre, sign) in &stereo {
-            if centre.sign(&atoms)? != Some(*sign) {
+            if centre.sign(&atoms)? != *sign {
                 return Err(AMBIGUOUS_STEREO.into());
             }
         }
@@ -564,9 +569,23 @@ mod tests {
             assert_eq!(check(flat, vec![height(z)]).unwrap_err(), AMBIGUOUS_STEREO);
         }
         assert!(check(flat, vec![translated(flat)]).is_ok());
-        assert!(check(&height("0.000001"), vec![height("0.02")]).is_ok());
+        assert!(check(&height("0.000001"), vec![height("0.000002")]).is_ok());
         let tetra = "5\n\nC 0 0 0\nF 1 1 1\nCl -1 -1 1\nH -1 1 -1\nBr 1 -1 -1\n0 4 S\n0 1 S\n0 3 S\n0 2 S\n";
         assert!(check(tetra, vec![tetra.replace("F 1 1 1", "F 1 1 1.03")]).is_ok());
+    }
+
+    #[test]
+    fn near_planar_four_coordinate_centres_stay_near_planar() {
+        let flat =
+            "5\n\nC 0 0 0\nF 1 0 0\nCl 0 1 0\nH -1 0 0\nBr 0 -1 0.0001\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n";
+        let height = |z: &str| flat.replace("Br 0 -1 0.0001", &format!("Br 0 -1 {z}"));
+        for (original, alternative) in [("0.0001", "-0.02"), ("-0.0001", "0.02")] {
+            assert_eq!(
+                check(&height(original), vec![height(alternative)]).unwrap_err(),
+                AMBIGUOUS_STEREO
+            );
+        }
+        assert!(check(&height("0.0001"), vec![height("-0.0001")]).is_ok());
     }
 
     #[test]

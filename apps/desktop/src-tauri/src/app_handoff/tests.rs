@@ -39,21 +39,25 @@ mod workspaces;
 // Companion tests share a process budget, including compilation of the stub executable.
 static COMPANION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn companion_test_guard() -> MutexGuard<'static, ()> {
+pub(super) fn companion_test_guard() -> MutexGuard<'static, ()> {
     COMPANION_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner())
 }
 
+pub(super) fn assert_companion_test_guard_held() {
+    assert!(matches!(
+        COMPANION_TEST_LOCK.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+}
+
 #[test]
 fn companion_test_guard_serializes_and_recovers_from_poisoning() {
     let guard = companion_test_guard();
-    assert!(std::thread::spawn(|| matches!(
-        COMPANION_TEST_LOCK.try_lock(),
-        Err(std::sync::TryLockError::WouldBlock)
-    ))
-    .join()
-    .unwrap());
+    std::thread::spawn(assert_companion_test_guard_held)
+        .join()
+        .unwrap();
     drop(guard);
     let _ = std::thread::spawn(|| {
         let _guard = companion_test_guard();

@@ -1,4 +1,7 @@
-use super::wire::{input_name, Extension, NamedInputs};
+use super::{
+    runner::PinnedFolder,
+    wire::{input_name, Extension, NamedInputs},
+};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
@@ -224,6 +227,7 @@ pub(super) fn read_bounded_file(file: File, maximum: usize) -> io::Result<Vec<u8
 pub(super) struct TempFiles {
     pub root: PathBuf,
     pub stem: String,
+    pub(super) pin: PinnedFolder,
     keep: bool,
 }
 
@@ -242,9 +246,11 @@ impl TempFiles {
         let stem = format!("cdx_{}", nonce()?);
         let root = plugin_dir.canonicalize()?.join(&random);
         private_dir(&root, false)?;
+        let pin = PinnedFolder::capture(&root)?;
         Ok(Self {
             root,
             stem,
+            pin,
             keep: false,
         })
     }
@@ -282,8 +288,44 @@ impl TempFiles {
 impl Drop for TempFiles {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = fs::remove_dir_all(&self.root);
+            remove_pinned_folder(&self.root, &self.pin);
         }
+    }
+}
+
+fn remove_pinned_folder(path: &Path, pin: &PinnedFolder) {
+    // A link in the handoff or plugin directory can still resolve to the original run folder.
+    let verify = |path: &Path| -> io::Result<()> {
+        let plugin = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        plain_dir(plugin.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        plain_dir(plugin)?;
+        pin.verify(path).map(drop)
+    };
+    if let Err(error) = verify(path) {
+        eprintln!(
+            "Leaving the changed or inaccessible companion run folder at {}: {error}",
+            path.display()
+        );
+        return;
+    }
+    // Detach the entry from the name given to the companion before recursive removal.
+    // Recheck the detached entry in case the name was exchanged during the rename.
+    let remove = || -> io::Result<()> {
+        let detached = path.with_file_name(format!(".cleanup-{}", nonce()?));
+        fs::rename(path, &detached)?;
+        verify(&detached).map_err(|error| {
+            io::Error::other(format!(
+                "Leaving the changed or inaccessible folder at {}: {error}",
+                detached.display()
+            ))
+        })?;
+        fs::remove_dir_all(detached)
+    };
+    if let Err(error) = remove() {
+        eprintln!(
+            "Could not clean up the companion run folder at {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -315,17 +357,17 @@ pub(super) fn clean(cache: &Path, now: SystemTime) {
                 continue;
             }
             let path = directory.path();
-            if let Ok(metadata) = fs::symlink_metadata(&path) {
-                if !reparse(&metadata)
-                    && metadata.is_dir()
-                    && metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| now.duration_since(time).ok())
-                        .is_some_and(|age| age >= Duration::from_secs(86400))
-                {
-                    let _ = fs::remove_dir_all(&path);
-                }
+            let Ok(pin) = PinnedFolder::capture(&path) else {
+                continue;
+            };
+            if pin
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| now.duration_since(time).ok())
+                .is_some_and(|age| age >= Duration::from_secs(86400))
+            {
+                remove_pinned_folder(&path, &pin);
             }
         }
     }
@@ -356,6 +398,55 @@ mod tests {
     use crate::app_handoff::workspace;
 
     const PLUGIN: &str = "org.test.private";
+
+    #[test]
+    fn drop_preserves_a_replacement_directory_and_its_contents() {
+        let parent = TestDirectory::new();
+        let temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
+        let root = temp.root.clone();
+        fs::rename(&root, root.with_file_name("saved")).unwrap();
+        private_dir(&root, false).unwrap();
+        let marker = root.join("keep");
+        fs::write(&marker, b"replacement").unwrap();
+        drop(temp);
+        assert_eq!(fs::read(marker).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn drop_preserves_a_replacement_directory_link_even_to_the_original() {
+        let parent = TestDirectory::new();
+        let temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
+        let root = temp.root.clone();
+        let saved = root.with_file_name("saved");
+        fs::write(root.join("keep"), b"original").unwrap();
+        fs::rename(&root, &saved).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&saved, &root).unwrap();
+        #[cfg(windows)]
+        crate::local_engine::handoff_test_junction(&saved, &root).unwrap();
+        drop(temp);
+        assert!(reparse(&fs::symlink_metadata(root).unwrap()));
+        assert_eq!(fs::read(saved.join("keep")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn cleanup_does_not_follow_a_link_to_the_original_plugin_directory() {
+        let parent = TestDirectory::new();
+        let mut temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
+        let root = temp.root.clone();
+        temp.keep_for_open_app();
+        drop(temp);
+        let plugin = root.parent().unwrap();
+        let saved = plugin.with_file_name("saved");
+        fs::rename(plugin, &saved).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&saved, plugin).unwrap();
+        #[cfg(windows)]
+        crate::local_engine::handoff_test_junction(&saved, plugin).unwrap();
+        let original = saved.join(root.file_name().unwrap());
+        remove_pinned_folder(&root, &PinnedFolder::capture(&original).unwrap());
+        assert!(original.is_dir());
+    }
 
     #[cfg(unix)]
     #[test]

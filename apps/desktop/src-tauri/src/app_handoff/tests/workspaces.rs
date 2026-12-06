@@ -394,6 +394,42 @@ fn workspace_output_and_workspace_folder_refuse_link_escape() {
     assert!(workspace::prepare(&other_app_data, PLUGIN, "build").is_err());
 }
 
+/// The folders above a workspace belong to the host. A name the portable output rules refuse
+/// there (`?` on macOS and Linux, a trailing dot on Windows) does not refuse the workspace's
+/// outputs. Below the workspace the rules still apply, and traversal is still refused first.
+#[test]
+fn a_workspace_under_a_nonportable_host_folder_name_accepts_its_outputs() {
+    let dir = TestDir::new();
+    #[cfg(unix)]
+    let host_folder = dir.0.join("Lab? Data");
+    // The verbatim prefix from canonicalize keeps the trailing dot Win32 would strip.
+    #[cfg(windows)]
+    let host_folder = dir.0.canonicalize().unwrap().join("Lab Data.");
+    let workspace = workspace::prepare(&host_folder.join("data"), PLUGIN, "build").unwrap();
+    let name = host_folder.file_name().unwrap();
+    assert!(workspace.components().any(|part| part.as_os_str() == name));
+    let output = workspace.join("out.cif");
+    fs::write(&output, "").unwrap();
+
+    assert_eq!(
+        workspace::output(&workspace, &output, Extension::Cif),
+        Ok(output)
+    );
+    assert_eq!(
+        workspace::output(&workspace, &workspace.join("bad?.cif"), Extension::Cif),
+        Err("contains an unsafe path component")
+    );
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(
+        workspace::output(
+            &workspace,
+            &PathBuf::from(format!("{}{sep}..{sep}out.cif", workspace.display())),
+            Extension::Cif
+        ),
+        Err("contains an unsafe path component")
+    );
+}
+
 #[cfg(unix)]
 fn link_dir(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();

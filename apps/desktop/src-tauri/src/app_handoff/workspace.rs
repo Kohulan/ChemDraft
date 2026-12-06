@@ -174,6 +174,9 @@ pub(super) fn output(
     Ok(file)
 }
 
+/// Refuses traversal anywhere in the reported path, before containment is checked. The portable
+/// output-name rules apply only below the workspace (`output`): the folders above it belong to
+/// the host and may use any name the filesystem allows, such as `Lab? Data` on macOS.
 fn validate_reported_components(path: &Path) -> Result<(), &'static str> {
     if path
         .components()
@@ -181,12 +184,7 @@ fn validate_reported_components(path: &Path) -> Result<(), &'static str> {
         .any(|(index, component)| match component {
             Component::ParentDir => true,
             Component::CurDir => index > 0,
-            Component::Normal(name) => name.to_str().is_none_or(|name| {
-                name.chars().any(temp_files::unsafe_name_char)
-                    || (cfg!(windows)
-                        && (name.ends_with(['.', ' ']) || temp_files::reserved_name(name)))
-            }),
-            Component::Prefix(_) | Component::RootDir => false,
+            Component::Normal(_) | Component::Prefix(_) | Component::RootDir => false,
         })
     {
         return Err("contains an unsafe path component");
@@ -219,5 +217,15 @@ mod tests {
             validate_reported_components(path),
             Err("contains an unsafe path component")
         );
+    }
+
+    #[test]
+    fn host_folder_names_are_not_held_to_the_output_name_rules() {
+        // Names the portable output rules refuse, in folders the host owns above a workspace.
+        #[cfg(unix)]
+        let path = Path::new("/Volumes/Lab? Data/a<b>|*\"/workspace/out.cif");
+        #[cfg(windows)]
+        let path = Path::new(r"\\?\C:\Lab Data.\Notes \CON\workspace\out.cif");
+        assert_eq!(validate_reported_components(path), Ok(()));
     }
 }

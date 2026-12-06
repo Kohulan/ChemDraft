@@ -436,6 +436,78 @@ fn a_catalog_commit_waits_for_a_launch_that_verified_the_install() {
     assert_eq!(fs::read(current).unwrap(), b"new");
 }
 
+/// An assistant file send enters the launch boundary while its click is live, then waits for the
+/// install gate, which a catalog commit holds until the click's deadline has passed. Once the
+/// gate is free and the catalog reread, the click has expired: nothing opens.
+#[test]
+fn an_assistant_file_send_that_expires_waiting_for_the_install_gate_opens_nothing() {
+    let state = State::default();
+    let now = Instant::now();
+    let invocation = state
+        .arm_assistant(
+            PLUGIN,
+            "request-one",
+            "send_file-invocation-one",
+            now,
+            Duration::from_millis(500),
+            installed_revision,
+        )
+        .unwrap();
+    let arm = state.for_call(&invocation, now, true).unwrap();
+    let proof = arm.submit(now).unwrap();
+    proof.record_consent(true).unwrap();
+    let deadline = arm.deadline();
+    let expected = installed_revision().unwrap();
+    let (held, gate_held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let opened = AtomicBool::new(false);
+    let waited = Arc::new(AtomicBool::new(false));
+    let result = thread::scope(|scope| {
+        let holder = scope.spawn(move || {
+            catalog::commit(|| {
+                held.send(()).unwrap();
+                let _ = released.recv_timeout(GUARD);
+            })
+        });
+        gate_held.recv_timeout(GUARD).unwrap();
+        {
+            let waited = waited.clone();
+            // Runs on this thread when the send has to wait for the install gate: keep the gate
+            // held until the click's deadline has passed, then let the commit finish.
+            lock_wait::on_wait(move || {
+                waited.store(true, Ordering::SeqCst);
+                while Instant::now() <= deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let _ = release.send(());
+            });
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the click expired before the send"
+        );
+        let result = proof.launch_file(&expected, installed_revision, || {
+            opened.store(true, Ordering::SeqCst);
+        });
+        lock_wait::on_wait(|| {});
+        join_within(holder, "the catalog commit");
+        result
+    });
+    assert!(
+        waited.load(Ordering::SeqCst),
+        "the send never waited for the install gate"
+    );
+    assert!(Instant::now() > deadline);
+    assert_eq!(
+        result,
+        Err("Start app handoff from the plugin's native menu.".into())
+    );
+    assert!(
+        !opened.load(Ordering::SeqCst),
+        "an expired click opened its file"
+    );
+}
+
 #[test]
 fn spending_or_voiding_an_arm_while_the_picker_waits_discards_its_choice() {
     for void in [false, true] {

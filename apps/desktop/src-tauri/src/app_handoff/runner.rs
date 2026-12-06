@@ -252,17 +252,30 @@ fn execute_steps(
     let mut final_output = None;
     let mut selected_output = None;
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
-    // Both folders are fresh for this run. Pin them before any companion step gets their paths.
-    let folders = std::iter::once(files.temp.root.as_path())
-        .chain(files.workspace)
+    // The handoff folder was pinned at creation. Pin the attempt workspace for this segment.
+    let workspace_pin = files
+        .workspace
         .map(PinnedFolder::capture)
-        .collect::<io::Result<Vec<_>>>()
+        .transpose()
         .map_err(|_| {
             Failure::new(
                 RunCode::WriteFailed,
                 "Could not verify the companion run folder.",
             )
         })?;
+    let folders: Vec<_> = std::iter::once((files.temp.root.as_path(), &files.temp.pin))
+        .chain(files.workspace.zip(workspace_pin.as_ref()))
+        .collect();
+    let verify_folders = || {
+        folders.iter().try_for_each(|(path, pin)| {
+            pin.verify(path).map(drop).map_err(|_| {
+                Failure::new(
+                    RunCode::WriteFailed,
+                    "The companion run folder changed before the step could launch.",
+                )
+            })
+        })
+    };
     for index in range {
         let step = &pipeline.steps[index];
         let temp = files.temp;
@@ -276,6 +289,8 @@ fn execute_steps(
                 files.workspace,
             )
             .map_err(|error| Failure::new(RunCode::BadParam, error))?;
+        // Check the pinned folders before probing previous and declared outputs by pathname.
+        verify_folders()?;
         if rendered.reads_previous
             && previous
                 .as_deref()
@@ -300,6 +315,7 @@ fn execute_steps(
             ));
         }
         check_launch_time(deadline, stopped)?;
+        verify_folders()?;
         let mut child = start_step(&rendered.args, &temp.root, index == 0, deadline)?;
         let step_deadline =
             deadline.min(Instant::now() + Duration::from_secs(step.timeout_seconds));
@@ -1033,24 +1049,26 @@ fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) 
 pub(super) const REDACTED_PATH: &str = "[local path removed]";
 
 /// Keep the original handle live so a removed folder's identity cannot be recycled mid-run.
-struct PinnedFolder<'a> {
-    path: &'a Path,
-    _original: File,
+pub(super) struct PinnedFolder {
+    original: File,
     identity: (u64, u64),
 }
 
-impl<'a> PinnedFolder<'a> {
-    fn capture(path: &'a Path) -> io::Result<Self> {
+impl PinnedFolder {
+    pub(super) fn capture(path: &Path) -> io::Result<Self> {
         let file = open_directory(path, None, false)?;
         Ok(Self {
-            path,
             identity: directory_identity(&file)?,
-            _original: file,
+            original: file,
         })
     }
 
-    fn verify(&self) -> io::Result<File> {
-        let file = open_directory(self.path, None, true)?;
+    pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.original.metadata()
+    }
+
+    pub(super) fn verify(&self, path: &Path) -> io::Result<File> {
+        let file = open_directory(path, None, true)?;
         if directory_identity(&file)? != self.identity {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -1233,34 +1251,12 @@ impl ReportDirectory {
             .as_deref()
     }
 
-    // Match each full component against that directory's entries. A period ending a sentence
-    // may follow the last name, while a longer extension or another component cannot.
-    fn contains(&self, mut tail: &str) -> bool {
-        let mut dir = self;
-        loop {
-            if tail.is_empty() {
-                return true; // A trailing separator names the directory we just opened.
-            }
-            let (name, next) = tail
-                .split_once('/')
-                .map_or((tail, None), |(name, next)| (name, Some(next)));
-            for (end, _) in name
+    fn names_entry(&self, tail: &str) -> bool {
+        self.entries.contains_key(tail)
+            || tail
                 .char_indices()
-                .take_while(|(end, _)| *end <= dir.longest)
-            {
-                if path_ends(&tail[end..]) && dir.entries.contains_key(&name[..end]) {
-                    return true;
-                }
-            }
-            let Some(rest) = next else {
-                return dir.entries.contains_key(name);
-            };
-            let Some(child) = dir.child(name) else {
-                return false;
-            };
-            dir = child;
-            tail = rest;
-        }
+                .take_while(|(end, _)| *end <= self.longest)
+                .any(|(end, _)| path_ends(&tail[end..]) && self.entries.contains_key(&tail[..end]))
     }
 }
 
@@ -1281,11 +1277,11 @@ pub(super) struct RunRoots {
 }
 
 impl RunRoots {
-    fn read(pinned: &[PinnedFolder<'_>]) -> Result<Self, Failure> {
+    fn read(pinned: &[(&Path, &PinnedFolder)]) -> Result<Self, Failure> {
         // Verify both names before enumerating either one.
         let verified = pinned
             .iter()
-            .map(PinnedFolder::verify)
+            .map(|(path, pin)| pin.verify(path))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|_| {
                 Failure::new(
@@ -1294,11 +1290,11 @@ impl RunRoots {
                 )
             })?;
         let mut folders = Vec::new();
-        for (root, file) in pinned.iter().zip(verified) {
-            let path = normalized(&root.path.to_string_lossy());
+        for (&(root, _), file) in pinned.iter().zip(verified) {
+            let path = normalized(&root.to_string_lossy());
             let absolute = path.strip_prefix("//?/").unwrap_or(&path).to_owned();
-            let leaf = normalized(&root.path.file_name().unwrap_or_default().to_string_lossy());
-            let directory = ReportDirectory::read(file, root.path.to_owned()).map_err(|_| {
+            let leaf = normalized(&root.file_name().unwrap_or_default().to_string_lossy());
+            let directory = ReportDirectory::read(file, root.to_owned()).map_err(|_| {
                 Failure::new(
                     RunCode::BadOutput,
                     "Could not read the companion run folder to check its report.",
@@ -1320,10 +1316,7 @@ impl RunRoots {
         self.folders.iter().any(|(absolute, leaf, dir)| {
             if text.match_indices(absolute.as_str()).any(|(start, _)| {
                 let tail = &text[start + absolute.len()..];
-                path_ends(tail)
-                    || tail
-                        .strip_prefix('/')
-                        .is_some_and(|tail| dir.contains(tail))
+                path_ends(tail) || tail.starts_with('/')
             }) {
                 return true;
             }
@@ -1332,8 +1325,7 @@ impl RunRoots {
                 let tail = &text[separator + 1..];
                 if before.strip_suffix(leaf.as_str()).is_some_and(|prefix| {
                     prefix.chars().next_back().is_none_or(|ch| !path_word(ch))
-                }) && dir.contains(tail)
-                {
+                }) {
                     return true;
                 }
                 (separator.saturating_sub(dir.longest)..separator).any(|start| {
@@ -1342,9 +1334,14 @@ impl RunRoots {
                             .chars()
                             .next_back()
                             .is_none_or(|ch| ch != '/' && !path_word(ch))
-                        && dir
-                            .child(&before[start..])
-                            .is_some_and(|child| child.contains(tail))
+                        && dir.child(&before[start..]).is_some_and(|child| {
+                            // A bare ratio such as Energy/atom may be a retry label. For
+                            // that ambiguous pair we still require an actual entry.
+                            start != 0
+                                || tail.is_empty()
+                                || tail.trim_end_matches('.').contains(['.', '/'])
+                                || child.names_entry(tail)
+                        })
                 })
             })
         })
@@ -1396,8 +1393,8 @@ mod tests {
 
     fn report_roots(handoff: &Path, workspace: &Path) -> RunRoots {
         RunRoots::read(&[
-            PinnedFolder::capture(handoff).unwrap(),
-            PinnedFolder::capture(workspace).unwrap(),
+            (handoff, &PinnedFolder::capture(handoff).unwrap()),
+            (workspace, &PinnedFolder::capture(workspace).unwrap()),
         ])
         .unwrap()
     }
@@ -1421,6 +1418,7 @@ mod tests {
     }
 
     fn assert_replaced_folder_refused(workspace: bool, replace: impl Fn(&Path, &Path)) {
+        let _guard = crate::app_handoff::tests::companion_test_guard();
         let dir = TestDirectory::new();
         let temp = TempFiles::new(&dir.0, "org.test.runner").unwrap();
         let attempt = workspace.then(|| {
@@ -1447,6 +1445,7 @@ mod tests {
                 std::fs::rename(root, &saved).unwrap();
                 replace(root, &saved);
                 // A successful child with no report: folder verification must fail first.
+                crate::app_handoff::tests::assert_companion_test_guard_held();
                 ChildProcess::spawn(
                     &std::env::current_exe().unwrap(),
                     &["--list".into(), "--exact".into(), "no-such-test".into()],
@@ -1489,6 +1488,63 @@ mod tests {
         assert_replaced_folder_refused(true, |root, _| {
             temp_files::private_dir(root, false).unwrap()
         });
+    }
+
+    #[test]
+    fn refuses_a_replaced_folder_before_launching_either_step() {
+        struct ReplaceAtLaunch<'a>(&'a Path);
+        impl Stop for ReplaceAtLaunch<'_> {
+            fn stopped(&self) -> bool {
+                std::fs::rename(self.0, self.0.with_file_name("saved")).unwrap();
+                temp_files::private_dir(self.0, false).unwrap();
+                false
+            }
+        }
+        let pipeline: Pipeline = serde_json::from_value(
+            fixture(include_str!(
+                "../../../../../packages/plugin-api/src/__fixtures__/companion-pipelines.json"
+            ))["base"]
+                .clone(),
+        )
+        .unwrap();
+        // Exercise preflight and the later segment used by a candidate batch. Swap at the
+        // launch-time cancellation check, after both folders have already been pinned.
+        for index in 0..2 {
+            for replace_workspace in [false, true] {
+                let dir = TestDirectory::new();
+                let temp = TempFiles::new(&dir.0, "org.test.runner").unwrap();
+                let workspace = workspace::prepare(&dir.0, "org.test.runner", "build").unwrap();
+                let attempt = workspace::attempt(&workspace).unwrap();
+                let replace = ReplaceAtLaunch(if replace_workspace {
+                    &attempt
+                } else {
+                    &temp.root
+                });
+                let (completed, failure) = run_range(
+                    &pipeline,
+                    Values {
+                        combination: "default",
+                        parameters: None,
+                    },
+                    RunFiles {
+                        temp: &temp,
+                        workspace: Some(&attempt),
+                    },
+                    |_, _, _, _| panic!("step {index} launched after folder replacement"),
+                    &replace,
+                    Instant::now() + PIPELINE_LIMIT,
+                    (index..index + 1, &mut ReportBudget::default()),
+                )
+                .err()
+                .unwrap();
+                assert!(completed.is_empty());
+                assert_eq!(failure.code, RunCode::WriteFailed);
+                assert_eq!(
+                    failure.message,
+                    "The companion run folder changed before the step could launch."
+                );
+            }
+        }
     }
 
     #[test]
@@ -1606,6 +1662,30 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_redact_paths_to_missing_and_deleted_files() {
+        let handoff = TestDirectory::new();
+        let workspace = TestDirectory::new();
+        let results = workspace.0.join("results");
+        std::fs::create_dir(&results).unwrap();
+        let deleted = results.join("deleted.cif");
+        std::fs::write(&deleted, []).unwrap();
+        std::fs::remove_file(deleted).unwrap();
+        let roots = report_roots(&handoff.0, &workspace.0);
+        let leaf = workspace.0.file_name().unwrap().to_string_lossy();
+        for text in [
+            "failed writing results/missing.cif".into(),
+            "results/deleted.cif".into(),
+            "failed writing results/missing".into(),
+            "results/missing/nested-file".into(),
+            format!("x/{leaf}/missing"),
+            format!("x{}/missing", normalized(&workspace.0.to_string_lossy())),
+        ] {
+            assert!(redacted_report(&text, &roots), "{text}");
+            assert!(redacted_stderr(&text, &roots), "{text}");
+        }
+    }
+
+    #[test]
     fn retry_label_survives_a_partial_path_match_in_either_run_folder() {
         let handoff = TestDirectory::new();
         let workspace = TestDirectory::new();
@@ -1620,12 +1700,13 @@ mod tests {
         let roots = report_roots(&handoff.0, &workspace.0);
         for (text, expected) in [
             ("Energy/atom", false),
+            ("Energy/atom.", false),
             ("Energy/", true),
             ("Energy/atom.txt", true),
             ("ENERGY/ATOM.TXT", true),
             (r"energy\ATOM.TXT", true),
-            ("Energy/atom.txt.extra", false),
-            ("Energy/atom.txt/extra", false),
+            ("Energy/atom.txt.extra", true),
+            ("Energy/atom.txt/extra", true),
             ("missing/Energy/atom.txt", false),
             ("linked/Energy/atom.txt", false),
         ] {

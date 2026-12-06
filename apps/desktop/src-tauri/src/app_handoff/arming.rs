@@ -28,7 +28,9 @@
 //!    and a duplicate `submit` around their invalidation, and briefly elsewhere;
 //! 4. an arm's `gate`, held across a live picker save or the live check and process or open start;
 //! 5. the catalog's install gate, held through the final revision check and launch. A catalog
-//!    commit takes this gate alone.
+//!    commit takes this gate alone. Waiting for it, or rereading the catalog, can outlast an
+//!    assistant click's deadline, so liveness is checked again inside it, right before the
+//!    process or open starts (`Submission::start_if_live`).
 //!
 //! Only leaf locks such as the invalidation channel and the live process registry are
 //! acquired within the final install check and launch. No code inside the gates waits on the main thread.
@@ -712,7 +714,15 @@ impl Submission {
         read: impl FnOnce() -> Result<InstallRevision, String>,
         open: impl FnOnce() -> T,
     ) -> Result<T, String> {
-        self.launch(|| revision.launch(read, open))?
+        self.launch(|| revision.launch(read, || self.start_if_live(open)))??
+            .ok_or_else(|| refused_arm("ended while waiting for the install gate"))
+    }
+
+    /// Call only inside this click's launch, after the install gate is taken and the catalog
+    /// reread. An assistant click can expire while a launch waits for that gate or that read, so
+    /// liveness is checked again here, with both gates held, right before `start` runs.
+    pub(super) fn start_if_live<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
+        self.0.live().then(start)
     }
 
     pub(super) fn bind_consent(&self, id: String) -> Result<(), String> {
