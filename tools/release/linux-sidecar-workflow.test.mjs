@@ -109,7 +109,12 @@ test("the container smoke checks the installed sidecar from the .deb and the App
   assert.match(container, /- native\/avogadro3d-sidecar\/\*\*/);
   assert.match(container, /- scripts\/check-engine3d-sidecar\.mjs/);
   // Every distro installs Node for the check.
-  assert.match(container, /libgtk-3-0t64 libxdo3 nodejs \\\n/);
+  assert.match(container, /libgtk-3-0t64 libxdo3 \\\n/);
+  assert.doesNotMatch(container, /libgtk-3-0t64 libxdo3 nodejs/);
+  assert.match(container, /node_version=v\d+\.\d+\.\d+/);
+  assert.match(container, /https:\/\/nodejs\.org\/dist\//);
+  assert.match(container, /sha256sum -c/);
+  assert.match(container, /tar -xJf [^\n]+ -C \/usr\/local/);
   assert.match(container, /xorg-x11-server-Xvfb \\\n\s+nodejs gtk3 libxdo/);
   assert.match(container, /pacman -Syu --noconfirm --needed bash dbus procps-ng shadow strace util-linux nodejs \\\n/);
   const check = read("scripts/check-engine3d-sidecar.mjs");
