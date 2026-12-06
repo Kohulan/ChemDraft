@@ -35,9 +35,12 @@ import { PluginHost, PluginHostError, type PluginAppHandoffProvenanceProvider, t
 import { describe, expect, it, vi } from "vitest";
 import { AssistantCapabilityPermissions } from "@chemdraft/plugin-api";
 
-import { createBundledPluginDescriptors, createWorkerRoutedOptions } from "./registerBundledPlugins";
+import { applyEnabledPlugins, createBundledPluginDescriptors, createWorkerRoutedOptions } from "./registerBundledPlugins";
 import { createPluginRuntime } from "./createPluginRuntime";
+import { createInstalledPluginRecord } from "./installedPluginStore";
+import { createPluginSetupStore, pluginSetupCommandId, runInstalledPluginSetup } from "./pluginSetup";
 import { deferred } from "../testSupport/deferred";
+import { MemoryStorage } from "../testSupport/memoryStorage";
 import { PluginWorkerBridge, PluginWorkerBridgeError } from "./PluginWorkerBridge";
 import { applyPatch, createEmptyDocument, MoleculeObjectSchema } from "@chemdraft/chem-core";
 import { ToolSessionController } from "./toolSessions/ToolSessionController";
@@ -168,6 +171,151 @@ function startWorkerRoutedPlugin(registration: PluginWorkerRegistration): Plugin
 
 const handoffCommand = "plugin.crystalBuilder.buildMof";
 
+it.each([1, 2])("routes setup chooser tokens and recovers from %i rejected finishes", async failedFinishes => {
+  const manifest = parsePluginManifest({
+    id: "org.chemdraft.handoff.crystalBuilder", name: "Setup Fixture", version: "1.0.0",
+    apiVersion: "^0.1.31", entry: "entry.js", setup: true,
+    permissions: ["apps.handoff", "native.execute", "plugin.storage", "document.read"],
+    contributes: {
+      commands: [{ id: handoffCommand, title: "Build" }],
+      menus: [{ id: "menu.crystalBuilder.buildMof", title: "Build", commandId: handoffCommand }]
+    },
+    companions: [{
+      id: "mofBuild", tool: { macos: "Contents/MacOS/xtal", windows: "xtal.exe" }, testedVersions: ["1.0.0"],
+      steps: [{ id: "preflight", args: ["capabilities", "--json"], timeoutSeconds: 5 },
+        { id: "build", args: ["node={combination.node}"], timeoutSeconds: 10 }],
+      combinations: { basic: { node: "N16" } }
+    }]
+  });
+  const purpose = { purpose: "Choose companion" };
+  const appId = "a".repeat(32);
+  const onSetup: PluginWorkerRegistration["onSetup"] = async ({ apps, storage, ...other }) => {
+    expect(other).toEqual({});
+    const reply = await apps!.chooseApp(purpose);
+    if (reply.status === "chosen") await storage!.set("app", reply.app.appId);
+  };
+  const bridge = startWorkerRoutedPlugin({ manifest, onSetup, commandHandlers: {
+    [handoffCommand]: async ({ apps, storage }) => {
+      const saved = await storage!.get<string>("app");
+      if (!saved) throw new Error("Setup did not save an app.");
+      return apps!.runCompanion({ appId: saved, pipeline: "mofBuild", combination: "basic" });
+    }
+  } });
+  const options = createWorkerRoutedOptions(manifest, bridge);
+  const record = createInstalledPluginRecord({
+    ...manifest, sourceChecksum: "a".repeat(64), provenance: {
+      source: "catalog", repository: "jgassens/ChemDraft-CrystalBuilder-Plugin", checksumVerified: true
+    }
+  });
+  const storage = new MemoryStorage();
+  const setupStore = createPluginSetupStore(storage);
+  const descriptor = { manifest, options, installedRecord: record };
+  let attempt = 0;
+  let nativeRunId: string | undefined;
+  let rejectFinishes = 0;
+  const chooserToken = (tryNumber: number) => String(tryNumber + 2).repeat(32);
+  const done = { status: "done", steps: [], opened: false };
+  const native = vi.fn(async (command: string, args: { setup?: { phase: string }; method?: string }) => {
+    if (command !== "app_handoff_call") return "1.2.3";
+    switch (args.setup?.phase) {
+      case "begin":
+        if (nativeRunId) throw "This plugin already has an active setup app chooser.";
+        nativeRunId = String(++attempt).repeat(32);
+        return nativeRunId;
+      case "issue": return chooserToken(attempt);
+      case "choose": return attempt === 2 ? { status: "chosen", app: { appId, displayName: "App" } } : { status: "cancelled" };
+      case "finish":
+        if (rejectFinishes > 0) {
+          rejectFinishes--;
+          throw "Finish did not reach the native host.";
+        }
+        nativeRunId = undefined;
+        return null;
+    }
+    if (args.method === "runCompanion") return done;
+    throw new Error("Unexpected handoff call.");
+  });
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: native } });
+  try {
+    const createRuntime = () => createPluginRuntime({
+      getActiveDocument: () => undefined, setupStore: createPluginSetupStore(storage), readAppHandoffRecord: async () => record
+    });
+    const original = createRuntime();
+    original.registerPlugin(manifest, options, record);
+    await runInstalledPluginSetup(original, descriptor);
+    expect(setupStore.get(manifest.id, manifest.version)).toBe("declined");
+
+    const runtime = createRuntime();
+    runtime.registerPlugin(manifest, options, record);
+    await runInstalledPluginSetup(runtime, descriptor);
+    applyEnabledPlugins(runtime, new Set([manifest.id]), [descriptor]);
+    applyEnabledPlugins(runtime, new Set(), [descriptor]);
+    expect(attempt).toBe(1);
+
+    rejectFinishes = failedFinishes;
+    await expect(runtime.invokeCommand(pluginSetupCommandId(manifest.id))).resolves.toBe("complete");
+    expect(setupStore.get(manifest.id, manifest.version)).toBe("complete");
+    if (failedFinishes === 1) expect(nativeRunId).toBeUndefined();
+    await expect(runtime.invokeCommand(pluginSetupCommandId(manifest.id))).resolves.toBe("cancelled");
+    expect(setupStore.get(manifest.id, manifest.version)).toBe("complete");
+    expect(nativeRunId).toBeUndefined();
+    const menu = { pluginId: manifest.id, commandId: handoffCommand, nonce: "f".repeat(32) };
+    await expect(runtime.invokeAppHandoffMenuCommand(menu)).resolves.toEqual(done);
+    const plugin = { pluginId: manifest.id, version: manifest.version };
+    const setupCalls = [1, 2, 3].flatMap(tryNumber => {
+      const invocation = { ...plugin, runId: String(tryNumber).repeat(32) };
+      return [
+        { setup: { phase: "begin", ...plugin } },
+        { setup: { phase: "issue", invocation } },
+        { setup: { phase: "choose", invocation, token: chooserToken(tryNumber), request: purpose } },
+        { setup: { phase: "finish", invocation } },
+        ...Array.from({ length: tryNumber === 2 ? failedFinishes : 0 }, () => ({ setup: { phase: "finish", invocation } }))
+      ];
+    });
+    expect(native.mock.calls.filter(([command]) => command === "app_handoff_call").map(([, args]) => args)).toEqual([
+      ...setupCalls, { invocation: menu, method: "runCompanion", request: { appId, pipeline: "mofBuild", combination: "basic" } }
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+    bridge.terminate();
+  }
+});
+
+it("refuses forged setup calls to the undeclared chooser and declared document capabilities", async () => {
+  const manifest = parsePluginManifest({
+    id: "org.test.setup", name: "Setup Fixture", version: "1.0.0", apiVersion: "^0.1.31",
+    entry: "entry.js", setup: true, permissions: ["document.read"]
+  });
+  const { mainSide, workerSide } = linkedEndpoints();
+  const replies: unknown[] = [];
+  workerSide.addEventListener("message", (event: { data: HostToWorkerMessage }) => {
+    if (event.data.kind === "invokeSetup") {
+      const { commandRequestId } = event.data;
+      workerSide.postMessage({ kind: "capabilityRequest", requestId: 1, commandRequestId,
+        namespace: "apps", method: "chooseApp", args: [{ purpose: "Choose companion" }] });
+      workerSide.postMessage({ kind: "capabilityRequest", requestId: 2, commandRequestId,
+        namespace: "documents", method: "getActiveDocument", args: [] });
+      workerSide.postMessage({ kind: "commandSettled", commandRequestId, ok: true });
+    }
+    if (event.data.kind === "capabilityResult") replies.push(event.data);
+  });
+  workerSide.postMessage({ kind: "ready", protocolVersion: PLUGIN_WORKER_PROTOCOL_VERSION, apiVersion: manifest.apiVersion, hasSetupHandler: true });
+  const bridge = new PluginWorkerBridge({ pluginId: manifest.id, createWorker: () => asHandle(mainSide), hostApiVersion: PluginApiVersion });
+  const getActiveDocument = vi.fn();
+  const chooseSetupApp = vi.fn();
+  const host = new PluginHost({ getActiveDocument, chooseSetupApp });
+  const options = createWorkerRoutedOptions(manifest, bridge);
+  host.registerPlugin(manifest, options);
+  await expect(host.runPluginSetup(manifest, options)).resolves.toBe("complete");
+  expect(replies).toEqual([1, 2].map(requestId => expect.objectContaining({
+    kind: "capabilityResult", requestId, ok: false,
+    error: expect.objectContaining({ code: PluginWorkerErrorCodes.CapabilityNotGranted })
+  })));
+  expect(getActiveDocument).not.toHaveBeenCalled();
+  expect(chooseSetupApp).not.toHaveBeenCalled();
+  bridge.terminate();
+});
+
 it("passes optional application identity and connection-point capability over the Worker boundary", async () => {
   const commandId = "plugin.connection-points.mark";
   const manifest = parsePluginManifest({
@@ -234,6 +382,43 @@ const invocation = { commandId: handoffCommand, pluginId: handoffManifest.id, no
 const handoffSend = { appId: "opaque", fileName: "model", extension: "cif" as const, text: "test data" };
 
 describe("Worker app handoff", () => {
+  it("opens a batch output through the live menu command's worker relay", async () => {
+    const manifest = parsePluginManifest({ ...handoffManifest, companions: [{
+      id: "mofBuild", tool: { macos: "Contents/MacOS/xtal", windows: "xtal.exe" }, testedVersions: ["1.0.0"],
+      parameters: [{ name: "topology", label: "Topology", pattern: "^[a-z]+$", maxLength: 16 }],
+      steps: [
+        { id: "preflight", args: ["capabilities", "--json"], timeoutSeconds: 5 },
+        { id: "build", args: ["{param.topology}", "{inputDir}", "{inputStem.net}", "{outputFile:cif}"], timeoutSeconds: 10,
+          inputs: [{ name: "net", extension: "cgd" }] }
+      ]
+    }] });
+    const transport = vi.fn(async (_invocation, method) => method === "runCompanion"
+      ? { status: "done", candidates: [{ status: "done", index: 0, steps: [] }] }
+      : { status: "opened" });
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: handoffProvenance, forCall: handoffProvenance },
+      appHandoffTransport: transport
+    });
+    const request = { appId: "opaque", pipeline: "mofBuild", candidates: [
+      { parameters: { topology: "pcu" }, inputs: { net: { extension: "cgd" as const, text: "NAME pcu" } } }
+    ] };
+    const bridge = startWorkerRoutedPlugin({ manifest, commandHandlers: { [handoffCommand]: async ({ apps }) => {
+      expect(await apps!.runCompanion(request)).toMatchObject({ status: "done", candidates: [{ index: 0 }] });
+      return apps!.openCompanionOutput!({ candidate: 0 });
+    } } });
+    try {
+      await bridge.whenReady();
+      host.registerPlugin(manifest, createWorkerRoutedOptions(manifest, bridge));
+      await expect(host.invokeAppHandoffMenuCommand(invocation)).resolves.toEqual({ status: "opened" });
+      expect(transport.mock.calls).toEqual([
+        [invocation, "runCompanion", request],
+        [invocation, "openCompanionOutput", { candidate: 0 }]
+      ]);
+    } finally {
+      bridge.terminate();
+    }
+  });
+
   it.each(["status", "failure", "throw"])("bounds a handoff command's %s before crossing the Worker port", async kind => {
     const host = new PluginHost({ appHandoffProvenance: { forRegistration: handoffProvenance, forCall: handoffProvenance } });
     const text = "🧪".repeat(600);

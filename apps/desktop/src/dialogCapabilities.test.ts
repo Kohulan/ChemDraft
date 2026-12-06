@@ -66,7 +66,7 @@ describe("dialog capabilities", () => {
     expect((capability as { remote?: unknown }).remote).toBeUndefined();
     expect((capability as { platforms?: unknown }).platforms).toBeUndefined();
     expect(permissionIdentifiers(capability).sort()).toEqual([
-      "allow-app-handoff-call", "allow-app-handoff-consent-clear-plugin",
+      "allow-app-handoff-assistant-invocation", "allow-app-handoff-call", "allow-app-handoff-consent-clear-plugin",
       "allow-app-handoff-consent-list", "allow-app-handoff-consent-revoke", "allow-app-handoff-menu-invocation"
     ]);
   });

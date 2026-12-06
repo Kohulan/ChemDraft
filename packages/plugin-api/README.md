@@ -199,3 +199,11 @@ transform into an `updateObject` operation using its `changes` field. Match the
 `insertionSources` by local object ID and pass the corresponding batch operation index
 and `sourceSmiles` in `expectedStructures`. Write through `documents.applyRequestPatch` to
 get the committed IDs and the host's scope and chemistry checks.
+
+### Companion handoff in 0.1.30
+
+Declare parameters and named XYZ inputs in the companion pipeline. Submit a single build or up to
+six candidates under one confirmation. A batch keeps successful outputs available until the owning
+invocation ends, and `apps.openCompanionOutput` opens at most one. A host-routed shared assistant
+tool uses the same handoff permissions and always asks for native confirmation before sending or
+building. See the [plugin authoring guide](../../docs/plugin-architecture/AUTHORING.md#0130).

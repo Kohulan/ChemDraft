@@ -14,7 +14,7 @@
  */
 
 import { PluginApiVersion, PluginCommandInputSchema, PluginHostIdentitySchema, type PluginCommandInput, type PluginHostIdentity } from "./index";
-import type { PluginAppsAPI } from "./appHandoff";
+import type { PluginAppsAPI } from "./index";
 import { pluginRequestMethods, type PluginActiveDocumentChanged, type PluginToolCall, type PluginToolCallResult } from "./requestCapabilities";
 import type { PluginRequestResult } from "./requestSchemas";
 import { pluginRefusalFields, type PluginRefusalDetails } from "./refusal";
@@ -89,7 +89,7 @@ export const PLUGIN_WORKER_CAPABILITY_METHODS = {
   images: ["requestImage"],
   recognition: ["recognizeStructure"],
   tools: ["status", "install", "signIn", "run", "poll", "cancel", "clearConversation"],
-  apps: ["chooseApp", "status", "sendFile", "runCompanion"] satisfies readonly (keyof PluginAppsAPI)[],
+  apps: ["chooseApp", "status", "sendFile", "runCompanion", "openCompanionOutput"] satisfies readonly (keyof PluginAppsAPI)[],
   requests: pluginRequestMethods("requests"),
   toolSessions: pluginRequestMethods("toolSessions"),
   depiction: pluginRequestMethods("depiction"),
@@ -125,7 +125,7 @@ export interface PluginWorkerFeatures {
 
 /** worker → host messages. */
 export type WorkerToHostMessage =
-  | { kind: "ready"; protocolVersion: number; apiVersion: string; hasAssistantToolHandler?: boolean; features?: PluginWorkerFeatures }
+  | { kind: "ready"; protocolVersion: number; apiVersion: string; hasAssistantToolHandler?: boolean; hasSetupHandler?: true; features?: PluginWorkerFeatures }
   | {
       kind: "capabilityRequest";
       requestId: number;
@@ -143,7 +143,8 @@ export type WorkerToHostMessage =
 
 /** host → worker messages. */
 export type HostToWorkerMessage =
-  | { kind: "invokeAssistantTool"; commandRequestId: number; sessionId: string; name: string; input: unknown; host?: PluginHostIdentity }
+  | { kind: "invokeSetup"; commandRequestId: number }
+  | { kind: "invokeAssistantTool"; commandRequestId: number; sessionId: string; name: string; input: unknown; host?: PluginHostIdentity; assistantHandoff?: true }
   | { kind: "invokeTool"; commandRequestId: number; call: PluginToolCall; readOnly?: true; host?: PluginHostIdentity }
   | { kind: "activeDocumentChanged"; notificationId: number; event: PluginActiveDocumentChanged }
   | { kind: "invokeCommand"; commandRequestId: number; commandId: string; input?: PluginCommandInput; host?: PluginHostIdentity; addConnectionPoints?: true }
@@ -214,7 +215,7 @@ export function asHostToWorkerMessage(data: unknown): HostToWorkerMessage | unde
   }
   const message = data as { kind?: unknown; [key: string]: unknown };
   const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value);
-  const isCorrelationId = (value: unknown) => isIndex(value) && Number.isSafeInteger(value) && value > 0;
+  const isCorrelationId = (value: unknown): value is number => isIndex(value) && Number.isSafeInteger(value) && value > 0;
   const withHost = () => {
     const { host, ...rest } = message;
     const candidate = host && typeof host === "object" && !Array.isArray(host)
@@ -223,12 +224,15 @@ export function asHostToWorkerMessage(data: unknown): HostToWorkerMessage | unde
     return { ...rest, ...(parsed.success ? { host: parsed.data } : {}) } as unknown as HostToWorkerMessage;
   };
   switch (message.kind) {
+    case "invokeSetup":
+      return isCorrelationId(message.commandRequestId) ? { kind: "invokeSetup", commandRequestId: message.commandRequestId } : undefined;
     case "invokeTool":
       return isCorrelationId(message.commandRequestId) ? withHost() : undefined;
     case "activeDocumentChanged":
       return isCorrelationId(message.notificationId) ? message as unknown as HostToWorkerMessage : undefined;
     case "invokeAssistantTool":
-      return isIndex(message.commandRequestId) && typeof message.sessionId === "string" && typeof message.name === "string"
+      return isCorrelationId(message.commandRequestId) && typeof message.sessionId === "string" && typeof message.name === "string"
+        && (message.assistantHandoff === undefined || message.assistantHandoff === true)
         ? withHost() : undefined;
     case "invokeCommand":
       return isIndex(message.commandRequestId) && typeof message.commandId === "string"

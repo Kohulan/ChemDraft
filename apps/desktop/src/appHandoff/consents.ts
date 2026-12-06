@@ -8,7 +8,7 @@ export interface AppHandoffConsent {
   appName: string;
   appPath: string;
   pipeline: string | null;
-  status: "allowed" | "inactive" | "revoked" | "conflict";
+  status: "allowed" | "refused" | "inactive" | "revoked" | "conflict";
   at: string;
 }
 

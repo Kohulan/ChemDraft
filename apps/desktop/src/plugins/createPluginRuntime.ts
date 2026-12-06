@@ -71,6 +71,7 @@ import { preparePluginStructureRecognition, type RecognitionStructureValidator }
 import { isTauriHost } from "./pluginStagingFs";
 import { appHandoffRefusal, appHandoffResultStatus, createTauriAppHandoffTransport, type AppHandoffTransportStatus } from "../appHandoff/transport";
 import { nativeAppHandoffConsents, type AppHandoffConsents } from "../appHandoff/consents";
+import { armAssistantToolHandoff, disarmAssistantRequestHandoffs, disarmAssistantToolHandoff } from "../appHandoff/assistantInvocation";
 import type { InstalledPluginRecord } from "./installedPluginStore";
 import { ExternalToolsController } from "../externalTools/ExternalToolsController";
 import { TauriExternalToolsEngine, UnsupportedExternalToolsEngine, type ExternalToolsEngine } from "../externalTools/externalToolsEngine";
@@ -83,6 +84,7 @@ import {
 import { chemistry3dReplyLogRequestedFromWindow } from "../chemistry3d/client";
 import { handoffGraphForPlugin, suggestConnectionPointsForPlugin } from "./handoffGraph";
 import { configureChemistry3dReplyLogger } from "./PluginWorkerBridge";
+import { createPluginSetupStore, createTauriSetupAppChooser, pluginSetupCommandId } from "./pluginSetup";
 
 /** Serves an isotope envelope to a plugin holding `chemistry.compute`. */
 export type DesktopIsotopeEnvelopeProvider = (
@@ -123,8 +125,11 @@ function freezeOverlayContent(sections: CanvasOverlayContentSection[]): readonly
 }
 
 export interface DesktopPluginRuntimeOptions {
+  chooseSetupApp?: PluginHostOptions["chooseSetupApp"];
+  setupStore?: PluginHostOptions["setupStore"];
   appHandoffProvenance?: PluginHostOptions["appHandoffProvenance"];
   appHandoffTransport?: PluginHostOptions["appHandoffTransport"];
+  assistantHandoffArming?: AssistantToolsControllerOptions["handoffArming"];
   appHandoffConsents?: AppHandoffConsents;
   readAppHandoffRecord?: (pluginId: string, version: string) => Promise<InstalledPluginRecord | undefined>;
   onAppHandoffStatus?: (message: string, feedback?: AppHandoffMenuFeedback, replaceOwnStatus?: boolean) => void;
@@ -275,7 +280,7 @@ export interface DesktopPluginRuntime {
    * the selection meanwhile, or this one reading it after its own patch changed the document, can
    * neither add to it nor take from it.
    */
-  invokeCommand(commandId: string, options?: { selectionWarnings?: string[]; input?: PluginCommandInput }): Promise<unknown>;
+  invokeCommand(commandId: string, options?: { selectionWarnings?: string[]; input?: PluginCommandInput; signal?: AbortSignal }): Promise<unknown>;
   invokeAppHandoffMenuCommand(invocation: AppHandoffMenuInvocation, selectionWarnings?: string[], feedback?: AppHandoffMenuFeedback): Promise<unknown>;
   listCanvasOverlays(): RegisteredCanvasOverlay[];
   getCanvasOverlayStatuses(): ReadonlyMap<string, string>;
@@ -388,8 +393,11 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   const assistant = new AssistantToolsController({
     host: (): PluginHost => host,
     engine, calls, createContext,
+    handoffArming: options.assistantHandoffArming ?? (isTauriHost()
+      ? { armAssistantToolHandoff, disarmAssistantRequestHandoffs, disarmAssistantToolHandoff } : undefined),
     getActiveTabId: () => options.getActiveDocumentTab?.().id,
     getSelectionIds: () => options.getActiveDocument()?.selection.objectIds ?? [],
+    captureSelection: options.captureSelection,
     runWrite: options.runAssistantWrite ?? (apply => {
       const port = getAssistantHistoryPort();
       if (!port.runWrite) throw new Error("The document window provides no assistant write gate.");
@@ -434,7 +442,11 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   }) : undefined;
   class DesktopPluginHost extends PluginHost {
     override async invokeCommand<Result = unknown>(commandId: string, invokeOptions?: Parameters<PluginHost["invokeCommand"]>[1]): Promise<Result> {
-      return this.withInvocationFrame(() => super.invokeCommand<Result>(commandId, invokeOptions));
+      return this.withInvocationFrame(() => super.invokeCommand<Result>(commandId, invokeOptions), invokeOptions?.signal);
+    }
+
+    override async invokeAppHandoffMenuCommand<Result = unknown>(invocation: AppHandoffMenuInvocation): Promise<Result> {
+      return this.withInvocationFrame(() => super.invokeAppHandoffMenuCommand<Result>(invocation));
     }
 
     override async invokeAppHandoffMenuCommand<Result = unknown>(invocation: AppHandoffMenuInvocation): Promise<Result> {
@@ -443,6 +455,10 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
 
     override async invokeAssistantTool(...args: Parameters<PluginHost["invokeAssistantTool"]>) {
       return this.withInvocationFrame(() => super.invokeAssistantTool(...args), args[2]);
+    }
+
+    override async invokeSharedAssistantTool(...args: Parameters<PluginHost["invokeSharedAssistantTool"]>) {
+      return this.withInvocationFrame(() => super.invokeSharedAssistantTool(...args), args[2]);
     }
 
     override async invokeRequestTool(...args: Parameters<PluginHost["invokeRequestTool"]>) {
@@ -599,6 +615,9 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
     handoffGraph: handoffGraphForPlugin,
     suggestConnectionPoints: suggestConnectionPointsForPlugin,
     commandRegistry: options.commandRegistry,
+    setupStore: options.setupStore ?? createPluginSetupStore(),
+    chooseSetupApp: options.chooseSetupApp,
+    openSetupAppChooser: isTauriHost() ? createTauriSetupAppChooser() : undefined,
     appHandoffAllowSideload: isTauriHost() &&
       (window as Window & { readonly __CHEMDRAFT_HANDOFF_SIDELOAD_ALLOWED__?: boolean })
         .__CHEMDRAFT_HANDOFF_SIDELOAD_ALLOWED__ === true,
@@ -817,10 +836,17 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
           toolsetsByPluginId.set(manifest.id, mapped);
           mapped.forEach((toolset) => pluginIdByToolsetId.set(toolset.id, manifest.id));
         }
+        if (record && manifest.setup && registerOptions.onSetup) {
+          host.commands.register({
+            id: pluginSetupCommandId(manifest.id), title: `Set Up ${manifest.name}…`, category: "Plugins"
+          }, () => host.runPluginSetup(manifest, registerOptions, { force: true }));
+        }
       } catch (error) {
         // A bad toolset contribution rolls the WHOLE plugin back (commands included), so the
         // catalog can never observe a plugin that half-registered.
         host.unregisterPlugin(manifest.id);
+        (toolsetsByPluginId.get(manifest.id) ?? []).forEach(toolset => pluginIdByToolsetId.delete(toolset.id));
+        toolsetsByPluginId.delete(manifest.id);
         throw error;
       }
       const registration: Registration = { manifest, options: registerOptions, record, queued: [] };
@@ -854,6 +880,10 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       host.unregisterPlugin(pluginId);
       (toolsetsByPluginId.get(pluginId) ?? []).forEach((toolset) => pluginIdByToolsetId.delete(toolset.id));
       toolsetsByPluginId.delete(pluginId);
+      const registration = registrations.get(pluginId);
+      if (registration?.record && registration.manifest.setup && registration.options.onSetup) {
+        host.commands.unregister(pluginSetupCommandId(pluginId));
+      }
       clearTimeout(registrations.get(pluginId)?.retry);
       registrations.get(pluginId)?.unsubscribeDocumentReady?.();
       registrations.delete(pluginId);
@@ -891,11 +921,23 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       notify();
     },
     invokeCommand(commandId, invokeOptions = {}) {
+      const { input, signal } = invokeOptions;
+      const pluginId = host.commands.get(commandId)?.pluginId;
+      const owner = pluginId && host.getPlugin(pluginId);
+      const overlayId = owner ? owner.manifest.contributes.canvasOverlays?.find(overlay => overlay.commandId === commandId)?.id : undefined;
+      const cancel = () => {
+        if (!pluginId || !overlayId || host.getPlugin(pluginId) !== owner) return;
+        // Pending state is host-owned. The current content already holds the Send snapshot
+        // unless the plugin replaced it, including updates from the plugin's Stop command.
+        canvasOverlayStatuses.set(overlayId, signal?.reason instanceof Error ? signal.reason.message : "Request stopped.");
+        notifyCanvasOverlayStatus();
+      };
       armedSelectionWarnings = invokeOptions.selectionWarnings;
       try {
-        return invokeOptions.input === undefined
-          ? host.invokeCommand(commandId)
-          : host.invokeCommand(commandId, { input: invokeOptions.input });
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (!signal) return input === undefined ? host.invokeCommand(commandId) : host.invokeCommand(commandId, { input });
+        return host.invokeCommand(commandId, { input, signal }).finally(() => signal.removeEventListener("abort", cancel));
       } finally {
         // Unclaimed when the command is not a plugin's or failed before its context was built.
         armedSelectionWarnings = undefined;

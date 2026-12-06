@@ -6,7 +6,7 @@
 //! attempt, a rebuild's steps, and opening the output) checks that the click is live and starts
 //! its process or open inside the click's launch gate (`Arm::while_live`). Every invalidation
 //! (`Arm::invalidate`: window close or reload, a new arming, finish, release, disarm, consent
-//! revoke, shutdown, and a duplicate request) marks the click ended inside the same gate. So once
+//! revoke, shutdown, and a duplicate menu submission) marks the click ended inside the same gate. So once
 //! an invalidation has returned, no launch of that click starts, and a launch already inside the
 //! gate has started its process or open before the invalidation returns. An arm can only be
 //! dropped once no `Submission` holds it, so dropping one never races a launch.
@@ -36,8 +36,9 @@
 //! is no cycle, and nothing that holds the gate waits on the main thread.
 
 use super::{
+    endpoint::CandidateOutputs,
     temp_files,
-    wire::{Input, RetryCondition},
+    wire::{Candidate, Input, RetryCondition},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,18 +52,43 @@ use std::{
 use tokio::sync::watch;
 
 pub(super) const RACE: &str = "App handoff refused because two requests claimed one menu click.";
+const ASSISTANT_BUSY: &str =
+    "Wait for the user's answer to the open app handoff confirmation. Do not retry this call.";
+const ASSISTANT_PREFIX: &str = "assistant:";
+pub(super) const ASSISTANT_LIMIT: Duration = Duration::from_secs(600);
+pub(super) fn is_assistant_command(command: &str) -> bool {
+    command.starts_with(ASSISTANT_PREFIX)
+}
+
+pub(super) fn assistant_tool_name(invocation_id: &str) -> Option<&str> {
+    let (name, nonce) = invocation_id.split_once('-')?;
+    (name.len() <= 48
+        && name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_')
+        && super::wire::id(nonce))
+    .then_some(name)
+}
+
+pub(super) fn assistant_command_tool(command: &str) -> Option<&str> {
+    assistant_tool_name(command.strip_prefix(ASSISTANT_PREFIX)?)
+}
+
+type ArmKey = (String, Option<String>);
+
 const NO_ARMING: &str = "Start app handoff from the plugin's native menu.";
 
 #[derive(Default)]
 pub(crate) struct State {
-    arms: Mutex<HashMap<String, Arc<Arm>>>,
+    arms: Mutex<HashMap<ArmKey, Arc<Arm>>>,
     /// Set by `close` (a committed quit, or the exit's shutdown) and never cleared: no click arms
     /// again. Only read and written while `arms` is held, which orders it; the atomic only lets
     /// `State` stay shareable.
     closed: AtomicBool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct MenuInvocation {
     pub plugin_id: String,
@@ -70,11 +96,25 @@ pub(crate) struct MenuInvocation {
     pub nonce: String,
 }
 
+impl MenuInvocation {
+    fn key(&self) -> ArmKey {
+        (
+            self.plugin_id.clone(),
+            self.command_id
+                .strip_prefix(ASSISTANT_PREFIX)
+                .map(str::to_owned),
+        )
+    }
+}
+
 pub(super) struct Arm {
     pub command: String,
     nonce: String,
     claimed: OnceLock<()>,
     expires: Instant,
+    assistant_request: Option<String>,
+    consent_approved: OnceLock<()>,
+    candidate_outputs: Mutex<Option<CandidateOutputs>>,
     stage: Mutex<Stage>,
     build: OnceLock<BuildChoice>,
     invalidated: watch::Sender<bool>,
@@ -89,13 +129,14 @@ enum Stage {
     Ready,
     Pending {
         shown: bool,
+        confirming: bool,
         consent_id: Option<String>,
     },
     Rejected,
     Used,
 }
 
-pub(super) struct Submission(Arc<Arm>);
+pub(super) struct Submission(pub(super) Arc<Arm>);
 
 impl State {
     /// Arms a menu click, unless arming is closed or `closing` (a committed quit, or the app
@@ -111,15 +152,111 @@ impl State {
     ) -> Result<Option<Arc<Arm>>, String> {
         let nonce =
             temp_files::nonce().map_err(|_| "Could not secure the app handoff menu click.")?;
-        let arm = Arc::new(Arm::new(command, nonce, now));
+        let arm = Arc::new(Arm::new(
+            command,
+            nonce,
+            now + Duration::from_secs(60),
+            None,
+        ));
         let mut arms = wait_lock(&self.arms).unwrap();
         if self.closed.load(Ordering::Relaxed) || closing() {
             return Ok(None);
         }
-        if let Some(previous) = arms.insert(plugin.into(), arm.clone()) {
+        if let Some(previous) = arms.insert((plugin.into(), None), arm.clone()) {
             previous.invalidate();
         }
         Ok(Some(arm))
+    }
+
+    pub(super) fn arm_assistant(
+        &self,
+        plugin: &str,
+        request_id: &str,
+        invocation_id: &str,
+        now: Instant,
+        timeout: Duration,
+        closing: impl FnOnce() -> bool,
+    ) -> Result<MenuInvocation, String> {
+        let tool =
+            assistant_tool_name(invocation_id).ok_or("Invalid assistant handoff invocation.")?;
+        if request_id.is_empty()
+            || request_id.len() > 256
+            || request_id.chars().any(char::is_control)
+            || invocation_id.len() > 256
+            || timeout.is_zero()
+            || timeout > ASSISTANT_LIMIT
+        {
+            return Err("Invalid assistant handoff invocation.".into());
+        }
+        let nonce = temp_files::nonce()
+            .map_err(|_| "Could not secure the assistant handoff invocation.")?;
+        let arm = Arc::new(Arm::new(
+            &format!("{ASSISTANT_PREFIX}{invocation_id}"),
+            nonce,
+            now + timeout,
+            Some(request_id.into()),
+        ));
+        let invocation = arm.invocation(plugin);
+        let mut arms = wait_lock(&self.arms).unwrap();
+        if self.closed.load(Ordering::Relaxed) || closing() {
+            return Err(NO_ARMING.into());
+        }
+        if Self::confirmation_pending(&arms, plugin, request_id, tool, now) {
+            return Err(ASSISTANT_BUSY.into());
+        }
+        let key = invocation.key();
+        if arms.contains_key(&key) {
+            return Err("The assistant handoff invocation is already armed.".into());
+        }
+        arm.claimed.set(()).unwrap();
+        arms.insert(key, arm);
+        Ok(invocation)
+    }
+
+    fn confirmation_pending(
+        arms: &HashMap<ArmKey, Arc<Arm>>,
+        plugin: &str,
+        request_id: &str,
+        tool: &str,
+        now: Instant,
+    ) -> bool {
+        arms.iter().any(|((owner, _), arm)| {
+            owner == plugin
+                && arm.assistant_request.as_deref() == Some(request_id)
+                && assistant_command_tool(&arm.command) == Some(tool)
+                && now < arm.expires
+                && matches!(
+                    *arm.stage.lock().unwrap(),
+                    Stage::Pending {
+                        confirming: true,
+                        ..
+                    }
+                )
+        })
+    }
+
+    pub(super) fn begin_confirmation<'a>(
+        &self,
+        plugin: &str,
+        proof: &'a Submission,
+    ) -> Result<Confirmation<'a>, String> {
+        if let Some(request_id) = &proof.0.assistant_request {
+            let tool = assistant_command_tool(&proof.0.command).ok_or(NO_ARMING)?;
+            // Reserve the box under the same lock used by arming. Another invocation of this
+            // tool may already be armed by the time the first one gets here.
+            let arms = self.arms.lock().unwrap();
+            if Self::confirmation_pending(&arms, plugin, request_id, tool, Instant::now()) {
+                return Err(ASSISTANT_BUSY.into());
+            }
+            proof.mark_box_shown(true)?;
+        } else {
+            proof.mark_box_shown(true)?;
+        }
+        Ok(Confirmation(&proof.0))
+    }
+
+    pub(super) fn end_assistant_request(&self, request_id: &str) {
+        self.end_arms(|(_, _), arm| arm.assistant_request.as_deref() == Some(request_id));
     }
 
     #[cfg(test)]
@@ -140,8 +277,10 @@ impl State {
     pub(super) fn begin(&self, invocation: &MenuInvocation, now: Instant) -> Result<(), String> {
         let arms = self.arms.lock().unwrap();
         let arm = arms
-            .get(&invocation.plugin_id)
-            .filter(|arm| Self::matches(arm, invocation) && now < arm.expires)
+            .get(&invocation.key())
+            .filter(|arm| {
+                !arm.is_assistant() && Self::matches(arm, invocation) && now < arm.expires
+            })
             .ok_or(NO_ARMING)?;
         arm.claimed.set(()).map_err(|_| NO_ARMING.into())
     }
@@ -149,10 +288,16 @@ impl State {
     pub(super) fn finish(&self, invocation: &MenuInvocation) {
         let mut arms = self.arms.lock().unwrap();
         if arms
-            .get(&invocation.plugin_id)
+            .get(&invocation.key())
             .is_some_and(|arm| Self::matches(arm, invocation))
         {
-            arms.remove(&invocation.plugin_id).unwrap().invalidate();
+            arms.remove(&invocation.key()).unwrap().invalidate();
+        }
+    }
+
+    pub(super) fn finish_assistant(&self, invocation: &MenuInvocation) {
+        if is_assistant_command(&invocation.command_id) {
+            self.finish(invocation);
         }
     }
 
@@ -172,19 +317,36 @@ impl State {
         let nonce =
             temp_files::nonce().map_err(|_| "Could not secure the app handoff menu click.")?;
         let mut arms = self.arms.lock().unwrap();
+        let key = original.0.invocation(plugin).key();
         // `close` drains the original under this lock too; `closed` is checked as well so the
         // rule does not rest on that alone.
         if self.closed.load(Ordering::Relaxed)
             || !arms
-                .get(plugin)
+                .get(&key)
                 .is_some_and(|arm| Arc::ptr_eq(arm, &original.0))
         {
             return Err(NO_ARMING.into());
         }
         original.assert_used()?;
-        let arm = Arc::new(Arm::new(command, nonce, now));
+        let arm = if original.0.is_assistant() {
+            let arm = Arm::new(
+                command,
+                original.0.nonce.clone(),
+                original.0.expires,
+                original.0.assistant_request.clone(),
+            );
+            arm.consent_approved.set(()).unwrap();
+            Arc::new(arm)
+        } else {
+            Arc::new(Arm::new(
+                command,
+                nonce,
+                now + Duration::from_secs(60),
+                None,
+            ))
+        };
         let submission = arm.submit(now)?;
-        if let Some(previous) = arms.insert(plugin.into(), arm) {
+        if let Some(previous) = arms.insert(key, arm) {
             previous.invalidate();
         }
         Ok(submission)
@@ -193,11 +355,12 @@ impl State {
     /// Ends a host-started click once its work is over, unless something already replaced it.
     pub(super) fn release(&self, plugin: &str, submission: &Submission) {
         let mut arms = self.arms.lock().unwrap();
+        let key = submission.0.invocation(plugin).key();
         if arms
-            .get(plugin)
+            .get(&key)
             .is_some_and(|arm| Arc::ptr_eq(arm, &submission.0))
         {
-            arms.remove(plugin).unwrap().invalidate();
+            arms.remove(&key).unwrap().invalidate();
         }
     }
 
@@ -211,8 +374,12 @@ impl State {
             .arms
             .lock()
             .unwrap()
-            .get(&invocation.plugin_id)
-            .filter(|arm| Self::matches(arm, invocation) && arm.claimed.get().is_some())
+            .get(&invocation.key())
+            .filter(|arm| {
+                Self::matches(arm, invocation)
+                    && arm.claimed.get().is_some()
+                    && (!arm.is_assistant() || now < arm.expires)
+            })
             .cloned()
             .ok_or(NO_ARMING)?;
         if !writing {
@@ -233,36 +400,40 @@ impl State {
             .arms
             .lock()
             .unwrap()
-            .get(plugin)
+            .get(&(plugin.into(), None))
             .cloned()
             .ok_or(NO_ARMING)?;
         self.for_call(&arm.invocation(plugin), now, false)
     }
 
-    pub(super) fn disarm(&self, plugin: &str) {
-        if let Some(arm) = self.arms.lock().unwrap().remove(plugin) {
-            arm.invalidate();
-        }
+    fn end_arms(&self, mut matches: impl FnMut(&ArmKey, &Arm) -> bool) {
+        wait_lock(&self.arms).unwrap().retain(|key, arm| {
+            if matches(key, arm) {
+                arm.invalidate();
+                return false;
+            }
+            true
+        });
     }
 
-    /// Ends the click whose consent box for `id` is pending. A first launch holds the stage lock
-    /// through the gate, so this waits for one already inside the gate; that launch spends the
-    /// click, and from then on the consent store refuses every later launch.
+    pub(super) fn disarm(&self, plugin: &str) {
+        self.end_arms(|(id, _), _| id == plugin);
+    }
+
+    /// Ends a pending consent box, and leaves the store to refuse later launches of used grants.
     pub(super) fn disarm_consent(&self, plugin: &str, id: &str) {
-        let mut arms = self.arms.lock().unwrap();
-        let matches = arms.get(plugin).is_some_and(|arm| {
+        wait_lock(&self.arms).unwrap().retain(|(owner, _), arm| {
+            if owner != plugin {
+                return true;
+            }
             let stage = wait_lock(&arm.stage).unwrap();
             if matches!(&*stage, Stage::Pending { consent_id: Some(current), .. } if current == id)
             {
                 arm.invalidate();
-                true
-            } else {
-                false
+                return false;
             }
+            true
         });
-        if matches {
-            arms.remove(plugin);
-        }
     }
 
     /// Ends every click (the document window closed or reloaded). Later clicks arm again.
@@ -292,12 +463,20 @@ impl Arm {
         }
     }
 
-    fn new(command: &str, nonce: String, now: Instant) -> Self {
+    fn new(
+        command: &str,
+        nonce: String,
+        expires: Instant,
+        assistant_request: Option<String>,
+    ) -> Self {
         Self {
             command: command.into(),
             nonce,
             claimed: OnceLock::new(),
-            expires: now + Duration::from_secs(60),
+            expires,
+            assistant_request,
+            consent_approved: OnceLock::new(),
+            candidate_outputs: Mutex::new(None),
             stage: Mutex::default(),
             build: OnceLock::new(),
             invalidated: watch::channel(false).0,
@@ -305,18 +484,42 @@ impl Arm {
         }
     }
 
+    pub(super) fn is_assistant(&self) -> bool {
+        self.assistant_request.is_some()
+    }
+
+    fn live(&self) -> bool {
+        !*self.invalidated.borrow() && (!self.is_assistant() || Instant::now() < self.expires)
+    }
+
+    pub(super) fn take_candidate_outputs(&self, index: usize) -> Result<CandidateOutputs, String> {
+        Submission::assert_used_locked(self, &self.stage.lock().unwrap())?;
+        let mut outputs = self.candidate_outputs.lock().unwrap();
+        let available = outputs
+            .as_ref()
+            .ok_or("No companion candidate output is available to open for this invocation.")?;
+        if !available.has_output(index) {
+            return Err("The selected companion candidate has no output to open.".into());
+        }
+        Ok(outputs.take().unwrap())
+    }
+
     /// Ends the click. Waits for a launch already inside the gate to start its process or open;
     /// no launch of this click starts after this returns.
     fn invalidate(&self) {
-        let _gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
-        self.invalidated.send_replace(true);
+        {
+            let _gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
+            self.invalidated.send_replace(true);
+        }
+        let outputs = self.candidate_outputs.lock().unwrap().take();
+        drop(outputs);
     }
 
     /// The launch boundary: runs `launch`, which only starts a process or an open, if and only if
     /// the click has not been invalidated, ordered against `invalidate` by the gate.
     fn while_live<T>(&self, launch: impl FnOnce() -> T) -> Option<T> {
         let _gate = wait_lock(&self.gate).unwrap_or_else(PoisonError::into_inner);
-        (!*self.invalidated.borrow()).then(launch)
+        self.live().then(launch)
     }
 
     pub(super) fn submit(self: &Arc<Self>, now: Instant) -> Result<Submission, String> {
@@ -325,11 +528,17 @@ impl Arm {
             Stage::Ready if now < self.expires && !*self.invalidated.borrow() => {
                 *state = Stage::Pending {
                     shown: false,
+                    confirming: false,
                     consent_id: None,
                 };
                 Ok(Submission(self.clone()))
             }
             Stage::Ready => Err(NO_ARMING.into()),
+            Stage::Pending { confirming, .. } if self.is_assistant() => Err(if confirming {
+                ASSISTANT_BUSY.into()
+            } else {
+                "This assistant handoff is already in progress. Do not retry this call.".into()
+            }),
             Stage::Pending { .. } if !*self.invalidated.borrow() => {
                 *state = Stage::Rejected;
                 self.invalidate();
@@ -362,19 +571,26 @@ impl Submission {
         if matches!(*stage, Stage::Rejected) {
             return Err(RACE.into());
         }
-        if *self.0.invalidated.borrow() || !matches!(*stage, Stage::Pending { .. }) {
+        if !self.0.live() || !matches!(*stage, Stage::Pending { .. }) {
             return Err(NO_ARMING.into());
         }
         Ok(())
     }
 
     pub(super) fn show_box(&self) -> Result<(), String> {
+        self.mark_box_shown(false)
+    }
+
+    fn mark_box_shown(&self, confirming: bool) -> Result<(), String> {
         let mut stage = self.0.stage.lock().unwrap();
         match &mut *stage {
-            Stage::Pending { shown, .. }
-                if !*self.0.invalidated.borrow() && (*shown || Instant::now() < self.0.expires) =>
-            {
+            Stage::Pending {
+                shown,
+                confirming: pending,
+                ..
+            } if self.0.live() && (*shown || Instant::now() < self.0.expires) => {
                 *shown = true;
+                *pending = confirming;
                 Ok(())
             }
             Stage::Rejected => Err(RACE.into()),
@@ -396,6 +612,26 @@ impl Submission {
         Ok(opened)
     }
 
+    pub(super) fn record_consent(&self, remembered: bool) -> Result<(), String> {
+        let stage = self.0.stage.lock().unwrap();
+        if !self.0.live() || !matches!(*stage, Stage::Pending { shown, .. } if shown || remembered)
+        {
+            return Err(NO_ARMING.into());
+        }
+        self.0
+            .consent_approved
+            .set(())
+            .map_err(|_| NO_ARMING.to_owned())
+    }
+
+    pub(super) fn retain_candidate_outputs(&self, outputs: CandidateOutputs) -> Result<(), String> {
+        self.assert_used()?;
+        // Publish before releasing the launch gate so disarm always clears retained outputs.
+        self.0
+            .while_live(|| *self.0.candidate_outputs.lock().unwrap() = Some(outputs))
+            .ok_or_else(|| NO_ARMING.into())
+    }
+
     pub(super) fn bind_build(&self, build: &ApprovedBuild) -> Result<(), String> {
         self.assert_pending()?;
         self.0
@@ -409,7 +645,12 @@ impl Submission {
         build: &ApprovedBuild,
         launch: impl FnOnce() -> T,
     ) -> Result<T, String> {
-        if self.0.build.get() != Some(&BuildChoice::from(build)) {
+        if !self
+            .0
+            .build
+            .get()
+            .is_some_and(|choice| choice.matches(build))
+        {
             return Err("The companion launch differs from the native build choice.".into());
         }
         self.launch(launch)
@@ -441,7 +682,12 @@ impl Submission {
         build: &ApprovedBuild,
         launch: impl FnOnce() -> T,
     ) -> Result<T, String> {
-        if self.0.build.get() != Some(&BuildChoice::from(build)) {
+        if !self
+            .0
+            .build
+            .get()
+            .is_some_and(|choice| choice.matches(build))
+        {
             return Err("The companion launch differs from the native build choice.".into());
         }
         // `Used` is final, so only liveness can change between this check and the launch, and
@@ -452,24 +698,27 @@ impl Submission {
 
     /// Between attempts: the click has launched and nothing has invalidated it since.
     pub(super) fn assert_used(&self) -> Result<(), String> {
-        self.assert_used_locked(&self.0.stage.lock().unwrap())
+        Self::assert_used_locked(&self.0, &self.0.stage.lock().unwrap())
     }
 
-    fn assert_used_locked(&self, stage: &Stage) -> Result<(), String> {
+    fn assert_used_locked(arm: &Arm, stage: &Stage) -> Result<(), String> {
         match stage {
-            Stage::Used if !*self.0.invalidated.borrow() => Ok(()),
+            Stage::Used if arm.live() => Ok(()),
             Stage::Rejected => Err(RACE.into()),
             _ => Err(NO_ARMING.into()),
         }
     }
 
-    // Recheck under the same lock as submit. A duplicate that arrives before this launch
-    // boundary rejects both requests. A duplicate after this boundary has no remaining allowance.
+    // Recheck under the same lock as submit. A duplicate menu submission before this boundary
+    // rejects both requests. An assistant submission keeps its own host-issued call token.
     // Liveness is checked in the gate, with the launch.
     pub(super) fn launch<T>(&self, launch: impl FnOnce() -> T) -> Result<T, String> {
         let mut stage = self.0.stage.lock().unwrap();
         match *stage {
-            Stage::Pending { shown, .. } if shown || Instant::now() < self.0.expires => {
+            Stage::Pending { shown, .. }
+                if (shown || Instant::now() < self.0.expires)
+                    && (!self.0.is_assistant() || self.0.consent_approved.get().is_some()) =>
+            {
                 let output = self.0.while_live(launch).ok_or(NO_ARMING)?;
                 *stage = Stage::Used;
                 Ok(output)
@@ -484,11 +733,28 @@ impl Submission {
     }
 }
 
+pub(super) struct Confirmation<'a>(&'a Arm);
+
+impl Drop for Confirmation<'_> {
+    fn drop(&mut self) {
+        if let Stage::Pending { confirming, .. } = &mut *self.0.stage.lock().unwrap() {
+            *confirming = false;
+        }
+    }
+}
+
 impl Drop for Submission {
     fn drop(&mut self) {
         let mut stage = self.0.stage.lock().unwrap();
         if let Stage::Pending { shown, .. } = *stage {
-            *stage = if shown { Stage::Used } else { Stage::Ready };
+            // A remembered approval consumes the click even when no box was shown. A bound
+            // build choice also belongs to this submission alone.
+            let approved = self.0.consent_approved.get().is_some() || self.0.build.get().is_some();
+            *stage = if shown || approved {
+                Stage::Used
+            } else {
+                Stage::Ready
+            };
         }
     }
 }
@@ -499,6 +765,8 @@ pub(super) struct ApprovedBuild {
     pub pipeline: String,
     pub combination: String,
     pub input: Option<Input>,
+    pub options: Candidate,
+    pub candidates: Arc<[Candidate]>,
     pub open_output: bool,
     pub warnings: Vec<String>,
     /// API 0.1.29: the inputs after `input`, in attempt order, and the declared retry condition.
@@ -538,6 +806,18 @@ struct BuildChoice {
     app_id: String,
     pipeline: String,
     combination: String,
+    options: Candidate,
+    candidates: Arc<[Candidate]>,
+}
+
+impl BuildChoice {
+    fn matches(&self, build: &ApprovedBuild) -> bool {
+        self.app_id == build.app_id
+            && self.pipeline == build.pipeline
+            && self.combination == build.combination
+            && self.options == build.options
+            && Arc::ptr_eq(&self.candidates, &build.candidates)
+    }
 }
 
 impl From<&ApprovedBuild> for BuildChoice {
@@ -546,6 +826,8 @@ impl From<&ApprovedBuild> for BuildChoice {
             app_id: build.app_id.clone(),
             pipeline: build.pipeline.clone(),
             combination: build.combination.clone(),
+            options: build.options.clone(),
+            candidates: build.candidates.clone(),
         }
     }
 }

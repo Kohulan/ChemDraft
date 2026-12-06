@@ -141,7 +141,7 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.29`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.32`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -152,6 +152,10 @@ API 0.1.24 adds reaction `arrowObjectIds`/`plusObjectIds` for shared scheme arro
 and binary CDX import/export (#316). API 0.1.25 adds optional bracketUsage, repeatCount and scoped crossingBondIds (#338 bracketed groups).
 API 0.1.28 adds [app handoff](#app-handoff), selection connection points, and handoff chemistry graphs.
 API 0.1.29 adds an optional [bounded companion retry](#bounded-companion-retry) to `runCompanion`.
+API 0.1.30 adds [companion parameters, named inputs, candidate batches, and shared-tool handoff](#0130).
+API 0.1.31 adds [installed plugin setup](#plugin-setup).
+API 0.1.32 adds [persistent companion workspaces and JSON output selection](#companion-workspaces).
+The 0.1.32 patch adds an opt-in workspace-relative `filed` path to `openCompanionOutput`.
 API 0.1.26 adds [request-bound plugin tools](#request-bound-plugin-tools), depiction, and document-change notifications.
 API 0.1.27 adds optional machine-readable [refusal fields](#refusal-reasons-and-details), `reason` and
 `details`, beside a refused call's code and message.
@@ -184,6 +188,9 @@ it declares.
 
 | API version | Additive capability | Permission |
 | --- | --- | --- |
+| 0.1.32 | Companion workspaces, JSON output selection, and an opt-in relative `filed` path | `apps.handoff` and `native.execute` |
+| 0.1.31 | Optional installed plugin setup hook | `plugin.storage` for settings, plus `apps.handoff` and `native.execute` for the app chooser |
+| 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
 | 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
 | 0.1.28 | App handoff and companion pipelines, warnings and success status; host identity; selection connection points and atom IDs; handoff chemistry graphs, graph input to `embed3d`, and connection point writes | `apps.handoff` and `native.execute` for handoff; `selection.read` and `chemistry.compute` for handoff chemistry; `document.write` for connection point writes |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
@@ -206,35 +213,45 @@ Declare `apiVersion: "^0.1.28"` and both `apps.handoff` and `native.execute`.
 Stable builds require an allowlisted plugin installed from its matching catalog repository with a
 verified checksum. ChemDraft (dev) also accepts hand-installed packages and legacy install records
 for allowlisted IDs. The native consent box explains when a hand-installed package is accepted only
-because this is a development build. Handoff plugins must run in a Worker. The capability is available
-only during their own user-started native menu command; toolbar, panel, overlay, agent, and assistant
-tool invocations do not authorize it. The native host authenticates the Worker relay for that invocation. A command
-can send one file or run one pipeline; a shown host box consumes the allowance even when cancelled.
+because this is a development build. Handoff plugins must run in a Worker. Their own user-started
+native menu commands and host-routed shared assistant tools can authorize handoff. An assistant-requested
+send or build needs native confirmation unless the user ticked **Remember this decision** for that plugin,
+app identity, and pipeline or file send. The saved approval or refusal also applies to matching menu runs.
+The user can revoke either decision under **Plugins ▸ Add or Remove Plugins ▸ App handoff consents**.
+The host authenticates the Worker relay for that invocation. One invocation can send
+one file or run one pipeline. A shown host box consumes the allowance even when cancelled.
+Using a remembered approval also consumes the allowance when no box is shown.
 
 - `context.apps.chooseApp({ purpose })` opens the native picker and returns `chosen` with an opaque
   `appId` and display name, or `cancelled`. No app path is exposed. `purpose` is at most 200 characters.
 - `status({ appId })` reports `available: true` when the chosen main app is present and unchanged.
   The optional `reason` can still describe a companion problem. The host checks companion
-  availability and identity again when running a pipeline. File send requires its own consent.
+  availability and identity again when running a pipeline. Choose the app again after an identity
+  change to get a fresh confirmation. File send requires its own consent.
 - `sendFile({ appId, fileName, extension, text, warnings? })` writes a temporary UTF-8 file and
   opens it with the app. The host sanitizes the file name; extensions are `xyz`, `cif`, `mol`, `sdf`,
   `pdb`, `smi`, `csv`, `json`, or `txt`. Text is limited to 5 MiB. Warnings appear under the
-  plugin's name in the native send confirmation. The limit is 20 lines of 300 Unicode code points
-  each, up to 24,019 UTF-8 bytes including line separators and excluding the host's heading.
+  plugin's name in the native send confirmation. With a remembered approval, a native
+  **App handoff format warnings** box asks the user to continue or cancel. The limit is 20 lines
+  of 300 Unicode code points each, up to 24,019 UTF-8 bytes including line separators and excluding
+  the host's heading.
 - `runCompanion({ appId, pipeline, combination, input?, openOutput?, warnings? })` runs the complete declared
-  pipeline. Input is one UTF-8 file of at most 1 MiB. Optional plain-text warnings are shown before
-  the build and on a possible rebuild, under the plugin's name. Warnings accept up to 20 lines of
-  300 Unicode code points each at the API boundary. The combined budget is 3,400 UTF-8 bytes for each
-  serialized snapshot, including the envelope, plugin name, choices, composition, and JSON escaping.
+  pipeline. Input is one UTF-8 file of at most 1 MiB. Optional plain-text warnings appear in the
+  build confirmation and on a possible rebuild, under the plugin's name. A remembered approval
+  keeps the combination chooser for single builds started from the menu and asks the user to
+  continue or cancel when there are warnings. Warnings accept up to 20 lines of 300 Unicode code
+  points each at the API boundary. Each serialized menu combination or rebuild snapshot has a
+  budget of 3,400 UTF-8 bytes, including the envelope, plugin name, choices, composition, and JSON
+  escaping.
   For Crystal Builder's two pcu/N16 choices and a C₆H₄X₂ input, the confirmation leaves 2,770 bytes
   for the JSON warning array and the rebuild preflight leaves 2,900 bytes. The confirmation limit
   fits 2,739 unescaped ASCII bytes in ten lines. Larger choices, names, or compositions can leave
-  less room. The host checks both snapshots before consent or execution.
+  less room. The host checks both budgets before opening the menu combination dialog.
 
-The command can correct a refused request and retry before a submission box has been shown.
+The command can correct a refused request and retry while it still has its handoff allowance.
 The host keeps the refusal visible until a later call to the same capability succeeds. A
-concurrent attempt cannot clear a refusal it started before. Cancelling a consent, send, or build
-box consumes the allowance. Await every capability call before returning a command result.
+concurrent attempt cannot clear a refusal it started before. Await every capability call before
+returning a command result.
 
 For example, inside an eligible command handler:
 
@@ -291,11 +308,11 @@ plugin success summary.
 
 Companion pipelines are declared in the manifest's `companions` array, including an ID, relative
 macOS and Windows tool paths inside the chosen app, tested versions, ordered steps with arguments and
-timeouts, and named `combinations`. The Windows tool must be an `.exe`. Start every pipeline with
-the `preflight` step and arguments `["capabilities", "--json"]`. A companion that takes an input
-file must declare a single XYZ input. The plugin supplies only a declared combination ID. Host
-placeholders provide file paths and declared combination values; they must occupy an argument or
-follow a fixed `key=` prefix. The host validates the declaration, runs all steps in order, checks
+timeouts, and named `combinations` or [parameters](#0130). The Windows tool must be an `.exe`. Start every pipeline with
+the `preflight` step and arguments `["capabilities", "--json"]`. Declare the XYZ inputs a companion
+step needs. When the pipeline declares combinations, the plugin supplies a declared combination
+ID. Host placeholders provide file paths and declared values. Each occupies a whole argument or
+follows a fixed `key=` prefix. The host validates the declaration, runs all steps in order, checks
 the app and tool, and refuses untested versions. See `PluginCompanionPipeline` in the SDK for the
 schema; each step is capped at 300 seconds and the pipeline at 600 seconds. Every launch after the
 first step, and opening the output, also needs the menu click to be still live (hosts with API
@@ -312,6 +329,124 @@ optional bounded diagnostic. Handle cancellation and failure explicitly; failure
 changed apps, launch or write failures, and companion version, timeout, exit, or output errors.
 Invalid requests and unauthorized calls can also reject. Do not treat a declined or failed operation
 as success.
+
+### Companion workspaces
+
+Declare `apiVersion: "^0.1.32"` and both handoff permissions. Use `{workspaceDir}` as a whole
+argument or after a fixed `key=` prefix. ChemDraft creates the directory on demand in its app
+data. Each plugin ID and companion pipeline ID has its own directory, which survives restarts and
+handoff cache cleanup. The companion app may write files there. Use distinct output paths for
+candidate builds so each result remains available until the user chooses one.
+
+Set `open` on the pipeline to select a file reported by a step after preflight. The named step or
+an earlier step must receive `{workspaceDir}`. The step prints one JSON object within the 1 MiB
+stdout limit. Its `jsonField` is a top-level key containing an absolute file path. The host checks
+that the file exists, resolves inside this pipeline's workspace, matches the declared `extension`
+from the handoff allowlist, and was written during that run or candidate. Paths through symlinks or
+Windows junctions are refused. ChemDraft records the file's identity, modification time, and size
+when the named step ends, and checks them again before opening. Absolute local paths are redacted
+in reports returned to the plugin.
+
+```json
+{
+  "id": "buildStructure",
+  "tool": { "macos": "Contents/MacOS/structure-cli", "windows": "structure-cli.exe" },
+  "testedVersions": ["1.0.0"],
+  "steps": [
+    { "id": "preflight", "args": ["capabilities", "--json"], "timeoutSeconds": 5 },
+    {
+      "id": "build",
+      "args": ["build", "--workspace", "{workspaceDir}", "--json"],
+      "timeoutSeconds": 120
+    }
+  ],
+  "combinations": { "default": {} },
+  "open": { "step": "build", "jsonField": "filed", "extension": "cif" }
+}
+```
+
+For a single build, pass `openOutput: true` to open the verified result. For a batch, use
+`apps.openCompanionOutput({ candidate: index })` in the same invocation. In the 0.1.32 patch, pass
+`includeFiled: true` to receive `filed` on a successful workspace open, for example
+`"Filed results/framework.cif"`. The path is relative to the workspace, uses `/` on both platforms,
+and can be shown in a saved-file message. Requests without `includeFiled` keep the original result
+shape, including for plugins using earlier SDKs. Temporary outputs have no `filed` path.
+
+On macOS, a pipeline that declares `open` passes the verified file as a startup argument on cold
+launch and sends an open-document event if the app is already running. Pipelines that omit `open`
+select their last declared temporary output and use the macOS open-document event for both launches.
+On Windows, ChemDraft passes the file path directly to the verified executable.
+`{outputFile:ext}` and `{previousOutput}` control temporary pipeline files.
+
+### 0.1.30
+
+Declare `apiVersion: "^0.1.30"`, `assistant.tools.share`, and `contributes.assistantTools` to make
+up to eight tools available to other plugins' assistant MCP sessions. Register `onAssistantToolCall`
+in your Worker to handle them. The session catalog accommodates up to 48 tools including host and
+session-local tools. Each shared tool can set `timeoutSeconds` between 1 and 600, with a default of
+120. See [Shared assistant tools](shared-assistant-tools.md) for the manifest and handler contract.
+
+Declare `apiVersion: "^0.1.30"` and both handoff permissions to use the companion additions. A pipeline can
+declare up to eight `parameters` alongside `combinations` or by themselves. Each parameter has `name`,
+`label`, `pattern`, and `maxLength`. Use a lowercase ASCII letter followed by at most 31 ASCII letters
+or digits for the name. Labels are plain text
+up to 60 characters. Patterns must start with `^` and end with `$`, be at most 200 characters,
+and compile in the host's Rust regex engine. The host matches the entire value. Values are safe
+single arguments of up to `maxLength` characters, with a maximum of 64. They start with a letter,
+digit, or underscore and may additionally contain dots, plus signs, hyphens, commas, and equals
+signs. Consecutive dots are refused. An argument can use `{param.topology}` or a fixed prefix such
+as `topology={param.topology}`. Supply one value for every declared parameter. The build and rebuild
+confirmations show each label and value.
+
+Declare `inputs: [{ name, extension }]` on one step for up to 32 named XYZ or CGD files. File names start with an ASCII
+letter and contain at most 32 ASCII letters, digits, or underscores. Names must be unique when
+compared without case and portable to Windows. Run with `inputs: { [name]: { extension, text } }` using
+the declared extension (`"xyz"` or `"cgd"`). The host writes each file as `<name>.<extension>` in a fresh directory. Refer to that directory with `{inputDir}`
+and to a declared stem with `{inputStem.<name>}`. Each file can contain up to 1 MiB of UTF-8 text,
+and all named files in one candidate can total up to 4 MiB. The host validates the XYZ files and
+groups identical formulas and atom counts in the build and rebuild confirmations. CGD topology files
+must be UTF-8 text without NUL. Single XYZ `input` with `{inputStem}`
+is also supported.
+
+Pass one to six `candidates: [{ parameters?, inputs?, input? }]` instead of the top-level parameters and inputs. The same
+`combination`, if required by the pipeline, applies to every candidate. A native confirmation lists
+every candidate in order. The host checks the companion version once, then runs the remaining
+steps independently for each candidate, continuing after individual failures. The 600-second
+limit covers the entire batch, including preflight. The done result contains a `candidates` array
+with zero-based indexes, candidate status, and completed step reports. A failed candidate includes
+its failure code and message and can include a diagnostic. Candidate step reports cover the steps after the shared preflight. Batch runs open
+no files. After the run, call `apps.openCompanionOutput({ candidate: index })` once in the same invocation
+to open a successful candidate's output in the chosen app. If the index has no output, you can
+correct it and try again within the same invocation. Batch runs are incompatible with `retry`
+and `openOutput: true`.
+
+For example, a pipeline declaring a `topology` parameter and named `node` and `edge` inputs can be
+called as follows.
+
+```ts
+const result = await context.apps!.runCompanion({
+  appId,
+  pipeline: "mofBuild",
+  candidates: ["pcu", "dia"].map(topology => ({
+    parameters: { topology },
+    inputs: {
+      node: { extension: "xyz", text: nodeXyz },
+      edge: { extension: "xyz", text: edgeXyz }
+    }
+  }))
+});
+if (result.status === "done" && "candidates" in result) {
+  const candidate = result.candidates.find(row => row.status === "done");
+  if (candidate) await context.apps?.openCompanionOutput?.({ candidate: candidate.index });
+}
+```
+
+A shared assistant tool can use this capability when ChemDraft routes the call to its owning
+plugin and that plugin declares both handoff permissions. The relay is scoped to the individual
+invocation and ends on completion, cancellation, owner unload, request end, document window closure
+or reload, or after ten minutes. The remembered app handoff decision also applies to a send or
+build from a shared assistant tool. A remembered approval skips the consent box, and any warnings
+for that request still require the user to continue or cancel.
 
 ### Bounded companion retry
 
@@ -1470,6 +1605,35 @@ options and native messaging APIs are preserved. The shim is installed in the pl
 not reinstalled by the nested worker's blob wrapper, which is why deeper nesting still fails.
 macOS and web builds retain their native behavior. Classic workers and cross-origin URLs are not
 shimmed. This grants no additional permissions or network access.
+
+### Plugin setup
+
+Declare `apiVersion: "^0.1.31"` and `setup: true` in your manifest and supply
+`onSetup?: (context: PluginSetupContext) => void | Promise<void>` in the worker registration.
+ChemDraft runs setup after installing or updating the package and retries incomplete setup on the next
+enable or app launch. In Add or Remove Plugins, users can select **Set Up <plugin name>…** to run it again.
+
+The setup context exposes the same per-plugin `storage` as commands when the manifest declares
+`plugin.storage`. It exposes only `apps.chooseApp` from the app handoff API, gated by both
+`apps.handoff` and `native.execute` and the existing app handoff install policy. Save the returned
+opaque app ID in setup and read it from storage in later commands and shared assistant tools. They
+can use that ID with the same native app-choice store and the usual operation consent. The macOS
+and Windows picker is owned by the document window. Await each chooser call within `onSetup`.
+The host ends the chooser grant when setup returns or reaches its five-minute deadline. Each chooser
+has at most four minutes. A cancelled picker, timeout, or thrown error leaves setup incomplete and
+the package installed.
+
+```ts
+runPluginWorker({
+  manifest: companionManifest, // setup: true, with plugin.storage, apps.handoff and native.execute
+  commandHandlers,
+  async onSetup({ apps, storage }) {
+    if (!apps || !storage) throw new Error("Companion setup requires the app chooser and plugin storage.");
+    const result = await apps.chooseApp({ purpose: "Choose the companion app." });
+    if (result.status === "chosen") await storage.set("companionAppId", result.app.appId);
+  }
+});
+```
 
 ## Distribute
 

@@ -1953,6 +1953,7 @@ pub fn run() {
             assistant_mcp::assistant_mcp_respond,
             assistant_mcp::assistant_mcp_status,
             app_handoff::endpoint::app_handoff_menu_invocation,
+            app_handoff::endpoint::app_handoff_assistant_invocation,
             app_handoff::endpoint::app_handoff_call,
             app_handoff::endpoint::app_handoff_consent_list,
             app_handoff::endpoint::app_handoff_consent_revoke,

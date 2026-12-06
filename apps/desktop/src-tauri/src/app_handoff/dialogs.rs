@@ -1,16 +1,27 @@
 use super::{
-    arming::Submission,
+    arming::{State, Submission},
     command_line::Pipeline,
-    wire::{self, Extension, Input, StepResult},
+    wire::{self, Candidate, Extension, Input, NamedInputExtension, StepResult},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, future::Future};
 use tauri::{Manager, WebviewWindow};
-use tauri_plugin_dialog::{
-    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
-};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+#[cfg(any(target_os = "macos", windows, test))]
+use super::command_line::Platform;
+
+#[cfg(target_os = "macos")]
+#[path = "dialogs/macos.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "dialogs/windows.rs"]
+mod native;
+#[cfg(any(windows, test))]
+#[path = "dialogs/windows_template.rs"]
+mod windows_template;
 
 pub(crate) const KIND: &str = "appHandoff";
 
@@ -53,7 +64,7 @@ pub(super) enum Snapshot<'a> {
 
 /// API 0.1.29: what the confirmation box states about a bounded retry, rendered in plain words by
 /// the dialog. `attempts` counts every build, the first included.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RetryNotice<'a> {
     pub attempts: usize,
@@ -128,18 +139,131 @@ pub(super) fn display_warnings(warnings: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn send_warning_message(
-    app_name: &str,
-    plugin_name: &str,
-    warnings: &[String],
-) -> String {
+pub(super) fn send_warning_details(plugin_name: &str, warnings: &[String]) -> String {
     let warnings = display_warnings(warnings).join("\n");
-    let mut message = format!("Send the file to {app_name}?");
-    if !warnings.is_empty() {
+    if warnings.is_empty() {
+        String::new()
+    } else {
         let plugin_name = plugin_display_name(plugin_name);
-        message.push_str(&format!("\n\nPlugin ({plugin_name}) warnings\n{warnings}"));
+        format!("Plugin ({plugin_name}) warnings\n{warnings}")
     }
-    message
+}
+
+#[derive(Serialize)]
+pub(super) struct ParameterLabel<'a> {
+    name: &'a str,
+    label: &'a str,
+    value: &'a str,
+}
+
+pub(super) fn parameter_labels<'a>(
+    pipeline: &'a Pipeline,
+    input: &'a Candidate,
+) -> Vec<ParameterLabel<'a>> {
+    pipeline
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            Some(ParameterLabel {
+                name: &parameter.name,
+                label: &parameter.label,
+                value: input.parameters.as_ref()?.get(&parameter.name)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(super) struct BuildDetails<'a> {
+    pub composition: Option<&'a Composition>,
+    pub named: &'a [NamedComposition],
+    pub topology_files: usize,
+    pub parameters: Vec<ParameterLabel<'a>>,
+}
+
+impl BuildDetails<'_> {
+    pub(super) fn add_to_snapshot(&self, mut snapshot: Value) -> Result<Value, String> {
+        if !self.parameters.is_empty() {
+            snapshot["parameters"] = wire::encode(&self.parameters)?;
+        }
+        if !self.named.is_empty() {
+            snapshot["namedCompositions"] = wire::encode(self.named)?;
+        }
+        if self.topology_files > 0 {
+            snapshot["topologyFileCount"] = wire::encode(self.topology_files)?;
+        }
+        crate::dialog_windows::validate_app_handoff_snapshot(&snapshot)?;
+        Ok(snapshot)
+    }
+}
+
+pub(super) fn candidate_details(
+    pipeline: &Pipeline,
+    combination: &str,
+    inputs: &[Candidate],
+    compositions: &[CandidateComposition],
+    warnings: &[String],
+    retry: Option<&RetryNotice<'_>>,
+    batch: bool,
+) -> String {
+    let mut text = String::new();
+    if let Some(row) = pipeline.combinations.get(combination) {
+        text.push_str(&format!("\n\nBuild combination {combination}"));
+        for (name, value) in row.iter().filter(|(name, _)| name.as_str() != "rebuildAs") {
+            text.push_str(&format!("\n{name}: {value}"));
+        }
+    }
+    for (index, (input, composition)) in inputs.iter().zip(compositions).enumerate() {
+        if batch {
+            text.push_str(&format!("\n\nCandidate {}", index + 1));
+        }
+        if let Some(composition) = &composition.single {
+            text.push_str(&format!(
+                "\nInput formula {} ({} atoms)",
+                composition.formula, composition.atom_count
+            ));
+        }
+        for group in &composition.named {
+            let files = if group.file_count == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            let atoms = if group.atom_count == 1 {
+                "atom"
+            } else {
+                "atoms"
+            };
+            text.push_str(&format!(
+                "\n{} XYZ {files}: {} ({} {atoms} each)",
+                group.file_count, group.formula, group.atom_count
+            ));
+        }
+        if composition.topology_files > 0 {
+            let files = if composition.topology_files == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            text.push_str(&format!(
+                "\n{} CGD topology {files}",
+                composition.topology_files
+            ));
+        }
+        for parameter in parameter_labels(pipeline, input) {
+            text.push_str(&format!("\n{}: {}", parameter.label, parameter.value));
+        }
+    }
+    if let Some(retry) = retry {
+        text.push_str(&format!(
+            "\n\nThis covers up to {} builds. If {} reports “{}” as a number other than {}, ChemDraft tries the next input with the same atoms and bonds. Each atom moves at most 0.1 Å from the first input.",
+            retry.attempts, retry.step, retry.label, retry.not_equal,
+        ));
+    }
+    if !warnings.is_empty() {
+        text.push_str(&format!("\n\nPlugin warnings\n{}", warnings.join("\n")));
+    }
+    text
 }
 
 pub(super) fn confirmation_snapshot(
@@ -147,7 +271,7 @@ pub(super) fn confirmation_snapshot(
     app_name: &str,
     plugin_name: &str,
     combination: &str,
-    composition: Option<&Composition>,
+    details: &BuildDetails<'_>,
     warnings: &[String],
     retry: Option<RetryNotice<'_>>,
 ) -> Result<Value, String> {
@@ -156,32 +280,60 @@ pub(super) fn confirmation_snapshot(
         app_name,
         plugin_name,
         pipeline: &pipeline.id,
-        composition,
+        composition: details.composition,
         suggested_combination: combination,
         combinations: &pipeline.combinations,
         warnings,
         retry,
-    })?;
-    crate::dialog_windows::validate_app_handoff_snapshot(&snapshot)?;
-    for (from, to) in pipeline
-        .combinations
-        .iter()
-        .filter_map(|(id, row)| row.get("rebuildAs").map(|rebuild| (id, rebuild)))
-    {
-        let mut result = wire::encode(result_snapshot(
+    })
+    .and_then(|snapshot| details.add_to_snapshot(snapshot))
+    .map_err(|_| "The companion build choices and warnings exceed the native dialog limit.")?;
+    for combination in pipeline.combinations.keys() {
+        check_rebuild_budget(
             pipeline,
             app_name,
             plugin_name,
-            from,
-            to,
-            None,
+            combination,
+            details,
             warnings,
-        ))?;
-        // Reserve room for the serialized value of any finite f64 measurement.
-        result["twist"] = Value::String("0".repeat(24));
-        crate::dialog_windows::validate_app_handoff_snapshot(&result)?;
+        )?;
     }
     Ok(snapshot)
+}
+
+pub(super) fn check_rebuild_budget(
+    pipeline: &Pipeline,
+    app_name: &str,
+    plugin_name: &str,
+    combination: &str,
+    details: &BuildDetails<'_>,
+    warnings: &[String],
+) -> Result<(), String> {
+    let Some(rebuild) = pipeline
+        .combinations
+        .get(combination)
+        .and_then(|row| row.get("rebuildAs"))
+    else {
+        return Ok(());
+    };
+    wire::encode(result_snapshot(
+        pipeline,
+        app_name,
+        plugin_name,
+        combination,
+        rebuild,
+        None,
+        warnings,
+    ))
+    .and_then(|mut result| {
+        // Reserve room for the serialized value of any finite f64 measurement.
+        result["twist"] = Value::String("0".repeat(24));
+        details.add_to_snapshot(result)
+    })
+    .map(|_| ())
+    .map_err(|_| {
+        "The companion rebuild details and warnings exceed the native dialog limit.".into()
+    })
 }
 
 pub(super) fn result_snapshot<'a>(
@@ -223,7 +375,12 @@ impl Action {
             Self::Cancel {} => true,
             Self::Confirm { combination_id } => {
                 snapshot["mode"] == "confirm"
-                    && snapshot["combinations"].get(combination_id).is_some()
+                    && (snapshot["combinations"].get(combination_id).is_some()
+                        || (combination_id.is_empty()
+                            && snapshot["suggestedCombination"] == ""
+                            && snapshot["combinations"]
+                                .as_object()
+                                .is_some_and(serde_json::Map::is_empty)))
             }
             Self::Rebuild {} => snapshot["mode"] == "result",
         }
@@ -239,17 +396,82 @@ pub(super) struct Composition {
     pub graph_digest: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NamedComposition {
+    formula: String,
+    atom_count: usize,
+    file_count: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CandidateComposition {
+    pub single: Option<Composition>,
+    named: Vec<NamedComposition>,
+    topology_files: usize,
+}
+
+impl CandidateComposition {
+    pub(super) fn details<'a>(
+        &'a self,
+        pipeline: &'a Pipeline,
+        candidate: &'a Candidate,
+    ) -> BuildDetails<'a> {
+        BuildDetails {
+            composition: self.single.as_ref(),
+            named: &self.named,
+            topology_files: self.topology_files,
+            parameters: parameter_labels(pipeline, candidate),
+        }
+    }
+}
+
+pub(super) fn candidate_composition(candidate: &Candidate) -> Result<CandidateComposition, String> {
+    let single = candidate.input.as_ref().map(composition).transpose()?;
+    let mut groups = BTreeMap::new();
+    let mut topology_files = 0;
+    for (name, input) in candidate.inputs.iter().flatten() {
+        match input.extension {
+            NamedInputExtension::Xyz => {
+                let composition = xyz_composition(&input.text)
+                    .map_err(|message| format!("Named input {name}.xyz: {message}"))?;
+                *groups
+                    .entry((composition.formula, composition.atom_count))
+                    .or_insert(0) += 1;
+            }
+            NamedInputExtension::Cgd => topology_files += 1,
+        }
+    }
+    let named = groups
+        .into_iter()
+        .map(|((formula, atom_count), file_count)| NamedComposition {
+            formula,
+            atom_count,
+            file_count,
+        })
+        .collect();
+    Ok(CandidateComposition {
+        single,
+        named,
+        topology_files,
+    })
+}
+
 pub(super) fn composition(input: &Input) -> Result<Composition, String> {
     if input.extension != Extension::Xyz {
         return Err("Build confirmation can display composition for XYZ input only.".into());
     }
+    xyz_composition(&input.text)
+}
+
+fn xyz_composition(text: &str) -> Result<Composition, String> {
     let malformed = "The companion XYZ has an invalid atom count, atom record, or bond record.";
-    let mut lines = input.text.lines();
+    let mut lines = text.lines();
     let atom_count: usize = lines
         .next()
         .and_then(|line| line.trim().parse().ok())
         .ok_or(malformed)?;
-    if atom_count == 0 || atom_count > input.text.len() / 7 || lines.next().is_none() {
+    if atom_count == 0 || atom_count > text.len() / 7 || lines.next().is_none() {
         return Err(malformed.into());
     }
     let mut counts = BTreeMap::new();
@@ -379,108 +601,251 @@ pub(super) fn rebuild_requested(action: Result<Action, String>) -> bool {
     }
 }
 
+pub(super) struct NativePrompt {
+    pub title: String,
+    pub message: String,
+    pub details: String,
+    pub allow: &'static str,
+    pub remember: bool,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+const REMEMBER_LABEL: &str = "Remember this decision";
+const REMEMBER_DETAILS: &str = "Remember this decision also applies when the assistant asks. Undo it in Plugins > Add or Remove Plugins > App handoff consents.";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct NativeAnswer {
+    pub allowed: bool,
+    pub remember: bool,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn parse_native_answer(
+    platform: Platform,
+    response: isize,
+    checkbox: Option<isize>,
+) -> NativeAnswer {
+    let (allow, cancel) = match platform {
+        Platform::Mac => (1000, 1001), // NSAlertFirstButtonReturn, NSAlertSecondButtonReturn
+        Platform::Windows => (1, 2),   // IDOK, IDCANCEL
+    };
+    NativeAnswer {
+        allowed: response == allow,
+        // NSControlStateValueOn and BST_CHECKED are both 1. Only a button answer can persist.
+        remember: (response == allow || response == cancel) && checkbox == Some(1),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_confirmation_parses_buttons_and_checkbox_on_both_platforms() {
+    for (platform, allow, cancel) in [(Platform::Mac, 1000, 1001), (Platform::Windows, 1, 2)] {
+        for (response, allowed) in [(allow, true), (cancel, false)] {
+            for (checkbox, remember) in [
+                (None, false), // The warnings-only prompt has no checkbox.
+                (Some(0), false),
+                (Some(1), true),
+                (Some(-1), false),
+                (Some(2), false),
+            ] {
+                assert_eq!(
+                    parse_native_answer(platform, response, checkbox),
+                    NativeAnswer { allowed, remember }
+                );
+            }
+        }
+        assert_eq!(
+            parse_native_answer(platform, 0, Some(1)),
+            NativeAnswer::default()
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BuildOutput {
+    Automatic,
+    Candidate,
+    WorkspaceCandidate,
+    Workspace,
+    None,
+}
+
+impl BuildOutput {
+    pub(super) fn for_request(pipeline: &Pipeline, batch: bool, open_output: bool) -> Self {
+        // A batch keeps its outputs until the plugin requests one. `open` selects the
+        // workspace file to return and does not itself trigger a launch.
+        match (batch, pipeline.open.is_some(), open_output) {
+            (true, true, _) => Self::WorkspaceCandidate,
+            (true, false, _) => Self::Candidate,
+            (false, _, true) => Self::Automatic,
+            (false, true, false) => Self::Workspace,
+            (false, false, false) => Self::None,
+        }
+    }
+}
+
+impl NativePrompt {
+    pub(super) fn send(app_name: &str, plugin_name: &str, warnings: &[String]) -> Self {
+        Self {
+            title: format!("Send to {}?", display_text(app_name, 54)),
+            message: format!(
+                "{} wants to send a temporary file to {}.",
+                plugin_display_name(plugin_name),
+                display_text(app_name, 54),
+            ),
+            details: send_warning_details(plugin_name, warnings),
+            allow: "Send",
+            remember: true,
+        }
+    }
+
+    fn for_decision(
+        self,
+        remembered: bool,
+        plugin_name: &str,
+        warnings: &[String],
+    ) -> Option<Self> {
+        if !remembered {
+            return Some(self);
+        }
+        let details = send_warning_details(plugin_name, warnings);
+        (!details.is_empty()).then(|| Self {
+            title: "App handoff format warnings".into(),
+            message: "Review the warnings before continuing this handoff.".into(),
+            details,
+            allow: "Continue",
+            remember: false,
+        })
+    }
+
+    pub(super) fn build(
+        app_name: &str,
+        app_path: &std::path::Path,
+        plugin_name: &str,
+        candidates: usize,
+        output: BuildOutput,
+        details: String,
+    ) -> Self {
+        let name = display_text(app_name, 40);
+        let plugin_name = display_text(plugin_name, 40);
+        // Keep the summary bounded even for a deeply nested install. Show the full path in Details.
+        let path = app_path.to_string_lossy();
+        let path_chars = path.chars().count();
+        let path = if path_chars <= 60
+            && path_chars + name.chars().count() + plugin_name.chars().count() <= 110
+        {
+            format!(" ({})", display_text(&path, 60))
+        } else {
+            String::new()
+        };
+        let noun = if candidates == 1 {
+            "candidate"
+        } else {
+            "candidates"
+        };
+        let after_build = match output {
+            BuildOutput::Automatic => {
+                format!(" The result opens in {name} when the build finishes.")
+            }
+            BuildOutput::Candidate => {
+                " The plugin can choose a result to open after the build.".into()
+            }
+            BuildOutput::WorkspaceCandidate => {
+                format!(" The plugin can open a result from ChemDraft's {plugin_name} workspace folder after the build.")
+            }
+            BuildOutput::Workspace => {
+                format!(" The result is saved in ChemDraft's {plugin_name} workspace folder.")
+            }
+            BuildOutput::None => String::new(),
+        };
+        Self {
+            title: format!("Build in {name}?"),
+            message: format!(
+                "{plugin_name} wants to use {name}{path} to build {candidates} {noun} from the supplied inputs.{after_build}"
+            ),
+            details,
+            allow: "Build",
+            remember: true,
+        }
+    }
+
+    pub(super) fn add_disclosure(
+        &mut self,
+        app_path: &std::path::Path,
+        plugin_id: &str,
+        operation: &str,
+        developer_note: &str,
+    ) {
+        let extra = self.details.trim_start_matches('\n');
+        let separator = if extra.is_empty() { "" } else { "\n\n" };
+        self.details = format!(
+            "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{separator}{extra}\n\n{REMEMBER_DETAILS}",
+            display_text(&app_path.to_string_lossy(), usize::MAX),
+        );
+    }
+}
+
+pub(super) async fn review<F: Future<Output = Result<NativeAnswer, String>>>(
+    remembered: bool,
+    plugin_name: &str,
+    warnings: &[String],
+    prepare: impl Future<Output = Result<Option<NativePrompt>, String>>,
+    show: impl FnOnce(NativePrompt) -> F,
+) -> Result<NativeAnswer, String> {
+    let Some(prompt) = prepare.await? else {
+        return Ok(NativeAnswer::default());
+    };
+    if let Some(prompt) = prompt.for_decision(remembered, plugin_name, warnings) {
+        show(prompt).await
+    } else {
+        Ok(NativeAnswer {
+            allowed: true,
+            remember: false,
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+type Answer = tokio::sync::oneshot::Sender<Result<NativeAnswer, String>>;
+
 pub(super) async fn native_choice(
     window: &WebviewWindow,
+    arms: &State,
+    plugin: &str,
     submission: &Submission,
-    title: &'static str,
-    message: String,
-    allow: &'static str,
-) -> Result<bool, String> {
-    submission.show_box()?;
-    let mut invalidated = submission.invalidated();
-    let (tx, mut rx) = tokio::sync::oneshot::channel();
-    if *invalidated.borrow() {
-        return submission.assert_pending().map(|()| false);
-    }
-    window
-        .dialog()
-        .message(message)
-        .parent(window)
-        .title(title)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            allow.into(),
-            "Cancel".into(),
-        ))
-        .show_with_result(move |result| {
-            let _ = tx.send(result);
-        });
-    tokio::select! {
-        biased;
-        _ = invalidated.changed() => {
-            for _ in 0..20 {
-                dismiss(window, title);
-                if tokio::time::timeout(Duration::from_millis(10), &mut rx).await.is_ok() { break; }
+    prompt: NativePrompt,
+) -> Result<NativeAnswer, String> {
+    let _confirmation = arms.begin_confirmation(plugin, submission)?;
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut invalidated = submission.invalidated();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dismiss = native::show(window, prompt, invalidated.clone(), tx)?;
+        tokio::select! {
+            biased;
+            _ = invalidated.wait_for(|ended| *ended) => {
+                dismiss();
+                submission.assert_pending().map(|()| NativeAnswer::default())
             }
-            submission.assert_pending().map(|()| false)
-        }
-        result = &mut rx => {
-            submission.assert_pending()?;
-            Ok(matches!(result, Ok(MessageDialogResult::Custom(label)) if label == allow))
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn dismiss(window: &WebviewWindow, _title: &'static str) {
-    let owner = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        if let Ok(raw) = owner.ns_window() {
-            // RFD presents the handoff alert as a sheet on this owner.
-            let owner = unsafe { &*raw.cast::<objc2_app_kit::NSWindow>() };
-            if let Some(sheet) = owner.attachedSheet() {
-                owner.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseCancel);
+            result = rx => {
+                submission.assert_pending()?;
+                result.map_err(|_| "The confirmation closed unexpectedly.".to_string())?
             }
         }
-    });
-}
-
-#[cfg(windows)]
-fn dismiss(window: &WebviewWindow, title: &'static str) {
-    use windows_sys::core::BOOL;
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM},
-        UI::WindowsAndMessaging::{
-            EnumWindows, GetWindow, GetWindowTextW, PostMessageW, GW_OWNER, WM_CLOSE,
-        },
-    };
-    struct Search<'a> {
-        parent: HWND,
-        title: &'a [u16],
     }
-    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> BOOL {
-        // EnumWindows calls synchronously while the search reference is still live.
-        let search = unsafe { &*(data as *const Search<'_>) };
-        let mut text = [0u16; 128];
-        if unsafe { GetWindow(hwnd, GW_OWNER) } == search.parent {
-            let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
-            if usize::try_from(len)
-                .ok()
-                .and_then(|length| text.get(..length))
-                == Some(search.title)
-            {
-                unsafe {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                }
-                return 0;
-            }
-        }
-        1
-    }
-    if let Ok(parent) = window.hwnd() {
-        let title: Vec<u16> = title.encode_utf16().collect();
-        let search = Search {
-            parent: parent.0.cast(),
-            title: &title,
-        };
-        unsafe {
-            EnumWindows(Some(find), (&search as *const Search<'_>) as LPARAM);
-        }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (
+            window,
+            prompt.title,
+            prompt.message,
+            prompt.details,
+            prompt.allow,
+            prompt.remember,
+        );
+        Err("App handoff confirmation is available on macOS and Windows.".into())
     }
 }
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn dismiss(_window: &WebviewWindow, _title: &'static str) {}
 
 pub(super) fn explain_location(
     window: &WebviewWindow,

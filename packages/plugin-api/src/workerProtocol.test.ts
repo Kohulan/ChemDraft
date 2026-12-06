@@ -3,9 +3,10 @@
  * handshake check, plus the worker-side runtime's message handling in isolation (announcement,
  * capability request/response correlation, permission-gated context shape, panel-close forwarding).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
-import { AssistantCapabilityPermissions, PluginApiVersion, PluginRequestLimits, parsePluginManifest, type PluginManifest } from "./index";
+import { AssistantCapabilityPermissions, PluginApiVersion, PluginRequestLimits, parsePluginManifest, type PluginManifest,
+  type PluginAppsAPI, type PluginSetupContext, type PluginStorage, type PluginWorkerRegistration } from "./index";
 import {
   PLUGIN_WORKER_CAPABILITY_METHODS,
   PLUGIN_WORKER_PROTOCOL_VERSION,
@@ -82,6 +83,63 @@ function manifest(permissions: PluginManifest["permissions"]): PluginManifest {
   });
 }
 
+describe("plugin setup", () => {
+  it("adds an optional worker hook with only the storage and chooser types", () => {
+    expectTypeOf<PluginWorkerRegistration["onSetup"]>().toEqualTypeOf<
+      ((context: PluginSetupContext) => void | Promise<void>) | undefined
+    >();
+    expectTypeOf<PluginSetupContext>().toEqualTypeOf<{
+      storage?: PluginStorage;
+      apps?: Pick<PluginAppsAPI, "chooseApp">;
+    }>();
+    expect(manifest([]).setup).toBeUndefined();
+    expect(parsePluginManifest({ ...manifest([]), setup: true }).setup).toBe(true);
+  });
+
+  it("round-trips the chooser and storage with the setup invocation id", async () => {
+    const endpoint = new ControlledEndpoint();
+    const onSetup = vi.fn<NonNullable<PluginWorkerRegistration["onSetup"]>>(async context => {
+      expect(Object.keys(context).sort()).toEqual(["apps", "storage"]);
+      expect(Object.keys(context.apps!)).toEqual(["chooseApp"]);
+      const reply = await context.apps!.chooseApp({ purpose: "Choose companion" });
+      if (reply.status === "chosen") await context.storage!.set("companion", reply.app.appId);
+    });
+    runPluginWorker({
+      manifest: { ...manifest(["apps.handoff", "native.execute", "plugin.storage", "document.read"]), setup: true },
+      commandHandlers: {}, onSetup
+    }, endpoint);
+    expect(endpoint.sent[0]).toMatchObject({ kind: "ready", hasSetupHandler: true });
+    expect(onSetup).not.toHaveBeenCalled();
+    endpoint.deliver({ kind: "invokeSetup", commandRequestId: 14 });
+    expect(endpoint.sent[1]).toMatchObject({ kind: "capabilityRequest", commandRequestId: 14, requestId: 1,
+      namespace: "apps", method: "chooseApp", args: [{ purpose: "Choose companion" }] });
+    endpoint.deliver({ kind: "capabilityResult", requestId: 1, ok: true,
+      value: { status: "chosen", app: { appId: "opaque", displayName: "Companion" } } });
+    await flush();
+    expect(endpoint.sent[2]).toMatchObject({ kind: "capabilityRequest", commandRequestId: 14, requestId: 2,
+      namespace: "storage", method: "set", args: ["companion", "opaque"] });
+    endpoint.deliver({ kind: "capabilityResult", requestId: 2, ok: true, value: undefined });
+    await flush();
+    expect(endpoint.sent[3]).toMatchObject({ kind: "commandSettled", commandRequestId: 14, ok: true });
+  });
+
+  it("omits the chooser without its permission and forwards thrown hooks", async () => {
+    const endpoint = new ControlledEndpoint();
+    runPluginWorker({
+      manifest: { ...manifest(["native.execute", "document.read"]), setup: true },
+      commandHandlers: {},
+      onSetup(context) {
+        expect(context).toEqual({});
+        throw new Error("Setup failed");
+      }
+    }, endpoint);
+    endpoint.deliver({ kind: "invokeSetup", commandRequestId: 1 });
+    await flush();
+    expect(endpoint.sent[1]).toMatchObject({ kind: "commandSettled", commandRequestId: 1, ok: false,
+      error: { message: "Setup failed" } });
+  });
+});
+
 describe("supportsPluginTableInsertion", () => {
   it.each([
     ["^0.1.17", false], ["^0.1.18", true], ["^0.1.19", true], ["^0.1.20", true], ["^0.2.0", true], ["0.1.18", true],
@@ -150,7 +208,7 @@ describe("isPluginApiVersionCompatible", () => {
     expect(isPluginApiVersionCompatible("^0.1.14", "0.1.13")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.15", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.15", "0.1.14")).toBe(false);
-    expect(PluginApiVersion).toBe("0.1.29");
+    expect(PluginApiVersion).toBe("0.1.32");
     expect(isPluginApiVersionCompatible("^0.1.23", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.24", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.24", "0.1.23")).toBe(false);
@@ -161,6 +219,8 @@ describe("isPluginApiVersionCompatible", () => {
     expect(isPluginApiVersionCompatible("^0.1.28", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.29", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.29", "0.1.28")).toBe(false);
+    expect(isPluginApiVersionCompatible("^0.1.30", PluginApiVersion)).toBe(true);
+    expect(isPluginApiVersionCompatible("^0.1.30", "0.1.29")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.28", "0.1.27")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.23", "0.1.22")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.16", PluginApiVersion)).toBe(true);
@@ -245,7 +305,7 @@ describe("runPluginWorker", () => {
       }, endpoint);
       endpoint.deliver({ kind: "invokeCommand", commandRequestId: 1, commandId });
       await flush();
-      const methods = ["chooseApp", "status", "sendFile", "runCompanion"];
+      const methods = ["chooseApp", "status", "sendFile", "runCompanion", "openCompanionOutput"];
       expect(PLUGIN_WORKER_CAPABILITY_METHODS.apps).toEqual(methods);
       expect(endpoint.sent.at(-1)).toMatchObject({ kind: "commandSettled", ok: true, value: allowed ? methods : null });
     }

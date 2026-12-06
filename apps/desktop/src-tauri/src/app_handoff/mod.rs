@@ -8,8 +8,17 @@ mod identity;
 mod picker;
 mod retry;
 mod runner;
+mod setup;
 mod temp_files;
 mod wire;
+mod workspace;
+
+#[cfg(target_os = "macos")]
+#[path = "dialogs/foreground_macos.rs"]
+mod dialog_foreground;
+#[cfg(windows)]
+#[path = "dialogs/foreground_windows.rs"]
+mod dialog_foreground;
 
 #[cfg(test)]
 mod tests;

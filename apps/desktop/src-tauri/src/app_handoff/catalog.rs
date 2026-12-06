@@ -40,17 +40,27 @@ pub(super) struct Manifest {
     pub name: String,
     permissions: Vec<String>,
     #[serde(default)]
+    setup: bool,
+    #[serde(default)]
     contributes: Contributions,
     #[serde(default)]
     companions: Vec<Pipeline>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Contributions {
     #[serde(default)]
     commands: Vec<Command>,
     #[serde(default)]
     menus: Vec<Menu>,
+    #[serde(default)]
+    assistant_tools: Vec<AssistantTool>,
+}
+
+#[derive(Deserialize)]
+struct AssistantTool {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +89,15 @@ impl Plugin {
         load(&base, id, is_development_build(&app.config().identifier))
     }
 
+    pub(super) fn require_setup(&self, version: &str) -> Result<(), String> {
+        if !self.manifest.setup || self.manifest.version != version {
+            return Err(
+                "This installed plugin version does not match the declared setup hook.".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn consent_note(&self) -> &'static str {
         if self.developer_sideload {
             "\n\nThis hand-installed package is accepted only because this is a ChemDraft development build."
@@ -101,6 +120,21 @@ impl Plugin {
                 .menus
                 .iter()
                 .any(|menu| menu.command_id == id)
+    }
+
+    pub(super) fn declares_shared_assistant_tool(&self, name: &str) -> bool {
+        self.manifest
+            .permissions
+            .iter()
+            .any(|permission| permission == "assistant.tools.share")
+            && self
+                .manifest
+                .contributes
+                .assistant_tools
+                .iter()
+                .filter(|tool| tool.name == name)
+                .count()
+                == 1
     }
 
     pub(super) fn pipeline(&self, id: &str) -> Result<Pipeline, String> {

@@ -78,9 +78,9 @@ const descriptors: readonly BundledPluginDescriptor[] = [
   }
 ];
 
-it("lists native app handoff consent separately and keeps revoked rows visible", async () => {
+it.each([["allowed", "Allowed"], ["refused", "Refused"]] as const)("lists a remembered %s decision and keeps it visible after revocation", async (decision, label) => {
   const entry = installedEntry();
-  let status: AppHandoffConsent["status"] = "allowed";
+  let status: AppHandoffConsent["status"] = decision;
   const appPath = "/Applications/Crystal Builder.app";
   const row = {
     pluginId: entry.record.id, consentId: "consent-1", appName: "Crystal Builder", appPath,
@@ -105,8 +105,8 @@ it("lists native app handoff consent separately and keeps revoked rows visible",
   expect(section.querySelector("h3")?.textContent).toBe("App handoff consents");
   expect(section.textContent).toContain(entry.record.name);
   expect(section.textContent).toContain(appPath);
-  expect(section.textContent).toContain("Pipeline mofBuild · Allowed");
-  expect(section.textContent).toContain("File handoff · Allowed");
+  expect(section.textContent).toContain(`Pipeline mofBuild · ${label} for menu and assistant runs`);
+  expect(section.textContent).toContain("File handoff · Allowed for menu and assistant runs");
   expect(section.textContent).toContain("Pipeline mofBuild · Inactive");
   expect(button.getAttribute("aria-label")).toContain("(Pipeline mofBuild)");
   button.focus();

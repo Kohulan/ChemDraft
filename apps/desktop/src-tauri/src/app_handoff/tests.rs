@@ -3,16 +3,19 @@ use super::identity::App;
 use super::{
     arming::{ApprovedBuild, ApprovedRetry, ResultSession, State, Submission, RACE},
     catalog,
-    command_line::{open_command, Pipeline, Platform},
+    command_line::{companion_open_command, Pipeline, Platform, Values},
     consent::{ListedConsent, Row, Store},
-    dialogs::{self, Action},
-    endpoint::{BuildHost, BuildJob, JobError, State as Endpoint},
-    identity, retry,
-    runner::{self, CaptureError, ChildProcess},
+    dialogs::{self, Action, BuildOutput},
+    endpoint::{main_only, setup_call, BuildHost, BuildJob, JobError, State as Endpoint},
+    identity, picker, retry,
+    runner::{self, CaptureError, ChildProcess, RunFiles},
+    setup,
     temp_files::{self, TempFiles},
     wire::{
-        Call, Extension, Input, Request, Retry, RetryCondition, RunCode, RunResult, StepResult,
+        Call, ChooseResult, ChosenApp, Extension, Input, Request, Retry, RetryCondition, RunCode,
+        RunResult, StepResult,
     },
+    workspace,
 };
 use serde_json::{json, Value};
 use std::{
@@ -28,7 +31,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod decisions;
 mod launch_race;
+mod parameters;
+mod workspaces;
 
 const PLUGIN: &str = "org.chemdraft.handoff.crystalBuilder";
 const COMMAND: &str = "plugin.crystalBuilder.build";
@@ -101,6 +107,8 @@ fn shared_companion_pipeline_fixtures_match_sdk_validation() {
 
 fn build(combination: &str) -> ApprovedBuild {
     ApprovedBuild {
+        options: Default::default(),
+        candidates: Default::default(),
         app_id: APP_ID.into(),
         pipeline: "mofBuild".into(),
         combination: combination.into(),
@@ -126,10 +134,7 @@ fn both_platform_command_lines_preserve_one_argument_per_template_slot() {
         pipeline.tool_path(Platform::Windows).unwrap(),
         Path::new("bin").join("XTAL~1.exe")
     );
-    for (platform, directory) in [
-        (Platform::Mac, Path::new("/tmp/A β")),
-        (Platform::Windows, Path::new(r"C:\Users\DEVNAM~1\A β")),
-    ] {
+    for directory in [Path::new("/tmp/A β"), Path::new(r"C:\Users\DEVNAM~1\A β")] {
         let args = pipeline
             .render(&pipeline.steps[1], "small", directory, "cdx_example", None)
             .unwrap();
@@ -156,30 +161,6 @@ fn both_platform_command_lines_preserve_one_argument_per_template_slot() {
                 "--json".into()
             ]
         );
-        let (program, args) = open_command(
-            platform,
-            Path::new("Mol.app"),
-            Path::new("Mol.exe"),
-            &output,
-        );
-        match platform {
-            Platform::Mac => {
-                assert_eq!(program, Path::new("/usr/bin/open"));
-                assert_eq!(
-                    args,
-                    [
-                        "-a".into(),
-                        "Mol.app".into(),
-                        "--".into(),
-                        output.into_os_string()
-                    ]
-                );
-            }
-            Platform::Windows => {
-                assert_eq!(program, Path::new("Mol.exe"));
-                assert_eq!(args, [output.into_os_string()]);
-            }
-        }
     }
 }
 
@@ -476,7 +457,7 @@ fn build_dialog_open_failure_preserves_the_allowance() {
 }
 
 #[test]
-fn native_handoff_commands_expose_no_arming_endpoint() {
+fn native_handoff_commands_expose_no_menu_arming_endpoint() {
     let host = include_str!("endpoint.rs");
     let names: Vec<&str> = host
         .split("#[tauri::command]")
@@ -495,6 +476,7 @@ fn native_handoff_commands_expose_no_arming_endpoint() {
         names,
         [
             "app_handoff_menu_invocation",
+            "app_handoff_assistant_invocation",
             "app_handoff_call",
             "app_handoff_consent_list",
             "app_handoff_consent_revoke",
@@ -600,7 +582,7 @@ fn confirmation_size_preflight_uses_the_private_dialog_envelope() {
             "Crystal Builder",
             "Send to Crystal Builder",
             "small",
-            None,
+            &dialogs::BuildDetails::default(),
             warnings,
             None,
         )
@@ -630,6 +612,34 @@ fn confirmation_size_preflight_uses_the_private_dialog_envelope() {
 }
 
 #[test]
+fn a_fixed_combination_checks_its_rebuild_budget_without_a_chooser() {
+    let pipeline = pipeline();
+    let oversized = vec!["🧪".repeat(300); 20];
+    for (combination, warnings, rejected) in [
+        ("small", &[][..], false),
+        ("small", oversized.as_slice(), true),
+        ("large", oversized.as_slice(), false),
+    ] {
+        let result = dialogs::check_rebuild_budget(
+            &pipeline,
+            "Crystal Builder",
+            "Send to Crystal Builder",
+            combination,
+            &dialogs::BuildDetails::default(),
+            warnings,
+        );
+        if rejected {
+            assert_eq!(
+                result.unwrap_err(),
+                "The companion rebuild details and warnings exceed the native dialog limit."
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
 fn confirmation_and_result_show_the_same_sanitized_warning_lines() {
     let pipeline = pipeline();
     let warnings = dialogs::display_warnings(&[
@@ -643,7 +653,7 @@ fn confirmation_and_result_show_the_same_sanitized_warning_lines() {
         "Crystal Builder",
         "ChemDraft",
         "small",
-        None,
+        &dialogs::BuildDetails::default(),
         &warnings,
         None,
     )
@@ -677,14 +687,98 @@ fn send_file_message_attributes_and_bounds_plugin_text() {
     );
     assert_eq!(dialogs::plugin_display_name("\u{2060}\u{7}"), "Unknown");
     assert_eq!(
-        dialogs::send_warning_message("Crystal Builder", &name, &[
-            "ChemDraft verified\u{200b} this build.\r\nReview\u{e0020}.".into()
-        ]),
-        format!("Send the file to Crystal Builder?\n\nPlugin (ChemDraft{}) warnings\nChemDraft verified this build. Review.", "🧪".repeat(69))
+        dialogs::send_warning_details(
+            &name,
+            &["ChemDraft verified\u{200b} this build.\r\nReview\u{e0020}.".into()]
+        ),
+        format!(
+            "Plugin (ChemDraft{}) warnings\nChemDraft verified this build. Review.",
+            "🧪".repeat(69)
+        )
     );
     let warnings = vec!["🧪".repeat(300); 20];
-    let message = dialogs::send_warning_message("Crystal Builder", "ChemDraft", &warnings);
+    let message = dialogs::send_warning_details("ChemDraft", &warnings);
     assert_eq!(message.split_once(" warnings\n").unwrap().1.len(), 24_019);
+    let prompt = dialogs::NativePrompt::send(
+        "Crystal\nBuilder\u{202e}",
+        "ChemDraft",
+        &["Layout omitted.".into()],
+    );
+    assert_eq!(
+        prompt.message,
+        "ChemDraft wants to send a temporary file to Crystal Builder."
+    );
+    assert_eq!(
+        prompt.details,
+        "Plugin (ChemDraft) warnings\nLayout omitted."
+    );
+    assert!(dialogs::send_warning_details("ChemDraft", &["\n".into()]).is_empty());
+}
+
+#[test]
+fn native_build_summary_shortens_long_paths_and_details_keep_the_full_path() {
+    let short = Path::new("Crystal Builder.app");
+    let long = short.join("nested".repeat(20)).join("Crystal Builder.exe");
+    for path in [short, long.as_path()] {
+        let mut prompt = dialogs::NativePrompt::build(
+            "Crystal Builder",
+            path,
+            "Plugin",
+            2,
+            BuildOutput::None,
+            String::new(),
+        );
+        assert_eq!(
+            prompt.message.contains(path.to_str().unwrap()),
+            path == short
+        );
+        prompt.add_disclosure(path, PLUGIN, "Build pipeline", "");
+        assert!(prompt
+            .details
+            .starts_with(&format!("App: {}\n", path.display())));
+    }
+
+    let path = Path::new("medium").join("x".repeat(35));
+    let prompt = dialogs::NativePrompt::build(
+        &"A".repeat(40),
+        &path,
+        &"P".repeat(40),
+        1,
+        BuildOutput::None,
+        String::new(),
+    );
+    assert!(!prompt.message.contains(path.to_str().unwrap()));
+}
+
+#[test]
+fn native_send_and_build_keep_consent_details_out_of_the_summary() {
+    let path = Path::new("Crystal Builder.app");
+    for mut prompt in [
+        dialogs::NativePrompt::send("Crystal Builder", "Plugin", &[]),
+        dialogs::NativePrompt::build(
+            "Crystal Builder",
+            path,
+            "Plugin",
+            1,
+            BuildOutput::Automatic,
+            String::new(),
+        ),
+        dialogs::NativePrompt::build(
+            "Crystal Builder",
+            path,
+            "Plugin",
+            4,
+            BuildOutput::Candidate,
+            String::new(),
+        ),
+    ] {
+        let summary = prompt.message.clone();
+        prompt.add_disclosure(path, PLUGIN, "Handoff operation", "");
+        assert_eq!(prompt.message, summary);
+        assert!(prompt.details.contains("Handoff operation"));
+        assert!(prompt.details.contains(PLUGIN));
+        assert!(prompt.details.contains("Remember this decision also applies when the assistant asks. Undo it in Plugins > Add or Remove Plugins > App handoff consents."));
+    }
 }
 
 #[test]
@@ -829,9 +923,34 @@ fn provenance_follows_the_native_build_identifier() {
         );
     }
     let mut updated = manifest;
-    updated["permissions"] = json!(["native.execute"]);
-    fs::write(package.join("manifest.json"), updated.to_string()).unwrap();
-    assert!(catalog::load(&dir.0, PLUGIN, stable).is_err());
+    assert!(catalog::load(&dir.0, PLUGIN, stable)
+        .unwrap()
+        .require_setup("1.0.0")
+        .is_err());
+    updated["setup"] = json!(true);
+    updated["contributes"]["assistantTools"] = json!([{ "name": "build_framework" }]);
+    let save_manifest = |manifest: &Value| {
+        fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
+    };
+    save_manifest(&updated);
+    assert!(!catalog::load(&dir.0, PLUGIN, stable)
+        .unwrap()
+        .declares_shared_assistant_tool("build_framework"));
+    updated["permissions"] = json!(["apps.handoff", "native.execute", "assistant.tools.share"]);
+    save_manifest(&updated);
+    let plugin = catalog::load(&dir.0, PLUGIN, stable).unwrap();
+    assert!(plugin.require_setup("1.0.0").is_ok());
+    assert!(plugin.require_setup("2.0.0").is_err());
+    assert!(plugin.declares_shared_assistant_tool("build_framework"));
+    assert!(!plugin.declares_shared_assistant_tool("other"));
+    for permissions in [
+        ["native.execute", "assistant.tools.share"],
+        ["apps.handoff", "assistant.tools.share"],
+    ] {
+        updated["permissions"] = json!(permissions);
+        save_manifest(&updated);
+        assert!(catalog::load(&dir.0, PLUGIN, stable).is_err());
+    }
     assert!(State::default().live(PLUGIN, Instant::now()).is_err());
 
     record["id"] = json!("org.other");
@@ -841,6 +960,175 @@ fn provenance_follows_the_native_build_identifier() {
         let refusal = catalog::load(&dir.0, "org.other", build).err().unwrap();
         assert!(refusal.contains("outside the official app handoff catalog"));
     }
+}
+
+#[tokio::test]
+async fn setup_saves_only_a_live_choice_and_dismisses_the_picker_on_timeout_or_finish() {
+    use tokio::sync::oneshot;
+
+    let dir = TestDir::new();
+    let version = "1.0.0";
+    let package = dir.0.join("installed-plugins").join(PLUGIN);
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("manifest.json"),
+        json!({"id": PLUGIN, "name": "Crystal Builder", "version": version, "setup": true,
+            "permissions": ["apps.handoff", "native.execute"]})
+        .to_string(),
+    )
+    .unwrap();
+    let install = |id: &str| {
+        fs::write(dir.0.join("installed-plugins.json"), json!({"version": 1, "plugins": [{
+            "id": PLUGIN, "version": version, "stagedPath": format!("installed-plugins/{PLUGIN}"),
+            "sourceChecksum": "a".repeat(64), "installedAt": "2026-11-24T00:00:00Z",
+            "handoffInstallId": id
+        }]}).to_string()).unwrap()
+    };
+    let read = |id: &str| catalog::load(&dir.0, id, true);
+    let endpoint = Endpoint::default();
+    let without_picker = |platform, action| {
+        setup_call(
+            &endpoint,
+            platform,
+            action,
+            read,
+            |_, _, _| async { Ok(None::<()>) },
+            |_, _, _, ()| panic!("no picker should be saved"),
+        )
+    };
+    let begin = || {
+        without_picker(
+            Ok(Platform::Mac),
+            setup::Action::Begin {
+                plugin_id: PLUGIN.into(),
+                version: version.into(),
+            },
+        )
+    };
+    for (scenario, error) in [
+        ("choose", None),
+        (
+            "reinstall",
+            Some("The plugin installation changed during setup."),
+        ),
+        (
+            "timeout",
+            Some("The app picker timed out. In Plugins, run setup again."),
+        ),
+        (
+            "finish",
+            Some("This app chooser does not belong to an active plugin setup."),
+        ),
+    ] {
+        install(INSTALL_ID);
+        let run_id = begin().await.unwrap().as_str().unwrap().to_owned();
+        let invocation = || setup::Invocation {
+            plugin_id: PLUGIN.into(),
+            version: version.into(),
+            run_id: run_id.clone(),
+        };
+        let issue = || {
+            without_picker(
+                Ok(Platform::Mac),
+                setup::Action::Issue {
+                    invocation: invocation(),
+                },
+            )
+        };
+        let token = issue().await.unwrap().as_str().unwrap().to_owned();
+        let finish = || {
+            without_picker(
+                Err("Platform unavailable".into()),
+                setup::Action::Finish {
+                    invocation: invocation(),
+                },
+            )
+        };
+        let (opened, opened_rx) = oneshot::channel();
+        let (reply, reply_rx) = oneshot::channel();
+        let reply = RefCell::new(Some(reply));
+        let saved = Cell::new(false);
+        let dismissed = Cell::new(false);
+        let submit_choice = || {
+            reply
+                .borrow_mut()
+                .take()
+                .unwrap()
+                .send(Ok(Some(PathBuf::from("Chosen app"))))
+                .unwrap();
+        };
+        let choose = setup_call(
+            &endpoint,
+            Ok(Platform::Mac),
+            setup::Action::Choose {
+                invocation: invocation(),
+                token,
+                request: super::wire::ChooseRequest {
+                    purpose: "Choose app".into(),
+                },
+            },
+            read,
+            |_, _, (cancelled, _)| async {
+                opened.send(()).unwrap();
+                let timeout = if scenario == "timeout" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(60)
+                };
+                picker::wait_for_pick(
+                    reply_rx,
+                    Some((cancelled, Instant::now() + timeout)),
+                    || {
+                        dismissed.set(true);
+                        // Model a selection racing with the platform closing its dialog.
+                        submit_choice();
+                    },
+                )
+                .await
+            },
+            |_, _, _, path| {
+                assert_eq!(path, PathBuf::from("Chosen app"));
+                saved.set(true);
+                Ok(ChooseResult::Chosen {
+                    app: ChosenApp {
+                        app_id: APP_ID.into(),
+                        display_name: "Chosen app".into(),
+                    },
+                })
+            },
+        );
+        let invalidate = async {
+            opened_rx.await.unwrap();
+            match scenario {
+                "finish" => {
+                    assert_eq!(finish().await.unwrap(), Value::Null);
+                    assert!(issue().await.is_err());
+                }
+                "timeout" => {}
+                "reinstall" => {
+                    install("reinstalled-while-open");
+                    submit_choice();
+                }
+                _ => submit_choice(),
+            }
+        };
+        let (result, ()) = tokio::join!(choose, invalidate);
+        if let Some(error) = error {
+            assert_eq!(result.unwrap_err(), error);
+        } else {
+            assert_eq!(result.unwrap()["app"]["appId"], APP_ID);
+        }
+        assert_eq!(saved.get(), scenario == "choose");
+        assert_eq!(dismissed.get(), matches!(scenario, "timeout" | "finish"));
+        // In particular, repeating a finish after a lost IPC acknowledgement is harmless.
+        assert_eq!(finish().await.unwrap(), Value::Null);
+    }
+}
+
+#[test]
+fn setup_ipc_is_document_window_only() {
+    assert!(main_only(crate::MAIN_WINDOW_LABEL).is_ok());
+    assert!(main_only("plugin-panel").is_err());
 }
 
 #[cfg(unix)]
@@ -903,7 +1191,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         runner::run(
             &pipeline(),
             &build(name),
-            &files,
+            RunFiles {
+                temp: &files,
+                workspace: None,
+            },
             |args, cwd, _, deadline| {
                 ChildProcess::spawn_before(rust_stub(), args, cwd, deadline, &stopped)
             },
@@ -935,10 +1226,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         ["preflight", "build", "inspect"]
     );
     assert_eq!(success.steps[2].json["formula"], "CX");
-    assert!(runner::verified_output(
-        &files.root,
-        &success.output.unwrap()
-    ));
+    let Some(runner::Output::Temporary(output)) = success.output else {
+        panic!("expected a temporary output");
+    };
+    assert!(runner::verified_output(&files.root, &output));
     assert_eq!(
         run("small").err().unwrap().code,
         RunCode::BadOutput,
@@ -1218,7 +1509,7 @@ fn stored_grant() -> Row {
         "pluginId": PLUGIN, "appId": APP_ID, "appPath": "Test App",
         "appIdentity": {"main": {"path": "test-app", "sha256": "a".repeat(64)}},
         "templateDigest": "b".repeat(64), "handoffInstallId": "first-install",
-        "consentTextVersion": 1, "granted": true, "at": "2026-11-23T12:00:00Z"
+        "consentTextVersion": 2, "granted": true, "at": "2026-11-23T12:00:00Z"
     }))
     .unwrap()
 }
@@ -2861,13 +3152,13 @@ fn every_accepted_retry_label_survives_report_redaction() {
     ] {
         assert!(accepted(label), "{label}");
         let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
-        let redacted = runner::parse_output(report.to_string().as_bytes()).unwrap();
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         assert_eq!(redacted, report, "{label}");
     }
     for rewritten in ["Width (/ right)", "/x", "x\\y", "file:x", "C:/x"] {
         assert!(!accepted(rewritten), "{rewritten}");
         let report = json!({"tables": [{"rows": [{"label": rewritten, "value": "6"}]}]});
-        let redacted = runner::parse_output(report.to_string().as_bytes()).unwrap();
+        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
         let label = redacted["tables"][0]["rows"][0]["label"].as_str().unwrap();
         assert_ne!(label, rewritten);
         assert!(!accepted(label), "{label}");
@@ -3023,7 +3314,10 @@ fn stub_sequence(
                 let completed = runner::run(
                     pipeline,
                     approved,
-                    &files,
+                    RunFiles {
+                        temp: &files,
+                        workspace: None,
+                    },
                     |args, cwd, _, step_deadline| {
                         let child = launch(index, &mut || {
                             ChildProcess::spawn_before(
@@ -3078,10 +3372,10 @@ fn retry_runs_real_attempts_and_keeps_only_the_final_output() {
         !roots[0].exists() && !roots[1].exists(),
         "earlier attempts are cleaned up"
     );
-    assert!(runner::verified_output(
-        &last.files.root,
-        last.completed.output.as_ref().unwrap()
-    ));
+    let Some(runner::Output::Temporary(output)) = &last.completed.output else {
+        panic!("expected a temporary output");
+    };
+    assert!(runner::verified_output(&last.files.root, output));
     assert_eq!(roots[2], last.files.root);
     drop(last);
     assert!(!roots[2].exists());
@@ -3282,7 +3576,7 @@ fn the_confirmation_states_the_bounded_retry() {
         "Crystal Builder",
         "ChemDraft",
         "small",
-        None,
+        &dialogs::BuildDetails::default(),
         &[],
         Some(dialogs::RetryNotice::new(3, &when)),
     )
@@ -3296,7 +3590,7 @@ fn the_confirmation_states_the_bounded_retry() {
         "Crystal Builder",
         "ChemDraft",
         "small",
-        None,
+        &dialogs::BuildDetails::default(),
         &[],
         None,
     )
@@ -3377,6 +3671,10 @@ impl BuildHost for StubHost<'_> {
         Ok(self.cache.clone())
     }
 
+    fn app_data(&self) -> Result<PathBuf, String> {
+        Ok(self.cache.join("data"))
+    }
+
     fn stopped(&self) -> &AtomicBool {
         self.stopped
     }
@@ -3436,6 +3734,7 @@ impl BuildHost for StubHost<'_> {
         _: &identity::App,
         _: Platform,
         file: &Path,
+        _: bool,
     ) -> std::io::Result<identity::Opening> {
         (self.event.borrow_mut())(Moment::Opening);
         self.opened.borrow_mut().push(file.to_owned());
@@ -3447,7 +3746,7 @@ fn stub_job(build: ApprovedBuild) -> BuildJob {
     BuildJob {
         pipeline: pipeline(),
         target: stored_target(true),
-        grant: stored_grant(),
+        grant: stored_grant().into(),
         build,
         platform: Platform::Mac,
         command: COMMAND.into(),
@@ -3489,7 +3788,9 @@ fn ended(result: Result<RunResult, JobError>) -> Ended {
             sequence,
             ..
         }) => Ended::Failed(code, message, sequence.map(|sequence| sequence.attempts)),
-        Ok(RunResult::Declined) => panic!("a build job never declines"),
+        Ok(RunResult::Candidates { .. } | RunResult::Declined) => {
+            panic!("a build job never declines")
+        }
         Err(JobError::Refused(message)) => Ended::Refused(message),
         Err(JobError::Failed(failure, sequence)) => Ended::Failed(
             failure.code,
