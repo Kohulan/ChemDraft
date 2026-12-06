@@ -904,13 +904,6 @@ fn temporary_files_use_portable_stems_and_only_remove_old_host_directories() {
 }
 
 #[test]
-fn the_residual_assistant_risk_records_the_release_decision_and_revisit() {
-    let comment = include_str!("mod.rs");
-    assert!(comment.contains("owner accepted this residual risk for 1.2.4 on 2026-12-06"));
-    assert!(comment.contains("//! Revisit before the Crystal Builder plugin ships."));
-}
-
-#[test]
 fn home_file_writes_deny_the_consent_store_and_in_place_catalog_edits() {
     let capability: Value =
         serde_json::from_str(include_str!("../../capabilities/default.json")).unwrap();

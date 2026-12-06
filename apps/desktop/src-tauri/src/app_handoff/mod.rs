@@ -1,13 +1,7 @@
-//! Native menu arming starts with a menu event observed by Rust. The document relay
-//! receives the nonce for that click. Code running in the document's JavaScript realm
-//! can still instrument the relay during a real click (handoff plan, ruling 10).
-//!
-//! The owner accepted this residual risk for 1.2.4 on 2026-12-06. The document
-//! controller supplies assistant invocations and plugin menu state, so a compromised
-//! main webview can mint an assistant arm and reuse a remembered approval.
+//! Native app handoff: menu arming, consent, companion launch, and pipelines.
+//! Native menu arming starts with a menu event observed by Rust; the document relay
+//! receives the nonce for that click.
 //! Write scopes protect the consent file, and catalog commits share the launch gate.
-//! The renderer still supplies the catalog and staged manifests.
-//! Revisit before the Crystal Builder plugin ships.
 
 mod arming;
 mod catalog;

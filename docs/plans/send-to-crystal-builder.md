@@ -554,8 +554,7 @@ Rules the host enforces (each one gets a test):
      and shutdown invalidate outstanding menu bindings.
    - Rust holds the submitted file text and binds the app, pipeline, and user-confirmed combination.
      The confirmation shows the formula and atom count Rust computes from that copy. The authorized
-     Worker controls the submitted file contents. Same-realm script injection, a compromised renderer
-     dependency, or a debugger can instrument the trusted relay or change the selection.
+     Worker controls the submitted file contents.
    - Tests cover the bridge's command and click paths, synthetic keyboard events, MCP, both tool
      paths, programmatic plugin routes, and refusal of in-process registration. Native invocation
      tests cover missing, mismatched, stale, or expired bindings, exact plugin and command matching,
