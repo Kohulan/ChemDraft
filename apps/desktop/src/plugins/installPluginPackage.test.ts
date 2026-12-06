@@ -960,22 +960,44 @@ describe("installed app handoff lifecycle", () => {
       provenance, disabled, origin: ORIGIN, createWorker: () => createFakeWorker().handle
     });
     expect(f.clearPlugin).toHaveBeenCalledExactlyOnceWith(id);
-    expect(versionsAtCleanup).toEqual([disabled ? undefined : "2.0.1"]);
+    // Cleanup runs after the catalog names the replacement.
+    expect(versionsAtCleanup).toEqual([disabled ? undefined : "2.1.0"]);
+    expect(await loadInstalledPluginRecords(f.fs)).toEqual([expect.objectContaining({ version: "2.1.0" })]);
     expect(f.rows).toEqual(new Set(["org.chemdraft.other"]));
     expect(f.runtime.host.getPlugin(id)?.manifest.version).toBe(disabled ? undefined : "2.1.0");
   });
 
-  it("keeps the installed version if clearing dropped consent fails", async () => {
+  it("keeps a remembered refusal when the catalog commit of a permission-dropping update fails", async () => {
     const f = await fixture();
     const { result } = await installFixture({ ...f, provenance });
-    f.clearPlugin.mockRejectedValueOnce(new Error("Handoff consent store is unavailable"));
+    // The remembered refusal for the installed version is the row the fixture keeps for this id.
+    expect(f.rows.has(id)).toBe(true);
+    f.fs.failNextRename = true;
     await expect(updateInstalledPluginPackage({
       ...f, current: installedCatalogEntry(result), inspection: await updateInspection("2.1.0", { id }),
       provenance, disabled: false, origin: ORIGIN, createWorker: () => createFakeWorker().handle
-    })).rejects.toThrow(/Handoff consent store is unavailable/);
-    expect(f.clearPlugin).toHaveBeenCalledExactlyOnceWith(id);
+    })).rejects.toThrow(/kept the installed version/i);
+    expect(f.clearPlugin).not.toHaveBeenCalled();
+    expect(f.rows).toEqual(new Set([id, "org.chemdraft.other"]));
     expect(f.runtime.host.getPlugin(id)?.manifest.version).toBe("2.0.1");
     expect(await loadInstalledPluginRecords(f.fs)).toEqual([result.record]);
+  });
+
+  it("keeps the committed update and reports a diagnostic if clearing dropped consent fails", async () => {
+    const f = await fixture();
+    const { result } = await installFixture({ ...f, provenance });
+    const report = vi.spyOn(f.runtime.panels, "reportDiagnostic");
+    f.clearPlugin.mockRejectedValueOnce(new Error("Handoff consent store is unavailable"));
+    const updated = await updateInstalledPluginPackage({
+      ...f, current: installedCatalogEntry(result), inspection: await updateInspection("2.1.0", { id }),
+      provenance, disabled: false, origin: ORIGIN, createWorker: () => createFakeWorker().handle
+    });
+    expect(f.clearPlugin).toHaveBeenCalledExactlyOnceWith(id);
+    expect(report).toHaveBeenCalledWith("installed-plugin-update-handoff-consent-clear-failed",
+      expect.stringMatching(/updated to 2\.1\.0 without app handoff, but its saved app handoff choices could not be deleted: Handoff consent store is unavailable/));
+    expect(f.runtime.host.getPlugin(id)?.manifest.version).toBe("2.1.0");
+    expect(await loadInstalledPluginRecords(f.fs)).toEqual([updated.record]);
+    expect(updated.record.handoffInstallId).toBeUndefined();
   });
 
   it("deletes all of the plugin's rows on uninstall after removing its registration and record", async () => {

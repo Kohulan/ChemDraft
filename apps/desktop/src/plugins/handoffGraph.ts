@@ -2,8 +2,8 @@ import { atomicNumberForElementSymbol, isDativeBond, moleculeToMolfileV2000, rGr
   type DocumentPage, type MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
-import { inverseTransformPointForObject, nativeBondOrderResolution, planNativeNewBondForAtom, transformPointForObject }
-  from "@chemdraft/layout-engine";
+import { inverseTransformPointForObject, nativeBondOrderResolution, nativeEnhancedStereoAtomIndicators, planNativeNewBondForAtom,
+  transformPointForObject } from "@chemdraft/layout-engine";
 import type { PluginHandoffGraphRequest, PluginHandoffGraphResult, PluginSuggestConnectionPointsRequest,
   PluginSuggestConnectionPointsResult } from "@chemdraft/plugin-api";
 import type { HandoffGraphWork } from "../chemistry3d/handoffAudit";
@@ -52,6 +52,103 @@ function retainedAtomMaps(molecule: MoleculeObject): PluginHandoffGraphResult["s
   return atomMapNumbers(source, graph).flatMap((map, i) => Number.isSafeInteger(map) && map > 0 ? [{ atom: i + 1, map }] : []);
 }
 
+const ATOM_STEREO_RECORDS = ["cdxmlAtomStereochemistryByAtomId", "atomStereochemistryByAtomId", "stereochemistryByAtomId"] as const;
+
+/** A CIP assignment read from a stored record: "R"/"S", or the record object's `assignment`. "U"/"N" assert nothing. */
+function recordedAssignment(value: unknown): "R" | "S" | "none" | undefined {
+  const raw = typeof value === "string" ? value : value && typeof value === "object" && "assignment" in value
+    ? (value as { assignment: unknown }).assignment : undefined;
+  if (typeof raw !== "string") return undefined;
+  const label = raw.trim().replace(/^\((.*)\)$/, "$1").toUpperCase();
+  return label === "R" || label === "S" ? label : label === "U" || label === "N" || label === "" ? "none" : undefined;
+}
+
+/** Retained CDXML abbreviation source nodes are replaced by template expansion, so a stereo attribute in them is lost. */
+function retainedAbbreviationStereo(nodes: unknown): string | undefined {
+  if (!Array.isArray(nodes)) return undefined;
+  const pending: unknown[] = [...nodes];
+  while (pending.length) {
+    const record = pending.pop();
+    if (!record || typeof record !== "object") continue;
+    for (const [key, value] of Object.entries(record)) {
+      if (typeof value === "string") {
+        const text = value.trim().toUpperCase();
+        if ((key === "AS" && /^[RS]$/.test(text)) || (key === "BS" && /^[EZ]$/.test(text)) ||
+            (key === "EnhancedStereoType" && !["", "UNSPECIFIED", "NONE", "ABSOLUTE"].includes(text))) {
+          return `${key}="${value}"`;
+        }
+      } else if (value && typeof value === "object") pending.push(value);
+    }
+  }
+  return undefined;
+}
+
+/** Enhanced stereo groups other than ABS. The graph's cw/ccw parities state the drawn configuration
+ * as absolute, so an OR/AND (REL/RAC) group, which says the drawing is one of a set, cannot be carried. */
+function enhancedStereoGroups(molecule: MoleculeObject): string[] {
+  const groups = nativeEnhancedStereoAtomIndicators(molecule).filter(({ label }) => label !== "ABS")
+    .map(({ atomId, label }) => `${label} at atom "${atomId}"`);
+  const { structure, structureFormat } = molecule;
+  if (structureFormat === "molfile-v3000") {
+    groups.push(...[...structure.matchAll(/^M {2}V30\s+MDLV30\/(STE(?:REL|RAC)\d*)/gm)].map(([, group]) => `retained V3000 collection ${group}`));
+  } else if (structureFormat === "smiles") {
+    const extension = structure.split("|", 3)[1];
+    groups.push(...[...(extension ?? "").matchAll(/(?:^|,)([&o]\d+):\d/g)].map(([, group]) => `retained CXSMILES group ${group}`));
+  }
+  return groups;
+}
+
+/**
+ * Read the stereo the SOURCE asserts before the native writer serializes the drawing (AGENTS.md §7):
+ * that writer derives stereo from wedges and coordinates only, so a recorded R/S, an enhanced stereo
+ * group, or an allene axis is gone from its molfile and cannot be checked against it afterwards.
+ * Refuses what the handoff graph has no field for; returns the tetrahedral R/S assertions the RDKit
+ * audit must find unchanged in the written graph.
+ */
+function sourceStereoAssertions(molecule: MoleculeObject, atomIndex: ReadonlyMap<string, number>,
+  fail: (reason: string) => Error): NonNullable<HandoffGraphWork["assertedStereocenters"]> {
+  const groups = enhancedStereoGroups(molecule);
+  if (groups.length) {
+    throw fail(`its enhanced stereo groups (${groups.join(", ")}) cannot be represented in the handoff graph, which carries only absolute atom and bond stereo.`);
+  }
+  const retained = retainedAbbreviationStereo(molecule.compatibility?.unknown.cdxmlAbbreviations);
+  if (retained) throw fail(`a retained CDXML abbreviation source carries the stereo attribute ${retained}, which label expansion cannot keep.`);
+  const assertions = new Map<string, "R" | "S">();
+  const assert = (atomId: string, assignment: "R" | "S", source: string) => {
+    const previous = assertions.get(atomId);
+    if (previous && previous !== assignment) throw fail(`atom "${atomId}" has conflicting stored stereo assignments ${previous} and ${assignment} (${source}).`);
+    assertions.set(atomId, assignment);
+  };
+  const drawnAtomIds = new Set(molecule.atoms.map(({ id }) => id));
+  for (const key of ATOM_STEREO_RECORDS) {
+    const record = molecule.compatibility?.unknown[key];
+    if (!record || typeof record !== "object") continue;
+    for (const [atomId, value] of Object.entries(record)) {
+      const assignment = recordedAssignment(value);
+      if (assignment === undefined) throw fail(`atom "${atomId}" has a stored stereo record (${key}) the handoff cannot read.`);
+      if (assignment !== "none" && drawnAtomIds.has(atomId)) assert(atomId, assignment, key);
+    }
+  }
+  // CDXML import also lists each AS assignment as "<atomId>:<R|S>"; analysis labels ("atom 3 (R)") are derived, not asserted.
+  for (const entry of molecule.chemistry?.stereochemistry ?? []) {
+    const match = /^(.+):([RS])$/i.exec(entry.trim());
+    if (match && drawnAtomIds.has(match[1]!)) assert(match[1]!, match[2]!.toUpperCase() as "R" | "S", "stored stereochemistry");
+  }
+  const doubleBonds = new Map<string, number>();
+  for (const bond of molecule.bonds) {
+    if (bond.order !== "double") continue;
+    for (const id of [bond.fromAtomId, bond.toAtomId]) doubleBonds.set(id, (doubleBonds.get(id) ?? 0) + 1);
+  }
+  return [...assertions].map(([atomId, assignment]) => {
+    if ((doubleBonds.get(atomId) ?? 0) >= 2) {
+      throw fail(`atom "${atomId}" carries a stored ${assignment} assignment on an allene axis (cumulated double bonds). The handoff graph has no field for axial stereo.`);
+    }
+    const atom = atomIndex.get(atomId);
+    if (atom === undefined) throw fail(`atom "${atomId}" carries a stored ${assignment} assignment but is not in the expanded graph.`);
+    return { atom, atomId, assignment };
+  });
+}
+
 export function prepareHandoffGraph(request: PluginHandoffGraphRequest, document: ChemDraftDocument): HandoffGraphWork {
   const { molecule, page } = selectedMolecule(document, request.objectId);
   const fail = (reason: string) => new Error(`Handoff graph for molecule "${molecule.id}": ${reason}`);
@@ -60,6 +157,7 @@ export function prepareHandoffGraph(request: PluginHandoffGraphRequest, document
   const { molecule: expanded, expansions, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
   const atomIndex = new Map(expanded.atoms.map((atom, i) => [atom.id, i]));
   if (atomIndex.size !== expanded.atoms.length) throw fail("the drawn graph has duplicate atom IDs.");
+  const assertedStereocenters = sourceStereoAssertions(molecule, atomIndex, fail);
   const drawnLabels = new Map(molecule.atoms.map(atom => [atom.id, atom.element]));
   const expandedLabels = [...expansions.map(({ atomId, label }) => ({ atomId, label }))];
   for (const { label, atomIds } of molecule.superatoms) {
@@ -107,7 +205,7 @@ export function prepareHandoffGraph(request: PluginHandoffGraphRequest, document
   if (losses.length) throw fail(losses.join(" "));
   return { molfile: written.contents, objectId: molecule.id, pageId: page.id, atoms, bonds, expandedLabels,
     reactionMembership: reactionMembership(page, molecule.id), sourceAtomMaps: retainedAtomMaps(molecule),
-    serializerWarnings: written.warnings };
+    serializerWarnings: written.warnings, ...(assertedStereocenters.length ? { assertedStereocenters } : {}) };
 }
 
 export function handoffGraphForPlugin(request: PluginHandoffGraphRequest, document: ChemDraftDocument,

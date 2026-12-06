@@ -1,7 +1,10 @@
 import { createEmptyDocument } from "@chemdraft/chem-core";
-import { AssistantCapabilityPermissions, parsePluginManifest, type PluginSetupContext } from "@chemdraft/plugin-api";
+import {
+  AssistantCapabilityPermissions, parsePluginManifest, type PluginSetupContext, type PluginStorage
+} from "@chemdraft/plugin-api";
 import { describe, expect, it, vi } from "vitest";
 import { PluginHost, type PluginSetupAppChooser, type RegisterPluginOptions } from "./index";
+import { PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS } from "./pluginSetup";
 
 const id = "org.chemdraft.handoff.crystalBuilder";
 const commandId = "plugin.testSetup.run";
@@ -106,7 +109,10 @@ describe("PluginHost setup", () => {
       await vi.advanceTimersByTimeAsync(5 * 60_000);
       await timedOut;
       expect(close).toHaveBeenCalledOnce();
-      await expect(host.runPluginSetup(manifest, { ...options, onSetup: () => {} })).resolves.toBe("complete");
+      // The retry waits for the previous chooser release, but only up to the teardown bound.
+      const retry = host.runPluginSetup(manifest, { ...options, onSetup: () => {} });
+      await vi.advanceTimersByTimeAsync(PLUGIN_SETUP_TEARDOWN_TIMEOUT_MS);
+      await expect(retry).resolves.toBe("complete");
     } finally {
       pending.resolve();
       vi.useRealTimers();
@@ -149,6 +155,60 @@ describe("PluginHost setup", () => {
     expect(close).toHaveBeenCalledOnce();
     reply.resolve();
     await expect(lateChoice).resolves.toMatchObject({ name: "AbortError" });
+  });
+
+  it("returns cancellation promptly but starts a rerun only after the native finish and storage writes settle", async () => {
+    const manifest = parsePluginManifest({ ...base, permissions: ["apps.handoff", "native.execute", "plugin.storage"] });
+    const choosing = deferred();
+    const finish = deferred();
+    const write = deferred();
+    const finished = vi.fn();
+    const written = vi.fn();
+    const close = vi.fn(async () => { await finish.promise; finished(); });
+    const values = new Map<string, unknown>();
+    const host = new PluginHost({
+      appHandoffProvenance: { forRegistration: () => official, forCall: () => official },
+      openSetupAppChooser: async () => ({
+        async chooseApp() { choosing.resolve(); return new Promise(() => {}); },
+        close
+      }),
+      createStorage: (): PluginStorage => ({
+        get: async <T>(key: string) => values.get(key) as T | undefined,
+        set: async (key, value) => { await write.promise; values.set(key, value); written(); },
+        delete: async key => { values.delete(key); },
+        listKeys: async () => [...values.keys()]
+      })
+    });
+    const first: RegisterPluginOptions = { execution: "worker", onSetup: async ({ apps, storage }) => {
+      void storage!.set("companion", "old").catch(() => {});
+      await apps!.chooseApp({ purpose: "Choose a companion app" });
+    } };
+    const rerun = vi.fn(() => {
+      // The previous invocation is fully torn down before this hook runs.
+      expect(finished).toHaveBeenCalledOnce();
+      expect(written).toHaveBeenCalledOnce();
+    });
+    host.registerPlugin(manifest, first);
+    const controller = new AbortController();
+    const cancelled = host.runPluginSetup(manifest, first, { signal: controller.signal });
+    await choosing.promise;
+    controller.abort();
+    await expect(cancelled).resolves.toBe("cancelled");
+    expect(close).toHaveBeenCalledOnce();
+    expect(finished).not.toHaveBeenCalled();
+
+    const again = host.runPluginSetup(manifest, { ...first, onSetup: rerun });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(host.isPluginSetupRunning(id)).toBe(true);
+    expect(rerun).not.toHaveBeenCalled();
+    finish.resolve();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(finished).toHaveBeenCalledOnce();
+    expect(rerun).not.toHaveBeenCalled();
+    write.resolve();
+    await expect(again).resolves.toBe("complete");
+    expect(rerun).toHaveBeenCalledOnce();
+    expect(values.get("companion")).toBe("old");
   });
 
   it("waits for commands and assistant handlers, including an aborted handler that is still unwinding", async () => {

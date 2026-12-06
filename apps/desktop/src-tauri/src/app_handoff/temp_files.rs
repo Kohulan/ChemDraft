@@ -1,6 +1,6 @@
 use super::wire::{input_name, Extension, NamedInputs};
 use std::{
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
@@ -95,8 +95,9 @@ pub(super) fn plain_path(root: &Path, relative: &Path, directory: bool) -> io::R
     Ok(canonical)
 }
 
+#[cfg(not(windows))]
 pub(super) fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
+    let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
     #[cfg(unix)]
     {
@@ -106,13 +107,47 @@ pub(super) fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
     builder.create(path)
 }
 
-pub(super) fn safe_dir(path: &Path) -> io::Result<()> {
+#[cfg(windows)]
+pub(super) fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
+    if recursive {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    match super::consent::create_private_dir(path) {
+        Err(error) if recursive && error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
+pub(super) fn plain_dir(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || reparse(&metadata) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     #[cfg(unix)]
     require_private_owner(&metadata)?;
+    Ok(())
+}
+
+pub(super) fn safe_dir(path: &Path) -> io::Result<()> {
+    plain_dir(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = directory.metadata()?;
+        if !meta.is_dir() || reparse(&meta) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        super::consent::require_private_directory_acl(&directory)?;
+    }
     Ok(())
 }
 
@@ -127,7 +162,10 @@ pub(super) fn require_private_owner(metadata: &Metadata) -> io::Result<()> {
 }
 
 pub(super) fn open_plain_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
+    open_plain_with(path, &mut OpenOptions::new())
+}
+
+pub(super) fn open_plain_with(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     options.read(true);
     #[cfg(unix)]
     {
@@ -148,6 +186,7 @@ pub(super) fn open_plain_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(not(windows))]
 pub(super) fn create_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -158,6 +197,9 @@ pub(super) fn create_file(path: &Path) -> io::Result<File> {
     }
     options.open(path)
 }
+
+#[cfg(windows)]
+pub(super) use super::consent::create_private as create_file;
 
 pub(super) fn read_bounded(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
     read_bounded_file(open_plain_file(path)?, maximum)
@@ -278,6 +320,103 @@ pub(super) fn clean(cache: &Path, now: SystemTime) {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestDirectory(pub PathBuf);
+
+#[cfg(test)]
+impl TestDirectory {
+    pub fn new() -> Self {
+        let path = std::env::temp_dir().join(nonce().unwrap());
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_handoff::workspace;
+
+    const PLUGIN: &str = "org.test.private";
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_and_workspace_directories_are_0700_and_handoff_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = TestDirectory::new();
+        let temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
+        let workspace = workspace::prepare(&parent.0, PLUGIN, "build").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for directory in [
+            &temp.root,
+            temp.root.parent().unwrap(),
+            &parent.0.join("handoff"),
+            &workspace,
+            workspace.parent().unwrap(),
+        ] {
+            assert_eq!(mode(directory), 0o700);
+        }
+        let file = temp.write("input", Extension::Xyz, "example").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        let file = workspace.join("input.xyz");
+        create_file(&file).unwrap();
+        assert_eq!(mode(&file), 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permissive_parent_cannot_grant_access_to_handoff_files_or_workspace_roots() {
+        use std::process::Command;
+        let parent = TestDirectory::new();
+        // Everyone gets inheritable Full Control, independently of the runner's temp policy.
+        let status = Command::new("icacls")
+            .arg(&parent.0)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let check_denied = |error: io::Error| {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("current-user-only DACL"));
+        };
+        for name in ["handoff", "companion-workspaces"] {
+            let inherited = parent.0.join(name);
+            fs::create_dir(&inherited).unwrap();
+            let error = if name == "handoff" {
+                TempFiles::new(&parent.0, PLUGIN).err().unwrap()
+            } else {
+                workspace::prepare(&parent.0, PLUGIN, "build").unwrap_err()
+            };
+            check_denied(error);
+            fs::remove_dir(inherited).unwrap();
+        }
+        let temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
+        let workspace = workspace::prepare(&parent.0, PLUGIN, "build").unwrap();
+        for directory in [
+            &temp.root,
+            temp.root.parent().unwrap(),
+            &parent.0.join("handoff"),
+            &workspace,
+            workspace.parent().unwrap(),
+        ] {
+            safe_dir(directory).unwrap();
+        }
+        for dir in [&temp.root, &workspace] {
+            let path = dir.join("input.xyz");
+            drop(create_file(&path).unwrap());
+            crate::app_handoff::consent::require_private_file_acl(&open_plain_file(&path).unwrap())
+                .unwrap();
         }
     }
 }

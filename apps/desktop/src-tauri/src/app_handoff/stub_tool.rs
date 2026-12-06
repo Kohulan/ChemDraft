@@ -121,6 +121,19 @@ fn main() {
                 .replace('"', "\\\"");
             println!("{{\"filed\":\"{path}\"}}");
         }
+        "write-tree" => {
+            if let Some(directory) = args.get(1) {
+                env::set_current_dir(directory).unwrap();
+            }
+            let _child = Command::new(env::current_exe().unwrap())
+                .arg("writing-descendant")
+                .spawn()
+                .unwrap();
+            write_ticks("parent");
+        }
+        "writing-descendant" => write_ticks("descendant"),
+        "report-bytes" => println!("\"{}\"", "x".repeat(950_000)),
+        "report-nodes" => println!("[{}0]", "0,".repeat(125_000)),
         "pipes" => {
             let stderr = thread::spawn(move || {
                 io::stderr()
@@ -178,5 +191,14 @@ fn main() {
             thread::sleep(Duration::from_secs(4));
         }
         _ => panic!("unexpected arguments {args:?}"),
+    }
+}
+
+fn write_ticks(name: &str) {
+    let mut log = fs::File::create(format!("{name}.ticks")).unwrap();
+    writeln!(log, "{}", process::id()).unwrap();
+    for _ in 0..1000 {
+        log.write_all(b".").unwrap();
+        thread::sleep(Duration::from_millis(10));
     }
 }

@@ -24,7 +24,7 @@ const result = { content: [{ type: "text" as const, text: "Completed" }] };
 const tool = (name: string, timeoutSeconds?: number): SharedAssistantToolContribution =>
   ({ name, description: `Run ${name}.`, inputSchema: { type: "object" }, ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }) });
 
-function setup(handoffArming?: HandoffArming, desktop = false) {
+function setup(handoffArming?: HandoffArming, desktop = false, sendBinding?: { tabIds: boolean }) {
   const fixture = testContext();
   const tabId = fixture.context.tabId;
   const backgroundTab = "other-tab";
@@ -59,14 +59,19 @@ function setup(handoffArming?: HandoffArming, desktop = false) {
     getAssistantDocument: port.read, assistantMcpEngine: engine, assistantContext: () => fixture.context,
     assistantTransactions: () => transactions, appHandoffProvenance
   }) : undefined;
+  // The desktop's per-tab document identity (MainWindow captureRequestDocument), with or without its tab.
+  const captureDocument = sendBinding && (() => {
+    const tabId = activeTab, key = `key:${tabId}`;
+    return { key, read: () => tabs.get(tabId), ...(sendBinding.tabIds && { tabId }) };
+  });
   const controller = runtime?.assistant ?? new AssistantToolsController({
-    host: (): PluginHost => host, engine, handoffArming, getActiveTabId: () => activeTab,
+    host: (): PluginHost => host, engine, handoffArming, getActiveTabId: () => activeTab, captureDocument,
     getSelectionIds: () => tabs.get(activeTab)!.selection.objectIds,
     readDocument: port.read, runWrite: async apply => apply(),
     transactions: () => transactions, createContext: () => fixture.context
   });
   const host = runtime?.host ?? new PluginHost({
-    assistant: controller, getActiveDocument: () => tabs.get(activeTab),
+    assistant: controller, getActiveDocument: () => tabs.get(activeTab), captureRequestDocument: captureDocument,
     appHandoffTransport: transport, appHandoffProvenance
   });
   host.registerPlugin({ ...requester, version: "1", apiVersion: "^0.1.29", entry: "worker.js",
@@ -295,6 +300,59 @@ describe("shared assistant tools", () => {
       expect(s.tabs.get(s.tabId)!.pages[0]!.objects.map(object => object.id)).toEqual([s.molecule.id]);
       expect(s.tabs.get(s.backgroundTab)).toBe(other);
     } finally { s.finish(); }
+  });
+
+  it.each([true, false])("binds a delayed Worker's beginRequest to the Send tab after a tab switch (host names the tab: %s)", async tabIds => {
+    const s = setup(undefined, false, { tabIds });
+    const command = "plugin.sender.send";
+    const seen: { objectIds: string[]; selection: readonly string[] }[] = [];
+    const workerReady = deferred<void>();
+    const begun = deferred<{ requestId: string; sessionId: string } | Error>();
+    const commandDone = deferred<void>();
+    let sent: Promise<unknown> | undefined;
+    try {
+      register(s.host, { id: "org.test.reader", name: "Reader" }, [tool("read_shared")], () => ({
+        execution: "worker",
+        onAssistantToolCall: async context => {
+          const document = (await context.documents.getActiveDocument())!;
+          seen.push({ objectIds: document.pages[0]!.objects.map(object => object.id),
+            selection: (await context.selection!.getSelection()).objectIds });
+          return result;
+        }
+      }), ["document.read", "selection.read"]);
+      s.host.registerPlugin(parsePluginManifest({ id: "org.test.sender", name: "Sender", version: "1", apiVersion: "^0.1.29",
+        entry: "worker.js", permissions: AssistantCapabilityPermissions,
+        contributes: { commands: [{ id: command, title: "Send" }] } }), { commandHandlers: { [command]: async context => {
+        // The Worker is slow to start: the user switches tabs between Send and beginRequest.
+        await workerReady.promise;
+        try {
+          const { requestId } = await context.assistant!.beginRequest({ prompt: "Build", label: "Shared operation" });
+          const { sessionId } = await context.assistant!.createToolSession({ requestId });
+          begun.resolve({ requestId, sessionId });
+          // The legacy request lives as long as the command that began it.
+          await commandDone.promise;
+        } catch (error) { begun.resolve(error as Error); }
+      } } });
+      sent = s.host.commands.invoke(command, { permissions: new Set() });
+      await Promise.resolve();
+      s.activate(s.backgroundTab);
+      workerReady.resolve();
+      const outcome = await begun.promise;
+      if (!tabIds) {
+        // Without the tab in the binding the host cannot follow the Send tab, so it refuses rather
+        // than read the tab that happens to be active.
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toMatch(/document tab changed before the request began/);
+        return;
+      }
+      if (outcome instanceof Error) throw outcome;
+      expect(await s.call(outcome.sessionId, "read_shared").response()).toEqual({ result });
+      expect(seen).toEqual([{ objectIds: [s.molecule.id, s.text.id], selection: [s.text.id] }]);
+    } finally {
+      commandDone.resolve();
+      await sent;
+      s.finish();
+    }
   });
 
   it.each(["deadline", "request end", "MCP cancellation"] as const)("aborts the owner's handler on %s", async reason => {

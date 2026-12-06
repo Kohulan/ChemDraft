@@ -63,13 +63,9 @@ impl Output {
         directory: &Path,
         reported: &Path,
         extension: Extension,
-        started: SystemTime,
     ) -> Result<Self, &'static str> {
         let path = output(directory, reported, extension)?;
         let stamp = FileStamp::read(&path).map_err(|_| "could not be verified")?;
-        if stamp.modified < started {
-            return Err("points to a file last written before this companion run started");
-        }
         Ok(Self { path, stamp })
     }
 
@@ -118,6 +114,15 @@ pub(super) fn prepare(app_data: &Path, plugin_id: &str, companion_id: &str) -> i
         }
     }
     Ok(directory)
+}
+
+pub(super) fn attempt(directory: &Path) -> io::Result<PathBuf> {
+    if !is_current(directory) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let path = directory.join(temp_files::nonce()?);
+    temp_files::private_dir(&path, false)?;
+    Ok(path)
 }
 
 pub(super) fn output(

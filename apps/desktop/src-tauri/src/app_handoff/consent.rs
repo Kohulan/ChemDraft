@@ -690,7 +690,9 @@ impl Store {
 
     fn read(&self) -> io::Result<Document> {
         let dir = self.0.parent().expect("consent directory");
-        match temp_files::safe_dir(dir) {
+        // Legacy Windows consent directories inherited permissions. The grant file itself
+        // has always required a protected owner-only DACL.
+        match temp_files::plain_dir(dir) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Document::empty());
@@ -707,7 +709,7 @@ impl Store {
         #[cfg(unix)]
         temp_files::require_private_owner(&file.metadata()?)?;
         #[cfg(windows)]
-        require_owner_only_acl(&file)?;
+        require_private_file_acl(&file)?;
         let bytes = temp_files::read_bounded_file(file, MAX_CONSENT_BYTES)?;
         let mut document: Document = serde_json::from_slice(&bytes)?;
         if !matches!(document.schema_version, 1 | SCHEMA_VERSION) {
@@ -739,7 +741,7 @@ impl Store {
     fn persist(&self, bytes: &[u8]) -> io::Result<()> {
         let dir = self.0.parent().expect("consent directory");
         temp_files::private_dir(dir, true)?;
-        temp_files::safe_dir(dir)?;
+        temp_files::plain_dir(dir)?;
         let dir = dir.canonicalize()?;
         let temp = dir.join(format!("consents-{}.tmp", temp_files::nonce()?));
         let result = (|| {
@@ -780,7 +782,47 @@ fn create_private(path: &Path) -> io::Result<fs::File> {
 const OWNER_ONLY_DACL: &str = "D:P(A;;FA;;;OW)";
 
 #[cfg(windows)]
-fn require_owner_only_acl(file: &fs::File) -> io::Result<()> {
+const OWNER_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;OW)";
+
+#[cfg(windows)]
+pub(super) fn require_private_file_acl(file: &fs::File) -> io::Result<()> {
+    require_owner_only_acl(file, OWNER_ONLY_DACL)
+}
+
+#[cfg(windows)]
+pub(super) fn require_private_directory_acl(file: &fs::File) -> io::Result<()> {
+    require_owner_only_acl(file, OWNER_ONLY_DIRECTORY_DACL)
+}
+
+#[cfg(windows)]
+fn current_user<T>(
+    read: impl FnOnce(windows_sys::Win32::Security::PSID) -> io::Result<T>,
+) -> io::Result<T> {
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TokenUser},
+        System::SystemServices::SE_TOKEN_USER,
+    };
+    let mut user = SE_TOKEN_USER::default();
+    let mut size = 0;
+    // GetCurrentProcessToken() is the Windows SDK pseudo-handle ((HANDLE)-4). SE_TOKEN_USER
+    // includes aligned storage for both TOKEN_USER and a maximum-sized SID.
+    unsafe {
+        if GetTokenInformation(
+            (-4isize) as _,
+            TokenUser,
+            (&raw mut user).cast(),
+            std::mem::size_of_val(&user) as u32,
+            &mut size,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        read(user.Anonymous1.User.Sid)
+    }
+}
+
+#[cfg(windows)]
+fn require_owner_only_acl(file: &fs::File, expected: &str) -> io::Result<()> {
     use std::{os::windows::io::AsRawHandle, ptr, slice};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -789,17 +831,18 @@ fn require_owner_only_acl(file: &fs::File) -> io::Result<()> {
                 ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
                 SE_FILE_OBJECT,
             },
-            DACL_SECURITY_INFORMATION,
+            EqualSid, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
         },
     };
     let mut descriptor = ptr::null_mut();
+    let mut owner = ptr::null_mut();
     // Inspect the handle we will read, keeping the policy identical to creation.
     unsafe {
         let status = GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+            &mut owner,
             ptr::null_mut(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -822,10 +865,22 @@ fn require_owner_only_acl(file: &fs::File) -> io::Result<()> {
         } else {
             let acl = slice::from_raw_parts(sddl, len as usize);
             let acl = acl.strip_suffix(&[0]).unwrap_or(acl);
-            if acl.iter().copied().eq(OWNER_ONLY_DACL.encode_utf16()) {
-                Ok(())
+            if acl.iter().copied().eq(expected.encode_utf16()) && !owner.is_null() {
+                current_user(|sid| {
+                    if EqualSid(owner, sid) != 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "The handoff location belongs to another Windows user.",
+                        ))
+                    }
+                })
             } else {
-                Err(io::ErrorKind::PermissionDenied.into())
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The handoff location does not have a protected current-user-only DACL.",
+                ))
             }
         };
         LocalFree(sddl.cast());
@@ -835,23 +890,79 @@ fn require_owner_only_acl(file: &fs::File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn create_private(path: &Path) -> io::Result<fs::File> {
+pub(super) fn create_private(path: &Path) -> io::Result<fs::File> {
     use std::{
         os::windows::{ffi::OsStrExt, io::FromRawHandle},
         ptr,
     };
     use windows_sys::Win32::{
-        Foundation::{LocalFree, INVALID_HANDLE_VALUE},
-        Security::{
-            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SECURITY_ATTRIBUTES,
-        },
+        Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE},
     };
-    // A protected DACL with a single Owner Rights ACE, applied at creation so no file contents
-    // can be observed during an interval with the parent's inherited permissions.
-    let sddl: Vec<u16> = OWNER_ONLY_DACL.encode_utf16().chain(Some(0)).collect();
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    with_security_attributes(OWNER_ONLY_DACL, |attributes| unsafe {
+        let handle = CreateFileW(
+            path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(fs::File::from_raw_handle(handle))
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    with_security_attributes(OWNER_ONLY_DIRECTORY_DACL, |attributes| unsafe {
+        if CreateDirectoryW(path.as_ptr(), attributes) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(windows)]
+fn with_security_attributes<T>(
+    dacl: &str,
+    create: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+    };
+    // Assign the token user explicitly: a token's default owner can also be a group.
+    let sddl = current_user(|sid| unsafe {
+        let mut string_sid = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut string_sid) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sddl: Vec<u16> = "O:".encode_utf16().collect();
+        let mut p = string_sid;
+        while *p != 0 {
+            sddl.push(*p);
+            p = p.add(1);
+        }
+        LocalFree(string_sid.cast());
+        sddl.extend(dacl.encode_utf16().chain(Some(0)));
+        Ok(sddl)
+    })?;
     let mut descriptor = ptr::null_mut();
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -868,20 +979,7 @@ fn create_private(path: &Path) -> io::Result<fs::File> {
             lpSecurityDescriptor: descriptor.cast(),
             bInheritHandle: 0,
         };
-        let handle = CreateFileW(
-            path.as_ptr(),
-            FILE_GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        );
-        let result = if handle == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(fs::File::from_raw_handle(handle))
-        };
+        let result = create(&attributes);
         LocalFree(descriptor.cast());
         result
     }

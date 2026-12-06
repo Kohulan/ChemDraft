@@ -5,7 +5,7 @@ import {
 } from "@chemdraft/plugin-api";
 import { assertLegacyWritePages, beginScopedRepeatUnitCleanup, finishScopedRepeatUnitCleanup, insertionPins, legacyWriteScopePages, withPins,
   pinObject, RequestWriteError, untilAborted, writePatchOps, type PagePin, type PluginHost, type PluginHostAssistant, type PluginHostOptions,
-  type PluginWriteScopePages, type ScopedRepeatUnitCleanup, type SharedAssistantRequestBinding } from "@chemdraft/plugin-host";
+  type PluginWriteScopePages, type ScopedRepeatUnitCleanup, type SharedAssistantRequestBinding, type AssistantSendCapture } from "@chemdraft/plugin-host";
 import { PluginWriteGateTimeoutError, type PluginWriteGate } from "../plugins/applyPluginDocumentPatch";
 import { runThumbnail } from "./runThumbnail";
 import { PAGE_GROWTH_UNANSWERED, type AssistantToolContext, type AssistantPageGrowth } from "./AssistantToolContext";
@@ -22,11 +22,18 @@ import { compatibilityDeadline, placementDependencies } from "./compatibilityToo
 import { normalizeCommittedDocument } from "../documentWorkflow";
 import { assertNormalizedWriteScope, verifyDesktopRequestWrite } from "../plugins/requestWrites/normalizedWrite";
 
-type Plugin = { id: string; name: string; requestOwner?: AbortSignal };
+type Plugin = { id: string; name: string; requestOwner?: AbortSignal; send?: AssistantSendCapture };
+/** The refusal for a request whose Send tab can no longer be identified when its Worker begins it. */
+export const ASSISTANT_SEND_TAB_CHANGED = "Assistant request canceled: the document tab changed before the request began. Send again from that tab.";
 /** The specific refusal for a legacy request whose tab's document was replaced (File > Open, New, restore). */
 export const ASSISTANT_DOCUMENT_REPLACED = "Assistant request canceled: the drawing it was working on was replaced.";
 /** Identity of the document a request started on: `read()` answers nothing once that document is replaced. */
-export interface AssistantDocumentBinding { key: string; read(): ChemDraftDocument | undefined }
+export interface AssistantDocumentBinding {
+  key: string;
+  read(): ChemDraftDocument | undefined;
+  /** The tab holding this document instance, when the host knows it. */
+  tabId?: string;
+}
 const readComputeSeconds = 120;
 const assistantToolDeadlineMs = (name: string): number =>
   name === "name_to_structure" || name === "structure_to_name" ? 45_000 : name === "render" ? 60_000 : readComputeSeconds * 1_000;
@@ -151,17 +158,24 @@ export class AssistantToolsController implements PluginHostAssistant {
     if (typeof input?.prompt !== "string" || !input.prompt.trim() || input.prompt.length > 20_000 ||
       (input.label !== undefined && (typeof input.label !== "string" || input.label.length > 200))) throw new Error("Invalid assistant request prompt or label.");
     if ([...this.requests.values()].some(r => r.pluginId === plugin.id && !r.ended)) throw new Error("This plugin already has an assistant request running.");
-    const tabId = this.options.getActiveTabId();
-    if (!tabId) throw new Error("No document tab is open.");
-    const selection = [...this.options.getSelectionIds()];
+    // A command's Send captured its document and selection; the Worker may call beginRequest after
+    // the user switched tabs, so never read the active tab for it.
+    const send = plugin.send;
+    const sendBinding: AssistantDocumentBinding | undefined = send?.document;
+    const tabId = send ? sendBinding!.tabId ??
+      (this.options.captureDocument?.()?.key === sendBinding!.key ? this.options.getActiveTabId() : undefined)
+      : this.options.getActiveTabId();
+    if (!tabId) throw new Error(send ? ASSISTANT_SEND_TAB_CHANGED : "No document tab is open.");
+    if (send && !sendBinding!.read()) throw new Error(ASSISTANT_DOCUMENT_REPLACED);
     const transactions = this.options.transactions?.() ?? getAssistantTransactions();
     // Bind to the document present at Send: after a replacement the request reads nothing.
-    const binding = this.options.captureDocument?.();
+    const binding = send ? sendBinding : this.options.captureDocument?.();
     const getDocument = () => binding && !binding.read() ? undefined : this.readTab(tabId);
-    const sendDocument = getDocument();
+    const sendDocument = send ? send.snapshot : getDocument();
+    const selection = send ? [...send.snapshot?.selection.objectIds ?? []] : [...this.options.getSelectionIds()];
     // No readable selection page pins nothing, and then the selection grants nothing (fail closed).
     const selectionPages = legacyWriteScopePages(sendDocument, selection) ?? new Map<string, PagePin>();
-    const captured = sendDocument && this.options.captureSelection?.(sendDocument);
+    const captured = send ? send.selection : sendDocument && this.options.captureSelection?.(sendDocument);
     const capturedSelection = { pageId: sendDocument?.selection.pageId, read: captured?.read,
       pins: captured ? legacyWriteScopePages(sendDocument, captured.objectIds) ?? new Map() : selectionPages };
     const repeatUnitCleanup = beginScopedRepeatUnitCleanup(sendDocument);

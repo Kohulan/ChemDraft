@@ -602,6 +602,102 @@ fn app_handoff_wire_fixtures_are_current() {
     }
 }
 
+/// Shared with plugin-api appHandoffWire.test.ts: the original openCompanionOutput shapes and the
+/// opt-in `includeFiled` / `filed` ones, each encoded here, decoded again, and parsed by Zod.
+#[test]
+fn open_companion_output_fixtures_round_trip_in_both_suites() {
+    let requests = [
+        (
+            "request",
+            OpenRequest {
+                candidate: 0,
+                include_filed: None,
+            },
+        ),
+        (
+            "request-include-filed",
+            OpenRequest {
+                candidate: 2,
+                include_filed: Some(true),
+            },
+        ),
+        (
+            "request-include-filed-false",
+            OpenRequest {
+                candidate: 1,
+                include_filed: Some(false),
+            },
+        ),
+    ];
+    let results = [
+        ("opened", OpenResult::Opened { filed: None }),
+        (
+            "opened-filed",
+            OpenResult::Opened {
+                filed: Some("mof-build/pcu-N16/output.cif".into()),
+            },
+        ),
+        (
+            "failed",
+            OpenResult::Failed {
+                code: SendCode::LaunchFailed,
+                message: "ChemDraft could not open the companion output.".into(),
+            },
+        ),
+    ];
+    let mut values = BTreeMap::new();
+    for (name, request) in requests {
+        values.insert(name, (true, encode(request).unwrap()));
+    }
+    for (name, result) in results {
+        values.insert(name, (false, encode(result).unwrap()));
+    }
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../packages/plugin-api/src/__fixtures__/open-companion-output");
+    let update = std::env::var("CHEMDRAFT_UPDATE_WIRE_FIXTURES").as_deref() == Ok("1");
+    if update {
+        fs::create_dir_all(&directory).unwrap();
+    }
+    for (name, (is_request, value)) in &values {
+        let path = directory.join(format!("{name}.json"));
+        if update {
+            fs::write(
+                &path,
+                format!("{}\n", serde_json::to_string_pretty(value).unwrap()),
+            )
+            .unwrap();
+        }
+        let current: Value = serde_json::from_str(
+            &fs::read_to_string(&path).unwrap_or_else(|_| panic!("Missing {}", path.display())),
+        )
+        .unwrap();
+        assert_eq!(&current, value, "{name}.json");
+        let decoded = if *is_request {
+            let (_, request) = Call::parse(json!({
+                "invocation": {"pluginId": "plugin", "commandId": "plugin.build.run", "nonce": "0".repeat(32)},
+                "method": "openCompanionOutput", "request": current
+            }))
+            .unwrap();
+            let Request::Open(request) = request else {
+                panic!("{name}.json did not decode as openCompanionOutput");
+            };
+            encode(request)
+        } else {
+            encode(serde_json::from_value::<OpenResult>(current.clone()).unwrap())
+        };
+        assert_eq!(decoded.unwrap(), current, "{name}.json round trip");
+    }
+    let mut actual: Vec<_> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    actual.sort();
+    let mut expected: Vec<_> = values.keys().map(|name| format!("{name}.json")).collect();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn handoff_warnings_share_the_same_unicode_bounds() {
     for (method, mut request) in [

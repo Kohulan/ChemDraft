@@ -1,3 +1,7 @@
+//! macOS LaunchServices takes a bundle path. We resolve its main executable again and hash it
+//! immediately before spawning `/usr/bin/open`. The bundle or Info.plist can change after its
+//! final lookup, and executable bytes can change during or after the final hash, until
+//! LaunchServices resolves the request and loads the executable.
 use super::{
     command_line::{self, OpenRoute, Pipeline, Platform},
     temp_files,
@@ -36,15 +40,28 @@ pub(super) struct ExecutableIdentity {
     extra: BTreeMap<String, Value>,
 }
 
+fn file_hash(file: &mut fs::File) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 impl ExecutableIdentity {
-    fn measure(path: PathBuf) -> io::Result<Self> {
-        let mut file = temp_files::open_plain_file(&path)?;
-        let mut hash = Sha256::new();
-        io::copy(&mut file, &mut hash)?;
+    fn measure(path: PathBuf, held: &mut Vec<fs::File>) -> io::Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let mut file = temp_files::open_plain_with(&path, &mut options)?;
+        let sha256 = file_hash(&mut file)?;
         let signing_identity = signature(&path)?;
+        held.push(file);
         Ok(Self {
             path,
-            sha256: format!("{:x}", hash.finalize()),
+            sha256,
             signing_identity,
             extra: BTreeMap::new(),
         })
@@ -104,11 +121,36 @@ pub(super) fn valid_pick(platform: Platform, path: &Path) -> bool {
     )
 }
 
+fn bundle_executable(bundle: &Path, plist: &Path) -> Result<PathBuf, Error> {
+    let name = plist_key(plist, "CFBundleExecutable").ok_or(Error::Changed)?;
+    if name.is_empty()
+        || name.chars().any(temp_files::unsafe_name_char)
+        || matches!(name.as_str(), "." | "..")
+    {
+        return Err(Error::Changed);
+    }
+    temp_files::plain_path(
+        bundle,
+        &Path::new("Contents").join("MacOS").join(name),
+        false,
+    )
+    .map_err(|_| Error::Changed)
+}
+
 impl App {
     pub(super) fn read(
         platform: Platform,
         path: &Path,
         pipeline: Option<&Pipeline>,
+    ) -> Result<Self, Error> {
+        Self::read_holding(platform, path, pipeline, &mut Vec::new())
+    }
+
+    fn read_holding(
+        platform: Platform,
+        path: &Path,
+        pipeline: Option<&Pipeline>,
+        held: &mut Vec<fs::File>,
     ) -> Result<Self, Error> {
         if !valid_pick(platform, path) {
             return Err(Error::Changed);
@@ -135,19 +177,7 @@ impl App {
                     false,
                 )
                 .map_err(|_| Error::Changed)?;
-                let executable = plist_key(&plist, "CFBundleExecutable").ok_or(Error::Changed)?;
-                if executable.is_empty()
-                    || executable.chars().any(temp_files::unsafe_name_char)
-                    || matches!(executable.as_str(), "." | "..")
-                {
-                    return Err(Error::Changed);
-                }
-                let main = temp_files::plain_path(
-                    &path,
-                    &Path::new("Contents").join("MacOS").join(executable),
-                    false,
-                )
-                .map_err(|_| Error::Changed)?;
+                let main = bundle_executable(&path, &plist)?;
                 (
                     main,
                     path.as_path(),
@@ -159,7 +189,7 @@ impl App {
             }
             _ => return Err(Error::Changed),
         };
-        let main = ExecutableIdentity::measure(main).map_err(|_| Error::Changed)?;
+        let main = ExecutableIdentity::measure(main, held).map_err(|_| Error::Changed)?;
         let companion = pipeline
             .map(|pipeline| {
                 let relative = pipeline
@@ -167,7 +197,7 @@ impl App {
                     .map_err(|_| Error::ToolMissing)?;
                 let tool = temp_files::plain_path(root, &relative, false)
                     .map_err(|_| Error::ToolMissing)?;
-                ExecutableIdentity::measure(tool).map_err(|_| Error::ToolMissing)
+                ExecutableIdentity::measure(tool, held).map_err(|_| Error::ToolMissing)
             })
             .transpose()?;
         let name = path
@@ -192,13 +222,23 @@ impl App {
         platform: Platform,
         pipeline: Option<&Pipeline>,
     ) -> Result<Self, Error> {
-        let current = Self::read(platform, &self.path, pipeline).map_err(|error| {
-            if error == Error::ToolMissing && self.identity.companion.is_some() {
-                Error::Changed
-            } else {
-                error
-            }
-        })?;
+        self.verify_holding(platform, pipeline, &mut Vec::new())
+    }
+
+    fn verify_holding(
+        &self,
+        platform: Platform,
+        pipeline: Option<&Pipeline>,
+        held: &mut Vec<fs::File>,
+    ) -> Result<Self, Error> {
+        let current =
+            Self::read_holding(platform, &self.path, pipeline, held).map_err(|error| {
+                if error == Error::ToolMissing && self.identity.companion.is_some() {
+                    Error::Changed
+                } else {
+                    error
+                }
+            })?;
         if self.path != current.path || !self.identity.matches(&current.identity) {
             return Err(Error::Changed);
         }
@@ -218,7 +258,10 @@ impl App {
         pipeline: Option<&Pipeline>,
         launch: impl FnOnce(&Self) -> T,
     ) -> Result<T, Error> {
-        let current = self.verify(platform, pipeline)?;
+        // Keep the exact handles used for hashing through the launch callback, including
+        // CreateProcess for companion steps. Windows denies writes and deletion while held.
+        let mut held = Vec::new();
+        let current = self.verify_holding(platform, pipeline, &mut held)?;
         // Hashing/signature checks take time. Look for replaced final components again before
         // handing the exact verified paths to the launcher.
         let plain = |path: &Path, directory: bool| {
@@ -243,7 +286,7 @@ impl App {
     /// Starts opening `file` in this app. Only starting it belongs in a click's launch boundary;
     /// read the receipt with `Opening::accepted` after leaving it.
     pub(super) fn open(&self, platform: Platform, file: &Path) -> io::Result<Opening> {
-        Self::start_open(
+        self.start_open(
             platform,
             command_line::open_command(
                 platform,
@@ -261,7 +304,7 @@ impl App {
         file: &Path,
         workspace_output: bool,
     ) -> io::Result<Opening> {
-        Self::start_open(
+        self.start_open(
             platform,
             command_line::companion_open_command(
                 platform,
@@ -279,14 +322,25 @@ impl App {
         use objc2_app_kit::NSRunningApplication;
         use objc2_foundation::NSString;
 
-        self.identity.bundle_id.as_deref().is_some_and(|id| {
+        self.running_bundle_matches(|id| {
             objc2::rc::autoreleasepool(|_| {
                 NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
                     id,
                 ))
                 .iter()
-                .any(|app| !app.isTerminated())
+                .filter(|app| !app.isTerminated())
+                .filter_map(|app| app.bundleURL()?.to_file_path())
+                .collect()
             })
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn running_bundle_matches(&self, lookup: impl FnOnce(&str) -> Vec<PathBuf>) -> bool {
+        self.identity.bundle_id.as_deref().is_some_and(|id| {
+            lookup(id)
+                .iter()
+                .any(|path| path.canonicalize().is_ok_and(|path| path == self.path))
         })
     }
 
@@ -296,6 +350,7 @@ impl App {
     }
 
     fn start_open(
+        &self,
         platform: Platform,
         (program, args): (PathBuf, Vec<OsString>),
     ) -> io::Result<Opening> {
@@ -316,11 +371,31 @@ impl App {
         if platform == Platform::Mac {
             // open exits after submitting the LaunchServices request. The GUI app has
             // its own lifetime, so checking this receipt does not wait on or own it.
-            return command.spawn().map(|open| Opening(Some(open)));
+            #[cfg(target_os = "macos")]
+            self.recheck_bundle_executable()?;
+            return command.spawn().map(Opening::LaunchServicesRequest);
         }
         // On Windows the process is the GUI app itself. Drop the detached process handle.
         command.spawn()?;
         Ok(Opening::started())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recheck_bundle_executable(&self) -> io::Result<()> {
+        let changed = || io::Error::new(io::ErrorKind::PermissionDenied, Error::Changed.message());
+        if self.path.canonicalize()? != self.path {
+            return Err(changed());
+        }
+        let plist =
+            temp_files::plain_path(&self.path, &Path::new("Contents").join("Info.plist"), false)?;
+        let executable = bundle_executable(&self.path, &plist).map_err(|_| changed())?;
+        if executable != self.identity.main.path
+            || file_hash(&mut temp_files::open_plain_file(&executable)?)?
+                != self.identity.main.sha256
+        {
+            return Err(changed());
+        }
+        Ok(())
     }
 }
 
@@ -329,23 +404,28 @@ impl App {
 /// the opened app, so the receipt is read outside the launch boundary and every lock. On Windows
 /// the started process is the app itself, and starting it is the receipt.
 #[must_use = "read the receipt with `accepted`, after the launch boundary"]
-pub(super) struct Opening(Option<Child>);
+pub(super) enum Opening {
+    LaunchServicesRequest(Child),
+    ProcessStarted,
+}
 
 impl Opening {
     /// An open whose start is its receipt.
     pub(super) fn started() -> Self {
-        Self(None)
+        Self::ProcessStarted
     }
 
     pub(super) fn accepted(self) -> io::Result<()> {
-        let Some(mut open) = self.0 else {
+        // Both success paths are receipts for sending a request. Neither platform supplies
+        // an acknowledgment that the destination actually read the document.
+        let Self::LaunchServicesRequest(mut open) = self else {
             return Ok(());
         };
         if open.wait()?.success() {
             Ok(())
         } else {
             Err(io::Error::other(
-                "LaunchServices rejected the handoff file.",
+                "LaunchServices rejected the request to open the handoff file.",
             ))
         }
     }
@@ -518,4 +598,95 @@ fn signature(path: &Path) -> io::Result<Option<String>> {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn signature(_path: &Path) -> io::Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod tests {
+    use super::*;
+    use temp_files::TestDirectory;
+
+    #[cfg(target_os = "macos")]
+    fn bundle(path: &Path) -> App {
+        let contents = path.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::copy("/usr/bin/true", contents.join("MacOS").join("Test")).unwrap();
+        fs::write(contents.join("Info.plist"),
+            r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.test.copy</string><key>CFBundleExecutable</key><string>Test</string></dict></plist>"#).unwrap();
+        App::read(Platform::Mac, path, None).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_running_copy_with_the_same_identifier_uses_the_cold_start_route() {
+        let parent = TestDirectory::new();
+        let selected = bundle(&parent.0.join("Selected.app"));
+        let other = bundle(&parent.0.join("Other.app"));
+        let route = |running: &App| {
+            command_line::companion_open_command(
+                Platform::Mac,
+                &selected.path,
+                &selected.identity.main.path,
+                Path::new("result.cif"),
+                true,
+                || {
+                    selected.running_bundle_matches(|id| {
+                        assert_eq!(Some(id), running.identity.bundle_id.as_deref());
+                        vec![running.path.clone()]
+                    })
+                },
+            )
+            .1
+        };
+        assert_eq!(route(&other)[2], "--args");
+        assert_eq!(route(&selected)[2], "--");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bundle_replacement_after_verification_is_refused_before_open_starts() {
+        let parent = TestDirectory::new();
+        let target = bundle(&parent.0.join("Selected.app"));
+        let result = target
+            .with_verified_launch(Platform::Mac, None, |verified| {
+                let replacement = parent.0.join("replacement");
+                fs::write(&replacement, "changed").unwrap();
+                fs::rename(replacement, &verified.identity.main.path).unwrap();
+                verified.start_open(Platform::Mac, ("/usr/bin/true".into(), vec![]))
+            })
+            .unwrap();
+        assert_eq!(result.err().unwrap().to_string(), Error::Changed.message());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_launchservices_receipt_reports_a_rejected_open_request() {
+        let child = Command::new("/usr/bin/false").spawn().unwrap();
+        assert_eq!(
+            Opening::LaunchServicesRequest(child)
+                .accepted()
+                .unwrap_err()
+                .to_string(),
+            "LaunchServices rejected the request to open the handoff file."
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_executable_cannot_be_replaced_or_written_until_launch_returns() {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let parent = TestDirectory::new();
+        let exe = parent.0.join("chosen.exe");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let target = App::read(Platform::Windows, &exe, None).unwrap();
+        let replacement = parent.0.join("replacement.exe");
+        fs::write(&replacement, "replacement").unwrap();
+        target
+            .with_verified_launch(Platform::Windows, None, |_| {
+                assert!(fs::rename(&replacement, &exe).is_err());
+                let write = fs::OpenOptions::new().write(true).open(&exe).unwrap_err();
+                assert_eq!(write.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+            })
+            .unwrap();
+        fs::rename(replacement, exe).unwrap();
+    }
 }

@@ -39,7 +39,9 @@ export function appHandoffResultStatus(
     const result = PluginHandoffSendFileResultSchema.safeParse(reply);
     if (!result.success) return invalid();
     switch (result.data.status) {
-      case "sent": return { kind: "confirmed", message: "Opened the handoff file in the chosen app." };
+      // The host hands the file to the app with an open request; whether the app then opened it is
+      // the app's own business, so the status says what ChemDraft did, not what the app did.
+      case "sent": return { kind: "confirmed", message: "Sent the handoff file to the chosen app." };
       case "declined": return { kind: "cancelled", message: "App handoff cancelled." };
       case "failed": return problem(`App handoff failed: ${boundedHandoffText(result.data.message)}`);
     }
@@ -57,9 +59,9 @@ export function appHandoffResultStatus(
         // API 0.1.29: name the attempt count only when the host actually retried.
         const built = result.data.attempts && result.data.attempts > 1
           ? `Build completed after ${result.data.attempts} attempts` : "Build completed";
-        if (result.data.opened) return { kind: "confirmed", message: `${built} and opened in the chosen app.` };
+        if (result.data.opened) return { kind: "confirmed", message: `${built} and sent to the chosen app.` };
         if ("openOutput" in request && request.openOutput) {
-          return { kind: "confirmed", message: `${built}, but the chosen app could not open it.` };
+          return { kind: "confirmed", message: `${built}, but ChemDraft could not send it to the chosen app.` };
         }
         return { kind: "confirmed", message: `${built}.` };
       }
@@ -81,7 +83,7 @@ export function appHandoffResultStatus(
     const result = PluginHandoffOpenCompanionOutputResultSchema.safeParse(reply);
     if (!result.success) return invalid();
     return result.data.status === "opened"
-      ? { kind: "confirmed", message: "Opened the companion output in the chosen app." }
+      ? { kind: "confirmed", message: "Sent the companion output to the chosen app." }
       : problem(boundedHandoffText(result.data.message));
   }
   // An unavailable app from a status probe can be replaced by the picker.

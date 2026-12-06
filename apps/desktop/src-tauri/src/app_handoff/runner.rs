@@ -14,9 +14,12 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -41,7 +44,7 @@ impl Failure {
         let tail = tail.trim();
         let stderr_tail = if tail.is_empty() {
             None
-        } else if path_like(tail) {
+        } else if path_like(&String::from_utf8_lossy(stderr)) {
             Some("[Companion diagnostic contains a local path.]".into())
         } else {
             let mut end = tail.len().min(STDERR_TAIL_BYTES);
@@ -76,6 +79,87 @@ pub(super) struct RunFiles<'a> {
     pub workspace: Option<&'a Path>,
 }
 
+pub(super) trait Stop: Sync {
+    fn stopped(&self) -> bool;
+}
+
+impl Stop for AtomicBool {
+    fn stopped(&self) -> bool {
+        self.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct InvocationLimit<'a> {
+    quitting: &'a AtomicBool,
+    cancelled: Option<tokio::sync::watch::Receiver<bool>>,
+    pub deadline: Instant,
+}
+
+impl<'a> InvocationLimit<'a> {
+    pub(super) fn new(
+        quitting: &'a AtomicBool,
+        arm: &super::arming::Arm,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            quitting,
+            cancelled: arm.is_assistant().then(|| arm.cancellation()),
+            deadline: if arm.is_assistant() {
+                deadline.min(arm.deadline())
+            } else {
+                deadline
+            },
+        }
+    }
+}
+
+impl Stop for InvocationLimit<'_> {
+    fn stopped(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
+            || self.cancelled.as_ref().is_some_and(|end| *end.borrow())
+    }
+}
+
+// These are the shared plugin tool result limits (PluginRequestLimits).
+const RESULT_BYTES: usize = 8 * 1024 * 1024;
+const RESULT_NODES: usize = 250_000;
+const RESULT_LIMIT: &str =
+    "The combined companion reports exceed the 8 MiB or 250,000 JSON node response limit.";
+
+#[derive(Default)]
+pub(super) struct ReportBudget {
+    bytes: usize,
+    nodes: usize,
+}
+
+impl ReportBudget {
+    pub(super) fn charge(
+        &mut self,
+        fragment: &impl serde::Serialize,
+        extra_bytes: usize,
+    ) -> Result<(), Failure> {
+        fn nodes(value: &Value) -> usize {
+            1 + match value {
+                Value::Object(values) => values.values().map(nodes).sum::<usize>(),
+                Value::Array(values) => values.iter().map(nodes).sum(),
+                _ => 0,
+            }
+        }
+        let value = serde_json::to_value(fragment).expect("serializable companion report");
+        self.bytes += serde_json::to_vec(&value).expect("serializable JSON").len() + extra_bytes;
+        self.nodes += nodes(&value);
+        self.check()
+    }
+
+    pub(super) fn check(&self) -> Result<(), Failure> {
+        if self.bytes > RESULT_BYTES || self.nodes > RESULT_NODES {
+            Err(Failure::new(RunCode::BadOutput, RESULT_LIMIT))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub(super) const PIPELINE_LIMIT: Duration = Duration::from_secs(600);
 
 /// Run every declared step once. `deadline` is at most `PIPELINE_LIMIT` from the start; a retry
@@ -85,13 +169,25 @@ pub(super) fn run(
     build: &ApprovedBuild,
     files: RunFiles<'_>,
     start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
-    stopped: &AtomicBool,
+    stopped: &dyn Stop,
     deadline: Instant,
 ) -> Result<Completed, Failure> {
     let values = Values {
         combination: &build.combination,
         parameters: build.options.parameters.as_ref(),
     };
+    let mut budget = ReportBudget::default();
+    budget.charge(
+        &super::wire::RunResult::Done {
+            steps: Vec::new(),
+            opened: false,
+            sequence: build
+                .retry
+                .as_ref()
+                .map(|_| super::wire::Sequence::after(1)),
+        },
+        0,
+    )?;
     run_range(
         pipeline,
         values,
@@ -99,7 +195,7 @@ pub(super) fn run(
         start_step,
         stopped,
         deadline,
-        0..pipeline.steps.len(),
+        (0..pipeline.steps.len(), &mut budget),
     )
     .map_err(|(_, failure)| failure)
 }
@@ -111,9 +207,9 @@ pub(super) fn run_range(
     values: Values<'_>,
     files: RunFiles<'_>,
     start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
-    stopped: &AtomicBool,
+    stopped: &dyn Stop,
     deadline: Instant,
-    range: Range<usize>,
+    (range, budget): (Range<usize>, &mut ReportBudget),
 ) -> Result<Completed, (Vec<StepResult>, Failure)> {
     let mut results = Vec::new();
     let output = execute_steps(
@@ -123,7 +219,7 @@ pub(super) fn run_range(
         start_step,
         stopped,
         deadline,
-        (&mut results, range),
+        (&mut results, range, budget),
     );
     match output {
         Ok(output) => Ok(Completed {
@@ -139,15 +235,14 @@ fn execute_steps(
     values: Values<'_>,
     files: RunFiles<'_>,
     mut start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
-    stopped: &AtomicBool,
+    stopped: &dyn Stop,
     deadline: Instant,
-    (results, range): (&mut Vec<StepResult>, Range<usize>),
+    (results, range, budget): (&mut Vec<StepResult>, Range<usize>, &mut ReportBudget),
 ) -> Result<Option<Output>, Failure> {
     let mut previous = None;
     let mut final_output = None;
     let mut selected_output = None;
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
-    let started = SystemTime::now();
     for index in range {
         let step = &pipeline.steps[index];
         let temp = files.temp;
@@ -186,29 +281,31 @@ fn execute_steps(
         }
         check_launch_time(deadline, stopped)?;
         let mut child = start_step(&rendered.args, &temp.root, index == 0, deadline)?;
-        let remaining = Duration::from_secs(step.timeout_seconds)
-            .min(deadline.saturating_duration_since(Instant::now()));
-        let captured = child.capture(remaining, stopped).map_err(|error| {
-            let (code, message) = match error {
-                CaptureError::Timeout => {
-                    (RunCode::Timeout, "exceeded its time limit or was stopped")
-                }
-                CaptureError::Limit => (
-                    RunCode::BadOutput,
-                    "exceeded the 1 MiB stdout or 256 KiB stderr limit",
-                ),
-                CaptureError::Io => (
-                    RunCode::BadOutput,
-                    "could not be supervised or its output could not be read",
-                ),
-            };
-            Failure::new(code, format!("Companion step \"{}\" {message}.", step.id)).step(
-                &step.id,
-                None,
-                None,
-                &[],
-            )
-        })?;
+        let step_deadline =
+            deadline.min(Instant::now() + Duration::from_secs(step.timeout_seconds));
+        let captured = child
+            .capture_until(step_deadline, stopped, |child, _| child.try_wait())
+            .map_err(|error| {
+                let (code, message) = match error {
+                    CaptureError::Timeout => {
+                        (RunCode::Timeout, "exceeded its time limit or was stopped")
+                    }
+                    CaptureError::Limit => (
+                        RunCode::BadOutput,
+                        "exceeded the 1 MiB stdout or 256 KiB stderr limit",
+                    ),
+                    CaptureError::Io => (
+                        RunCode::BadOutput,
+                        "could not be supervised or its output could not be read",
+                    ),
+                };
+                Failure::new(code, format!("Companion step \"{}\" {message}.", step.id)).step(
+                    &step.id,
+                    None,
+                    None,
+                    &[],
+                )
+            })?;
         let open = pipeline.open.as_ref().filter(|open| open.step == step.id);
         let parsed = parse_output(&captured.stdout, open.map(|open| open.json_field.as_str()));
         if !captured.status.success() {
@@ -268,7 +365,6 @@ fn execute_steps(
                         files.workspace.ok_or("requires a companion workspace")?,
                         Path::new(path),
                         open.extension,
-                        started,
                     )
                 });
             selected_output = Some(Output::Workspace(result.map_err(|reason| {
@@ -294,10 +390,12 @@ fn execute_steps(
             }
             final_output = Some(Output::Temporary(path.clone()));
         }
-        results.push(StepResult {
+        let report = StepResult {
             id: step.id.clone(),
             json,
-        });
+        };
+        budget.charge(&report, usize::from(!results.is_empty()))?;
+        results.push(report);
     }
     Ok(if pipeline.open.is_some() {
         selected_output
@@ -306,8 +404,8 @@ fn execute_steps(
     })
 }
 
-pub(super) fn check_launch_time(deadline: Instant, stopped: &AtomicBool) -> Result<(), Failure> {
-    if Instant::now() >= deadline || stopped.load(Ordering::Acquire) {
+pub(super) fn check_launch_time(deadline: Instant, stopped: &dyn Stop) -> Result<(), Failure> {
+    if Instant::now() >= deadline || stopped.stopped() {
         return Err(Failure::new(
             RunCode::Timeout,
             "The companion pipeline ended before its next step.",
@@ -372,10 +470,104 @@ fn isolated_command(program: &Path, args: &[OsString], cwd: &Path) -> Command {
     command
 }
 
-pub(super) struct ChildProcess {
+/// Capture and quit share the child handle. The lock keeps a Unix group id reserved
+/// until the final group sweep and reap, so quit cannot signal a recycled pid.
+struct ProcessTree {
     child: Child,
+    reaped: Option<ExitStatus>,
     #[cfg(windows)]
     job: super::windows_process::WindowsJob,
+}
+
+impl ProcessTree {
+    fn kill(&mut self) {
+        if self.reaped.is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        platform::kill_process_tree(self.child.id());
+        #[cfg(windows)]
+        self.job.terminate();
+        let _ = self.child.kill();
+    }
+
+    fn poll(
+        &mut self,
+        poll: impl FnOnce(&mut Child) -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<Option<ExitStatus>> {
+        if self.reaped.is_some() {
+            return Ok(self.reaped);
+        }
+        #[cfg(unix)]
+        if !platform::sweep_exited_process_group(self.child.id(), false)? {
+            return Ok(None);
+        }
+        self.reaped = poll(&mut self.child)?;
+        #[cfg(windows)]
+        if self.reaped.is_some() {
+            self.job.terminate();
+        }
+        Ok(self.reaped)
+    }
+}
+
+pub(super) struct ChildProcess {
+    tree: Arc<Mutex<ProcessTree>>,
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        if self.tree.lock().unwrap().reaped.is_none() {
+            self.terminate();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveProcesses {
+    trees: Mutex<Vec<Weak<Mutex<ProcessTree>>>>,
+    closed: AtomicBool,
+}
+
+impl LiveProcesses {
+    // Register in the same critical section as spawn. The Windows force-exit watchdog can
+    // close this registry independently of arms, menus, consent I/O or the event loop.
+    pub(super) fn start(
+        &self,
+        spawn: impl FnOnce() -> Result<ChildProcess, Failure>,
+    ) -> Result<ChildProcess, Failure> {
+        let mut trees = self.trees.lock().unwrap();
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Failure::new(RunCode::Timeout, "ChemDraft is quitting."));
+        }
+        let process = spawn()?;
+        trees.retain(|tree| tree.strong_count() > 0);
+        trees.push(Arc::downgrade(&process.tree));
+        Ok(process)
+    }
+
+    pub(super) fn close(&self) {
+        let trees = {
+            let trees = self.trees.lock().unwrap();
+            self.closed.store(true, Ordering::Relaxed);
+            trees.iter().filter_map(Weak::upgrade).collect()
+        };
+        terminate_trees(trees);
+    }
+}
+
+fn terminate_trees(mut trees: Vec<Arc<Mutex<ProcessTree>>>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for tree in &trees {
+        tree.lock().unwrap().kill();
+    }
+    while !trees.is_empty() {
+        trees.retain(|tree| !matches!(tree.lock().unwrap().poll(Child::try_wait), Ok(Some(_))));
+        if Instant::now() >= deadline || trees.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -394,7 +586,7 @@ pub(super) struct Captured {
 
 struct CaptureLimits<'a> {
     deadline: Instant,
-    stopped: &'a AtomicBool,
+    stopped: &'a dyn Stop,
     exceeded: AtomicBool,
     /// How many of the two pipe readers have returned, whatever their result.
     drained: AtomicUsize,
@@ -404,7 +596,7 @@ impl CaptureLimits<'_> {
     fn check(&self) -> Result<(), CaptureError> {
         if self.exceeded.load(Ordering::Acquire) {
             Err(CaptureError::Limit)
-        } else if self.stopped.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+        } else if self.stopped.stopped() || Instant::now() >= self.deadline {
             Err(CaptureError::Timeout)
         } else {
             Ok(())
@@ -432,7 +624,7 @@ impl ChildProcess {
         args: &[OsString],
         cwd: &Path,
         deadline: Instant,
-        stopped: &AtomicBool,
+        stopped: &dyn Stop,
     ) -> Result<Self, Failure> {
         let command = isolated_command(program, args, cwd);
         check_launch_time(deadline, stopped)?;
@@ -465,9 +657,12 @@ impl ChildProcess {
         #[cfg(not(windows))]
         let (child, ()) = Self::start(command, |_| Ok(()), Box::new(Child::try_wait))?;
         Ok(Self {
-            child,
-            #[cfg(windows)]
-            job,
+            tree: Arc::new(Mutex::new(ProcessTree {
+                child,
+                reaped: None,
+                #[cfg(windows)]
+                job,
+            })),
         })
     }
 
@@ -505,10 +700,11 @@ impl ChildProcess {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn capture(
         &mut self,
         timeout: Duration,
-        stopped: &AtomicBool,
+        stopped: &dyn Stop,
     ) -> Result<Captured, CaptureError> {
         self.capture_polling(timeout, stopped, |child, _| child.try_wait())
     }
@@ -516,16 +712,31 @@ impl ChildProcess {
     /// `capture`, with `poll` in place of `Child::try_wait` for seeing the child's exit, so a
     /// test can order a stop against it. `poll` is also told whether both pipe readers have
     /// returned, so a test can hold the exit back until they have.
+    #[cfg(test)]
     pub(super) fn capture_polling(
         &mut self,
         timeout: Duration,
-        stopped: &AtomicBool,
+        stopped: &dyn Stop,
         poll: impl FnMut(&mut Child, bool) -> io::Result<Option<ExitStatus>>,
     ) -> Result<Captured, CaptureError> {
-        let stdout = self.child.stdout.take().expect("piped companion stdout");
-        let stderr = self.child.stderr.take().expect("piped companion stderr");
+        self.capture_until(Instant::now() + timeout, stopped, poll)
+    }
+
+    fn capture_until(
+        &mut self,
+        deadline: Instant,
+        stopped: &dyn Stop,
+        poll: impl FnMut(&mut Child, bool) -> io::Result<Option<ExitStatus>>,
+    ) -> Result<Captured, CaptureError> {
+        let (stdout, stderr) = {
+            let mut tree = self.tree.lock().unwrap();
+            (
+                tree.child.stdout.take().expect("piped companion stdout"),
+                tree.child.stderr.take().expect("piped companion stderr"),
+            )
+        };
         let limits = CaptureLimits {
-            deadline: Instant::now() + timeout,
+            deadline,
             stopped,
             exceeded: AtomicBool::new(false),
             drained: AtomicUsize::new(0),
@@ -547,9 +758,7 @@ impl ChildProcess {
             let status = status?;
             let stdout = stdout.map_err(|_| CaptureError::Io)??;
             let stderr = stderr.map_err(|_| CaptureError::Io)??;
-            if limits.exceeded.load(Ordering::Acquire) {
-                return Err(CaptureError::Limit);
-            }
+            limits.check()?;
             Ok(Captured {
                 status,
                 stdout,
@@ -568,27 +777,16 @@ impl ChildProcess {
                 self.terminate();
                 return Err(error);
             }
-            #[cfg(unix)]
-            match platform::sweep_exited_process_group(self.child.id(), false) {
-                Ok(false) => {
-                    limits.pause();
-                    continue;
-                }
-                Ok(true) => {}
-                Err(_) => {
-                    self.terminate();
-                    return Err(CaptureError::Io);
-                }
-            }
-            match poll(&mut self.child, limits.drained.load(Ordering::Acquire) == 2) {
+            let status = self
+                .tree
+                .lock()
+                .unwrap()
+                .poll(|child| poll(child, limits.drained.load(Ordering::Acquire) == 2));
+            match status {
                 Ok(Some(status)) => {
-                    #[cfg(windows)]
-                    self.job.terminate();
                     // A stop set after the check above wins over an exit seen only now, so a
                     // quit can never be reported as the step finishing normally.
-                    if limits.stopped.load(Ordering::Acquire) {
-                        return Err(CaptureError::Timeout);
-                    }
+                    limits.check()?;
                     return Ok(status);
                 }
                 Ok(None) => limits.pause(),
@@ -601,14 +799,7 @@ impl ChildProcess {
     }
 
     fn terminate(&mut self) {
-        #[cfg(unix)]
-        platform::kill_process_tree(self.child.id());
-        #[cfg(windows)]
-        self.job.terminate();
-        let _ = self.child.kill();
-        #[cfg(unix)]
-        let _ = platform::sweep_exited_process_group(self.child.id(), true);
-        let _ = self.child.wait();
+        terminate_trees(vec![self.tree.clone()]);
     }
 }
 
@@ -700,7 +891,7 @@ pub(super) fn parse_output(
 
 fn redact(value: &mut Value, depth: usize, nodes: &mut usize) -> bool {
     *nodes += 1;
-    if depth > 32 || *nodes > 250_000 {
+    if depth > 32 || *nodes > RESULT_NODES {
         return false;
     }
     match value {
@@ -731,7 +922,63 @@ pub(super) fn path_like(text: &str) -> bool {
     // Keep crystallography strings such as P2(1)/c and ordinary numeric fractions.
     text.contains('\\')
         || text.contains("file:")
-        || text
-            .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '=' | '(' | '['))
-            .any(|word| word.starts_with('/') || word.as_bytes().get(1..3) == Some(b":/"))
+        || text.char_indices().any(|(index, ch)| {
+            ch == '/'
+                && text[..index].chars().next_back().is_none_or(|previous| {
+                    // Parenthesized screw axes can precede a glide plane or mirror planes.
+                    let screw_axis = previous == ')'
+                        && text[..index - 1]
+                            .rsplit_once('(')
+                            .is_some_and(|(axis, subscript)| {
+                                axis.ends_with(|c: char| c.is_ascii_digit())
+                                    && !subscript.is_empty()
+                                    && subscript.bytes().all(|c| c.is_ascii_digit())
+                            });
+                    !previous.is_alphanumeric() && !screw_axis
+                })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_redact_punctuation_adjacent_paths_in_json_and_stderr() {
+        for (text, redacted) in [
+            ("Saved:/Users/name/x.cif", true),
+            ("output:/Users/My Files/x.cif", true),
+            (r"output:C:\Users\name\x.cif", true),
+            (r"Saved:\\server\share\x.cif", true),
+            ("Saved:C:/Users/name/file.cif", true),
+            ("error,/private/tmp/file", true),
+            ("details—/Users/name/x.cif", true),
+            ("P2(1)/c", false),
+            ("P6(3)/mmc", false),
+            ("1/2", false),
+            ("P2(1)/c at 1/2 occupancy", false),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"message":text})).unwrap();
+            let (value, _) = parse_output(&bytes, None).unwrap();
+            assert_eq!(
+                value["message"],
+                if redacted { REDACTED_PATH } else { text }
+            );
+            let failure = Failure::new(RunCode::ExitNonzero, "failed").step(
+                "build",
+                Some(1),
+                None,
+                text.as_bytes(),
+            );
+            let stderr = failure.diagnostic.unwrap().stderr_tail.unwrap();
+            assert_eq!(
+                stderr,
+                if redacted {
+                    "[Companion diagnostic contains a local path.]"
+                } else {
+                    text
+                }
+            );
+        }
+    }
 }

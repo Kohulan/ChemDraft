@@ -127,12 +127,124 @@ fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
         .sqrt()
 }
 
+const AMBIGUOUS_STEREO: &str =
+    "Companion retry refused because the coordinates change stereochemistry or leave it ambiguous.";
+type Point = [f64; 3];
+
+fn difference(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+enum Stereo {
+    Tetrahedron([usize; 4]),
+    DoubleBond([usize; 4]),
+}
+
+impl Stereo {
+    fn sign(&self, positions: &[Point]) -> Option<bool> {
+        let value = match self {
+            Self::Tetrahedron(indices) => {
+                let [a, b, c, d] = indices.map(|i| positions[i]);
+                // Signed volume of the four neighbours, in cubic ångströms.
+                dot(difference(a, d), cross(difference(b, d), difference(c, d))) / 6.0
+            }
+            Self::DoubleBond(indices) => {
+                let [a, b, c, d] = indices.map(|i| positions[i]);
+                let axis = difference(c, b);
+                let left = cross(axis, difference(a, b));
+                let right = cross(axis, difference(d, c));
+                // E/Z is the sign of cos(dihedral): an ordinary planar alkene has |cos| = 1.
+                // A collinear substituent gives a zero normal and an undefined dihedral.
+                let left_area = dot(left, left).sqrt();
+                let right_area = dot(right, right).sqrt();
+                if left_area < 1e-4 || right_area < 1e-4 {
+                    return None;
+                }
+                dot(left, right) / (left_area * right_area)
+            }
+        };
+        // Refuse values at the sign boundary and non-finite results of coordinate arithmetic.
+        (value.is_finite() && value.abs() > 1e-4).then(|| value.is_sign_positive())
+    }
+}
+
+fn stereo_checks(first: &str, origin: &[Point]) -> Result<Vec<(Stereo, bool)>, &'static str> {
+    let mut neighbours = vec![Vec::new(); origin.len()];
+    let mut doubles = Vec::new();
+    // composition() has already validated the zero-based bond records and their endpoints.
+    for line in first
+        .lines()
+        .skip(2 + origin.len())
+        .filter(|line| !line.trim().is_empty())
+    {
+        let mut fields = line.split_ascii_whitespace();
+        let a: usize = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or(NOT_SAME_LAYOUT)?;
+        let b: usize = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or(NOT_SAME_LAYOUT)?;
+        neighbours[a].push(b);
+        neighbours[b].push(a);
+        if fields.next() == Some("D") {
+            doubles.push((a, b));
+        }
+    }
+    let mut checks = Vec::new();
+    let measured = |centre: Stereo| {
+        let sign = centre.sign(origin).ok_or(AMBIGUOUS_STEREO)?;
+        Ok::<_, &'static str>((centre, sign))
+    };
+    for adjacent in &mut neighbours {
+        adjacent.sort_unstable();
+        if adjacent.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(AMBIGUOUS_STEREO);
+        }
+        if let &[a, b, c, d] = adjacent.as_slice() {
+            checks.push(measured(Stereo::Tetrahedron([a, b, c, d]))?);
+        }
+    }
+    for (b, c) in doubles {
+        if neighbours[b].len() == 1 || neighbours[c].len() == 1 {
+            continue;
+        }
+        // Avoid quadratic expansion of an untrusted high-degree bond graph. Each stored
+        // torsion in a normal alkene has one of at most two substituents at either end.
+        if (neighbours[b].len() - 1).saturating_mul(neighbours[c].len() - 1)
+            > first.len().saturating_sub(checks.len())
+        {
+            return Err("The companion retry input defines too many double-bond torsions.");
+        }
+        for &a in neighbours[b].iter().filter(|&&a| a != c) {
+            for &d in neighbours[c].iter().filter(|&&d| d != b) {
+                checks.push(measured(Stereo::DoubleBond([a, b, c, d]))?);
+            }
+        }
+    }
+    Ok(checks)
+}
+
 /// Every alternative must be the first input with only atom coordinates changed (see `positions`),
 /// must move no atom more than `MAX_DISPLACEMENT` from the first input, and must move at least one
 /// atom from where every earlier input has it. Returns the inputs in attempt order.
 pub(super) fn variants(first: &Input, retry: &Retry) -> Result<Vec<Input>, String> {
     let expected = dialogs::composition(first)?;
     let origin = positions(&first.text, &first.text, expected.atom_count).ok_or(NOT_SAME_LAYOUT)?;
+    let stereo = stereo_checks(&first.text, &origin)?;
     let mut inputs = vec![first.clone()];
     let mut placed = vec![origin.clone()];
     for text in &retry.inputs {
@@ -150,6 +262,12 @@ pub(super) fn variants(first: &Input, retry: &Retry) -> Result<Vec<Input>, Strin
         }
         if placed.contains(&atoms) {
             return Err(NOT_MOVED.into());
+        }
+        if stereo
+            .iter()
+            .any(|(centre, sign)| centre.sign(&atoms) != Some(*sign))
+        {
+            return Err(AMBIGUOUS_STEREO.into());
         }
         placed.push(atoms);
         inputs.push(input);
@@ -222,5 +340,65 @@ pub(super) fn run_sequence<A, E>(
             Ok(completed) if started < variants && retry(&completed) => drop(completed),
             outcome => return (started, outcome),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(first: &str, alternatives: Vec<String>) -> Result<Vec<Input>, String> {
+        let first = Input {
+            extension: wire::Extension::Xyz,
+            text: first.to_owned(),
+        };
+        variants(
+            &first,
+            &Retry {
+                inputs: alternatives,
+                when: RetryCondition {
+                    step: "build".into(),
+                    label: "Quality".into(),
+                    not_equal: 0.0,
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn tetrahedral_retries_require_a_defined_and_preserved_signed_volume() {
+        // Four distinct ligands in a fixed order. The Br height sets the sign.
+        let flat =
+            "5\n\nC 0 0 0\nF 1 0 0\nCl 0 1 0\nH -1 0 0\nBr 0 -1 0.02\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n";
+        let height = |z: &str| flat.replace("Br 0 -1 0.02", &format!("Br 0 -1 {z}"));
+        for (first, alt) in [
+            (height("0.02"), height("-0.02")),
+            (height("0.000001"), height("0.02")),
+            (height("0.02"), height("0.000001")),
+        ] {
+            assert_eq!(check(&first, vec![alt]).unwrap_err(), AMBIGUOUS_STEREO);
+        }
+        let tetra = "5\n\nC 0 0 0\nF 1 1 1\nCl -1 -1 1\nH -1 1 -1\nBr 1 -1 -1\n0 4 S\n0 1 S\n0 3 S\n0 2 S\n";
+        assert!(check(tetra, vec![tetra.replace("F 1 1 1", "F 1 1 1.03")]).is_ok());
+    }
+
+    #[test]
+    fn every_double_bond_substituent_pair_preserves_its_torsion_in_every_retry() {
+        let cis =
+            "5\n\nC 0 0 0\nC 1 0 0\nF 0 1 0\nCl 1 1 0\nH 1 -0.02 0\n0 1 D\n0 2 S\n1 3 S\n1 4 S\n";
+        let valid = cis.replace("Cl 1 1 0", "Cl 1 1.04 0");
+        assert!(check(cis, vec![valid.clone()]).is_ok());
+        for h in ["H 1 0.02 0", "H 1 0.000001 0.02", "H 1 0 0"] {
+            let changed = cis.replace("H 1 -0.02 0", h);
+            assert_eq!(
+                check(cis, vec![valid.clone(), changed]).unwrap_err(),
+                AMBIGUOUS_STEREO
+            );
+        }
+        let ambiguous = cis.replace("H 1 -0.02 0", "H 1 0 0.02");
+        assert_eq!(
+            check(&ambiguous, vec![valid]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
     }
 }

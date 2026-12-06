@@ -1605,8 +1605,10 @@ shimmed. This grants no additional permissions or network access.
 
 Declare `apiVersion: "^0.1.29"` and `setup: true` in your manifest and supply
 `onSetup?: (context: PluginSetupContext) => void | Promise<void>` in the worker registration.
-ChemDraft runs setup after installing or updating the package and retries incomplete setup on the next
-enable or app launch. In Add or Remove Plugins, users can select **Set Up <plugin name>…** to run it again.
+ChemDraft runs setup after installing or updating the package. A timeout or error leaves setup incomplete
+and is retried on the next enable or app launch. Cancelling the picker records a declined receipt,
+which suppresses automatic retry for that version. In Add or Remove Plugins, users can select
+**Set Up <plugin name>…** to run declined setup again.
 
 The setup context exposes the same per-plugin `storage` as commands when the manifest declares
 `plugin.storage`. It exposes only `apps.chooseApp` from the app handoff API, gated by both
@@ -1615,8 +1617,7 @@ opaque app ID in setup and read it from storage in later commands and shared ass
 can use that ID with the same native app-choice store and the usual operation consent. The macOS
 and Windows picker is owned by the document window. Await each chooser call within `onSetup`.
 The host ends the chooser grant when setup returns or reaches its five-minute deadline. Each chooser
-has at most four minutes. A cancelled picker, timeout, or thrown error leaves setup incomplete and
-the package installed.
+has at most four minutes. A cancelled picker, timeout, or thrown error leaves the package installed.
 
 ```ts
 runPluginWorker({

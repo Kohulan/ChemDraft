@@ -59,14 +59,14 @@ describe("native app handoff relay", () => {
       );
     native.mockResolvedValueOnce({ status: "sent" });
     await relay("sendFile", request);
-    expect(status).toHaveBeenLastCalledWith("Opened the handoff file in the chosen app.");
+    expect(status).toHaveBeenLastCalledWith("Sent the handoff file to the chosen app.");
     const build = { appId: "opaque", pipeline: "mofBuild", combination: "pcu-N16-2x2x2" };
     native.mockResolvedValueOnce({ status: "done", opened: false, steps: [] });
     await relay("runCompanion", build);
     expect(status).toHaveBeenLastCalledWith("Build completed.");
     native.mockResolvedValueOnce({ status: "done", opened: false, steps: [] });
     await relay("runCompanion", { ...build, openOutput: true });
-    expect(status).toHaveBeenLastCalledWith("Build completed, but the chosen app could not open it.");
+    expect(status).toHaveBeenLastCalledWith("Build completed, but ChemDraft could not send it to the chosen app.");
     native.mockResolvedValueOnce({ status: "failed", code: "timeout", message: "Companion step build timed out.",
       diagnostic: { step: "build", stderrTail: "private diagnostic" } });
     await relay("runCompanion", build);
@@ -74,10 +74,10 @@ describe("native app handoff relay", () => {
     // API 0.1.29: the status names the attempt count only when the host retried.
     native.mockResolvedValueOnce({ status: "done", opened: true, steps: [], attempts: 1, variant: 0 });
     await relay("runCompanion", { ...build, openOutput: true });
-    expect(status).toHaveBeenLastCalledWith("Build completed and opened in the chosen app.");
+    expect(status).toHaveBeenLastCalledWith("Build completed and sent to the chosen app.");
     native.mockResolvedValueOnce({ status: "done", opened: true, steps: [], attempts: 3, variant: 2 });
     await relay("runCompanion", { ...build, openOutput: true });
-    expect(status).toHaveBeenLastCalledWith("Build completed after 3 attempts and opened in the chosen app.");
+    expect(status).toHaveBeenLastCalledWith("Build completed after 3 attempts and sent to the chosen app.");
     native.mockResolvedValueOnce({ status: "failed", code: "exit-nonzero", message: "Companion step \"build\" exited unsuccessfully.",
       attempts: 2, variant: 1 });
     await relay("runCompanion", build);
@@ -88,6 +88,11 @@ describe("native app handoff relay", () => {
     native.mockResolvedValueOnce({ status: "declined" });
     await relay("runCompanion", build);
     expect(status).toHaveBeenLastCalledWith("Companion build cancelled.");
+    // ChemDraft reports what it did (sent an open request), never that the app opened the file.
+    native.mockResolvedValueOnce({ status: "opened" });
+    await relay("openCompanionOutput", { candidate: 0 });
+    expect(status).toHaveBeenLastCalledWith("Sent the companion output to the chosen app.");
+    for (const message of status.mock.calls.map(([text]) => String(text))) expect(message).not.toMatch(/\bopened\b|could not open/i);
     native.mockResolvedValueOnce({ status: "cancelled" });
     await relay("chooseApp", { purpose: "Choose an app" });
     expect(status).toHaveBeenLastCalledWith("App selection cancelled.");

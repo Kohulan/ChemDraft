@@ -1138,9 +1138,20 @@ export interface PluginHostExternalTools {
   cancelAllForPlugin(pluginId: string): void;
 }
 
+/**
+ * What a plugin command's Send captured for a legacy assistant request: the document instance and
+ * its snapshot, and the selection, all read when the command started. `beginRequest` binds to these,
+ * never to whatever tab is active when the Worker gets round to calling it.
+ */
+export interface AssistantSendCapture {
+  document: RequestDocument;
+  snapshot: ChemDraftDocument | undefined;
+  selection?: ReturnType<NonNullable<PluginHostOptions["captureSelection"]>>;
+}
+
 export type PluginHostAssistant = {
   [K in keyof PluginAssistantAPI]: (
-    plugin: { id: string; name: string; requestOwner?: AbortSignal }, ...args: Parameters<PluginAssistantAPI[K]>
+    plugin: { id: string; name: string; requestOwner?: AbortSignal; send?: AssistantSendCapture }, ...args: Parameters<PluginAssistantAPI[K]>
   ) => ReturnType<PluginAssistantAPI[K]>;
 } & {
   hasRequestConflict?(owner: AbortSignal): boolean;
@@ -2188,8 +2199,9 @@ export class PluginHost {
       for (const permission of AssistantCapabilityPermissions) this.requirePermission(pluginId, permission);
       if (!this.assistant) throw new PluginHostError("This host provides no assistant tools.");
       if (contextInvocation?.requestId || shared) throw new PluginHostError("A bound tool invocation cannot control a legacy assistant request.");
+      const send = method === "beginRequest" ? contextInvocation?.assistantSend : undefined;
       if (method === "beginRequest" && this.requests.size) {
-        const key = this.captureRequestDocument?.()?.key;
+        const key = send ? send.document.key : this.captureRequestDocument?.()?.key;
         if ([...this.requests.values()].some(state => state.document.key === key)) {
           throw new RequestWriteError("busy", "A plugin request is already running in this tab.");
         }
@@ -2200,7 +2212,8 @@ export class PluginHost {
       const requestOwner = method === "beginRequest" && contextInvocation
         ? requestTools ? contextInvocation.writeStop.signal : contextInvocation.cancelSignal
         : undefined;
-      return fn.call(this.assistant, { id: pluginId, name: plugin.manifest.name, ...(requestOwner && { requestOwner }) }, ...args);
+      return fn.call(this.assistant, { id: pluginId, name: plugin.manifest.name, ...(requestOwner && { requestOwner }),
+        ...(send && { send }) }, ...args);
     };
     const assistant: PluginAssistantAPI | undefined = AssistantCapabilityPermissions.every(p => this.hasPermission(pluginId, p)) ? {
       listTools: async () => assistantCall("listTools", []),
@@ -3275,6 +3288,15 @@ export class PluginHost {
             const selection = supportsPluginHandoffSelection(manifest.apiVersion) ? this.captureSelection?.() : undefined;
             const requestDocument = supportsPluginRequestTools(manifest.apiVersion) ? this.captureRequestDocument?.() : undefined;
             const sendDocument = requestDocument?.read();
+            // A legacy assistant request begun by this command works on the tab and selection of this
+            // Send, however long the Worker takes to call beginRequest (the 0.1.26 request-bound pins).
+            const assistantDocument = this.assistant && AssistantCapabilityPermissions.every(permission =>
+              this.hasPermission(manifest.id, permission)) ? requestDocument ?? this.captureRequestDocument?.() : undefined;
+            const assistantSend: AssistantSendCapture | undefined = assistantDocument && {
+              document: assistantDocument,
+              snapshot: assistantDocument === requestDocument ? sendDocument : assistantDocument.read(),
+              selection: selection ?? this.captureSelection?.()
+            };
             const override = invocationContext.writeSelection;
             const sendSelection = captureRequestSelection(sendDocument, override?.objectIds, override?.pageId);
             const sendPins = requestSelectionPins(sendDocument, sendSelection);
@@ -3317,6 +3339,7 @@ export class PluginHost {
               menuInvocation,
               documentKey,
               requestDocument,
+              assistantSend,
               sendSelection,
               startingSelectionPins,
               startingConnectionPointSources,
@@ -3970,6 +3993,8 @@ interface ActiveCommandInvocation {
   menuInvocation?: AppHandoffMenuInvocation;
   assistantHandoff?: AssistantAppHandoffInvocation;
   sharedAssistant?: SharedAssistantRequestBinding;
+  /** The Send capture a legacy `assistant.beginRequest` from this command binds to. */
+  assistantSend?: AssistantSendCapture;
   handoffSpent?: boolean;
   tool?: boolean;
   readOnly?: boolean;

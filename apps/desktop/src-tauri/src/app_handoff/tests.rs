@@ -460,7 +460,7 @@ fn build_dialog_open_failure_preserves_the_allowance() {
 fn native_handoff_commands_expose_no_menu_arming_endpoint() {
     let host = include_str!("endpoint.rs");
     let names: Vec<&str> = host
-        .split("#[tauri::command]")
+        .split("#[tauri::command")
         .skip(1)
         .map(|section| {
             section
@@ -1279,17 +1279,24 @@ fn companion_concurrently_drains_full_pipes_and_stops_on_either_cap() {
     }
 }
 
+// Start the capture deadline after the fixture has forked. A slow process start
+// otherwise exercises only the group leader, even when the watchdog works.
+fn wait_for_stub_descendant(directory: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !directory.join("child-ready").is_file() {
+        assert!(Instant::now() < deadline, "stub descendant never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn companion_watchdog_kills_descendants() {
     let dir = TestDir::new();
     let mut child = ChildProcess::spawn(rust_stub(), &["tree".into()], &dir.0).unwrap();
+    wait_for_stub_descendant(&dir.0);
     let stop = AtomicBool::new(false);
     let result = child.capture(Duration::from_secs(2), &stop);
     assert_eq!(result.unwrap_err(), CaptureError::Timeout);
-    assert!(
-        dir.0.join("child-ready").is_file(),
-        "stub descendant actually started"
-    );
     std::thread::sleep(Duration::from_millis(2300));
     assert!(!dir.0.join("child-survived").exists());
 }
@@ -1332,10 +1339,10 @@ fn companion_stop_set_before_its_exit_is_seen_wins_over_the_exit() {
 fn companion_capture_times_out_when_a_detached_descendant_holds_pipes_open() {
     let dir = TestDir::new();
     let mut child = ChildProcess::spawn(rust_stub(), &["detached-tree".into()], &dir.0).unwrap();
+    wait_for_stub_descendant(&dir.0);
     let start = Instant::now();
     let captured = child.capture(Duration::from_secs(2), &AtomicBool::new(false));
     assert_eq!(captured.unwrap_err(), CaptureError::Timeout);
-    assert!(dir.0.join("child-ready").exists());
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
@@ -2712,6 +2719,22 @@ fn consent_survives_disable_but_changed_template_app_revoke_and_uninstall_refuse
         INSTALL_ID
     ));
 
+    let listed = |pipeline: Pipeline| {
+        json!(super::endpoint::ConsentSummary::current(
+            allowed.clone(),
+            Some(INSTALL_ID),
+            Some(platform),
+            |_| Some(pipeline)
+        ))["status"]
+            .clone()
+    };
+    assert_eq!(listed(pipeline.clone()), "allowed");
+    let mut changed = pipeline.clone();
+    changed.steps[1].timeout_seconds += 1;
+    assert_eq!(listed(changed), "inactive");
+    fs::write(&tool, b"replacement executable").unwrap();
+    assert_eq!(listed(pipeline.clone()), "inactive");
+
     fs::remove_file(tool).unwrap();
     assert!(matches!(
         app.verify(platform, Some(&pipeline)),
@@ -2723,11 +2746,13 @@ fn consent_survives_disable_but_changed_template_app_revoke_and_uninstall_refuse
     document["futureTop"] = json!(true);
     document["rows"][1]["futureRow"] = json!("kept");
     fs::write(&path, document.to_string()).unwrap();
-    let summary = json!(super::endpoint::ConsentSummary::new(
+    let summary = json!(super::endpoint::ConsentSummary::current(
         allowed.clone(),
-        Some(INSTALL_ID)
+        Some(INSTALL_ID),
+        Some(platform),
+        |_| Some(pipeline.clone())
     ));
-    assert_eq!(summary["status"], "allowed");
+    assert_eq!(summary["status"], "inactive");
     assert_eq!(summary["consentId"], allowed.consent_id());
     assert!(summary.get("appId").is_none());
     assert!(!summary.to_string().contains(&app_id));
@@ -4162,4 +4187,350 @@ fn the_host_displacement_bound_is_the_sdk_limit_the_box_states() {
         error.contains(&format!("{} Å", retry::MAX_DISPLACEMENT)),
         "{error}"
     );
+}
+
+fn shared_output_job() -> BuildJob {
+    let mut job = stub_job(build("shared"));
+    let mut manifest = template();
+    manifest["open"] = json!({"step":"build","jsonField":"filed","extension":"cif"});
+    manifest["combinations"]["shared"] = json!({"repeat":"shared"});
+    manifest["steps"][1]["args"] = json!([
+        "workspace-output",
+        "workspace={workspaceDir}",
+        "{workspaceDir}",
+        "{combination.repeat}",
+        "{outputFile:xyz}"
+    ]);
+    job.pipeline = serde_json::from_value(manifest).unwrap();
+    job.pipeline.validate().unwrap();
+    job
+}
+
+#[test]
+fn overlapping_runs_open_their_own_files_with_the_same_basename() {
+    let dir = TestDir::new();
+    let started = std::sync::Barrier::new(2);
+    let run = || {
+        let host = StubHost::new(&dir.0, |moment| {
+            if moment == Moment::Check(1) {
+                started.wait();
+            }
+        });
+        let arms = State::default();
+        let job = shared_output_job();
+        let proof = approved_click(&arms, &job.build);
+        assert!(matches!(
+            job.run(&host, &proof),
+            Ok(RunResult::Done { opened: true, .. })
+        ));
+        host.opened.take().pop().unwrap()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(run);
+        (run(), first.join().unwrap())
+    });
+    assert_eq!(first.file_name().unwrap(), "shared.cif");
+    assert_eq!(first.file_name(), second.file_name());
+    assert_ne!(first, second);
+    // The stub writes its unique input folder's output path into the CIF fixture.
+    assert_ne!(fs::read(first).unwrap(), fs::read(second).unwrap());
+}
+
+#[test]
+fn opening_the_first_candidate_with_a_reused_basename_returns_its_private_receipt() {
+    let dir = TestDir::new();
+    let host = StubHost::new(&dir.0, |_| {});
+    let arms = State::default();
+    let mut job = shared_output_job();
+    let workspace =
+        workspace::prepare(&host.app_data().unwrap(), PLUGIN, &job.pipeline.id).unwrap();
+    let candidate = super::wire::Candidate {
+        input: job.build.input.take(),
+        ..Default::default()
+    };
+    job.build.candidates = vec![candidate.clone(), candidate].into();
+    job.build.open_output = false;
+    let proof = approved_click(&arms, &job.build);
+    assert!(matches!(
+        job.run_candidates(&host, &proof, Instant::now() + runner::PIPELINE_LIMIT),
+        Ok(RunResult::Candidates { .. })
+    ));
+    let outputs = proof.0.take_candidate_outputs(0).unwrap();
+    let result = outputs
+        .open(
+            &host,
+            &proof,
+            super::wire::OpenRequest {
+                candidate: 0,
+                include_filed: Some(true),
+            },
+        )
+        .unwrap();
+    let super::wire::OpenResult::Opened {
+        filed: Some(receipt),
+    } = result
+    else {
+        panic!("missing workspace receipt")
+    };
+    let path = workspace.join(receipt);
+    assert_eq!(path.file_name().unwrap(), "shared.cif");
+    assert_eq!(host.opened.take(), [path]);
+}
+
+fn wait_for_writers(directory: &Path) -> [u32; 2] {
+    ["parent.ticks", "descendant.ticks"].map(|name| {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = fs::read_to_string(directory.join(name)) {
+                if contents.contains('.') {
+                    return contents.lines().next().unwrap().parse().unwrap();
+                }
+            }
+            assert!(Instant::now() < end, "{name} never started writing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
+#[cfg(unix)]
+fn writer_exited(pid: u32) -> bool {
+    // Signal 0 checks existence without sending a signal.
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+#[cfg(windows)]
+fn writer_exited(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // A running process is queryable, and an exited process may still have an open handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+            return true;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        assert_ne!(ok, 0);
+        code != STILL_ACTIVE as u32
+    }
+}
+
+fn assert_writers_exited(pids: [u32; 2]) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for pid in pids {
+        while !writer_exited(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "writer {pid} survived termination"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn assistant_stop_and_deadline_reap_the_active_writing_step() {
+    rust_stub();
+    for stop in [true, false] {
+        let dir = TestDir::new();
+        let state = State::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(if stop { 30 } else { 4 });
+        let invocation = state
+            .arm_assistant(PLUGIN, "request", "build-id", now, ttl, || false)
+            .unwrap();
+        let proof = state
+            .for_call(&invocation, now, true)
+            .unwrap()
+            .submit(now)
+            .unwrap();
+        let mut job = stub_job(build("small"));
+        let mut manifest = template();
+        manifest["steps"][1]["args"] = json!(["write-tree", dir.0]);
+        manifest["steps"][1]["timeoutSeconds"] = json!(20);
+        job.pipeline = serde_json::from_value(manifest).unwrap();
+        proof.bind_build(&job.build).unwrap();
+        proof.record_consent(true).unwrap();
+        let pids = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let host = StubHost::new(&dir.0, |_| {});
+                ended(job.run(&host, &proof))
+            });
+            let pids = wait_for_writers(&dir.0);
+            if stop {
+                state.end_assistant_request("request");
+            }
+            assert!(matches!(
+                worker.join().unwrap(),
+                Ended::Failed(RunCode::Timeout, _, _)
+            ));
+            pids
+        });
+        assert!(
+            now.elapsed() < Duration::from_secs(10),
+            "waited for the step timeout"
+        );
+        assert_writers_exited(pids);
+    }
+}
+
+#[test]
+fn shutdown_reaps_writers_even_before_the_worker_enters_capture() {
+    assert_shutdown_reaps_writers(Endpoint::shutdown);
+}
+
+#[cfg(windows)]
+#[test]
+fn forced_windows_quit_reaps_the_job_before_process_exit() {
+    assert_shutdown_reaps_writers(Endpoint::stop_processes);
+}
+
+fn assert_shutdown_reaps_writers(stop: fn(&Endpoint)) {
+    let dir = TestDir::new();
+    let state = Endpoint::default();
+    let _paused = state
+        .processes
+        .start(|| {
+            ChildProcess::spawn_before(
+                rust_stub(),
+                &["write-tree".into()],
+                &dir.0,
+                Instant::now() + runner::PIPELINE_LIMIT,
+                &state.stopped,
+            )
+        })
+        .unwrap();
+    let pids = wait_for_writers(&dir.0);
+    let started = Instant::now();
+    stop(&state);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(state
+        .processes
+        .start(|| panic!("started after shutdown"))
+        .is_err());
+    assert_writers_exited(pids);
+}
+
+#[tokio::test]
+async fn menu_and_assistant_pickers_dismiss_and_discard_stale_answers() {
+    for assistant in [false, true] {
+        for expire in [false, true] {
+            let state = State::default();
+            let now = Instant::now();
+            let ttl = if expire {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(30)
+            };
+            let invocation = if assistant {
+                state
+                    .arm_assistant(PLUGIN, "request", "build-id", now, ttl, || false)
+                    .unwrap()
+            } else {
+                let arm = state
+                    .arm(PLUGIN, COMMAND, now - Duration::from_secs(60) + ttl)
+                    .unwrap();
+                let invocation = arm.invocation(PLUGIN);
+                state.begin(&invocation, now).unwrap();
+                invocation
+            };
+            let arm = state.for_call(&invocation, now, false).unwrap();
+            let (opened, ready) = tokio::sync::oneshot::channel();
+            let dismissed = Cell::new(false);
+            let choice = picker::while_armed(&arm, |lifetime| async {
+                let (answer, reply) = tokio::sync::oneshot::channel();
+                opened.send(()).unwrap();
+                picker::wait_for_pick(reply, Some(lifetime), || {
+                    dismissed.set(true);
+                    answer.send(Ok(Some("late".into()))).unwrap();
+                })
+                .await
+            });
+            let cancel = async {
+                ready.await.unwrap();
+                if !expire {
+                    state.finish(&invocation);
+                }
+            };
+            let (result, ()) = tokio::join!(choice, cancel);
+            assert!(result.is_err() && dismissed.get());
+            assert!(state
+                .save_picker_choice::<()>(PLUGIN, &arm, || panic!("saved a stale selection"))
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn disabling_the_menu_during_verification_retires_the_approved_launch() {
+    let state = Endpoint::default();
+    let job = stub_job(build("small"));
+    let proof = approved_click(&state.arms, &job.build);
+    let (checking, started) = std::sync::mpsc::channel();
+    let (resume, disabled) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let dir = TestDir::new();
+            let host = StubHost::new(&dir.0, |moment| {
+                if moment == Moment::Check(1) {
+                    checking.send(()).unwrap();
+                    disabled.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            });
+            assert!(job.run(&host, &proof).is_err());
+            assert!(host.spawned.take().is_empty());
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let item = |enabled| {
+            serde_json::from_value(json!({"id": COMMAND, "label":"Build", "enabled":enabled}))
+                .unwrap()
+        };
+        let menu = crate::PluginNativeMenuItems(std::sync::Mutex::new(vec![item(true)]));
+        menu.apply_update(
+            &state,
+            &AtomicBool::new(false),
+            vec![item(false)],
+            |_, _| Ok(()),
+            |_| panic!("disabling a command is a property update"),
+        )
+        .unwrap();
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn combined_reports_refuse_individually_valid_steps_across_candidates() {
+    for (mode, steps_started) in [("report-bytes", 10), ("report-nodes", 3)] {
+        let dir = TestDir::new();
+        let host = StubHost::new(&dir.0, |_| {});
+        let state = State::default();
+        let mut job = stub_job(build("small"));
+        let mut manifest = template();
+        for index in [1, 2] {
+            manifest["steps"][index]["args"] = json!([mode]);
+        }
+        job.pipeline = serde_json::from_value(manifest).unwrap();
+        job.build.open_output = false;
+        job.build.candidates = vec![super::wire::Candidate::default(); 6].into();
+        let proof = approved_click(&state, &job.build);
+        let failure =
+            ended(job.run_candidates(&host, &proof, Instant::now() + Duration::from_secs(60)));
+        assert!(
+            matches!(failure, Ended::Failed(RunCode::BadOutput, ref message, _) if message.contains("combined companion reports")),
+            "{failure:?}"
+        );
+        assert_eq!(
+            host.spawned.borrow().len(),
+            steps_started,
+            "stop on the first report over the limit"
+        );
+    }
 }

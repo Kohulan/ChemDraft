@@ -881,7 +881,7 @@ in the plugin's manifest, never host code:
   outside `testedVersions` the call fails with `version-untested` (rule 14). Supporting a new Crystal
   Builder release is a plugin manifest change after a real build plus `inspect`, not a host release.
 - **Already-running behavior** (new tab, new window, or second copy): the host launches detached and
-  never depends on which; the status line says only that the file was opened. Task 1C tests the
+  never depends on which; the status line says only that the open request was sent. Task 1C tests the
   launch with no assumption about it.
 - **Windows names and tab behavior** stay checks for the Windows session on the official installer;
   a difference changes the plugin manifest or a docs line, never the host contract.

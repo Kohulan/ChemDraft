@@ -1,6 +1,5 @@
 use super::{command_line::Platform, identity};
 use std::path::PathBuf;
-#[cfg(any(target_os = "macos", windows, test))]
 use std::time::Duration;
 use std::time::Instant;
 use tauri::WebviewWindow;
@@ -12,7 +11,7 @@ mod windows_picker;
 #[cfg(windows)]
 use windows_picker::platform_pick;
 
-#[cfg(any(target_os = "macos", windows, test))]
+pub(super) const TIMED_OUT: &str = "The app picker timed out.";
 const SETUP_PICKER_TIMEOUT: Duration = Duration::from_secs(240);
 #[cfg(any(target_os = "macos", windows, test))]
 const DISMISS_GRACE: Duration = Duration::from_secs(2);
@@ -27,6 +26,33 @@ type Answer = oneshot::Sender<Picked>;
 struct PickerWindow {
     handle: Option<usize>,
     dismissed: bool,
+}
+
+pub(super) async fn while_armed<T>(
+    arm: &super::arming::Arm,
+    pick: impl FnOnce(SetupLifetime) -> T,
+) -> Picked
+where
+    T: std::future::Future<Output = Picked>,
+{
+    let mut ended = arm.cancellation();
+    let (cancel, cancelled) = oneshot::channel();
+    let choice = pick((cancelled, arm.deadline()));
+    tokio::pin!(choice);
+    tokio::select! {
+        biased;
+        _ = async { let _ = ended.wait_for(|invalid| *invalid).await; } => {
+            drop(cancel);
+            // Drive the native dismissal to completion, even when an answer races it.
+            let _ = choice.await;
+            Err("The app handoff invocation ended while choosing an app.".into())
+        }
+        result = &mut choice => result,
+    }
+}
+
+pub(super) fn setup_lifetime((cancel, deadline): SetupLifetime) -> SetupLifetime {
+    (cancel, deadline.min(Instant::now() + SETUP_PICKER_TIMEOUT))
 }
 
 pub(super) async fn pick(
@@ -59,7 +85,7 @@ pub(super) async fn wait_for_pick(
         let error = tokio::select! {
             biased;
             _ = &mut cancelled => "This app chooser does not belong to an active plugin setup.",
-            _ = tokio::time::sleep(remaining.min(SETUP_PICKER_TIMEOUT)) => "The app picker timed out. In Plugins, run setup again.",
+            _ = tokio::time::sleep(remaining) => TIMED_OUT,
             result = &mut answer => return result.map_err(|_| "The app picker closed unexpectedly.")?,
         };
         // Give the platform time to close. A choice racing with dismissal is discarded.

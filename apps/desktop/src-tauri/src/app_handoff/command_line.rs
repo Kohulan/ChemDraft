@@ -122,6 +122,11 @@ impl Parameter {
         {
             return Err("A companion parameter needs a safe name, plain label, anchored pattern, and length limit.".into());
         }
+        // The SDK validates the same grammar (plugin-api companionPattern.ts), so a manifest the
+        // SDK accepts compiles here with the same meaning, and one it refuses is refused here.
+        let pattern = supported_pattern(&self.pattern).ok_or(
+            "A companion parameter pattern is outside the supported grammar: no lookaround, backreferences, named groups, inline flags or class escapes.",
+        )?;
         let compile = |pattern: &str| {
             RegexBuilder::new(pattern)
                 .size_limit(1024 * 1024)
@@ -131,8 +136,242 @@ impl Parameter {
         };
         // Reject invalid syntax before wrapping it. An unmatched parenthesis could close the
         // host's group and move an alternative outside the whole-value anchors.
-        compile(&self.pattern)?;
-        compile(&format!(r"\A(?:{})\z", self.pattern))
+        compile(&pattern)?;
+        compile(&format!(r"\A(?:{pattern})\z"))
+    }
+}
+
+const PATTERN_CHARACTERS: usize = 200;
+const PATTERN_COUNT: usize = 1000;
+const PATTERN_SIZE: usize = 1000;
+const SYNTAX_ESCAPES: &[u8] = br"\^$.|?*+()[]{}/";
+const META_CHARACTERS: &[u8] = br"\^$.|?*+()[]{}";
+const CLASS_REFUSED: &[u8] = br"\[]-^&~";
+/// JavaScript's `.` without the `s` flag: any character except a line terminator.
+const ANY_CHARACTER: &str = r"[^\n\r\x{2028}\x{2029}]";
+
+/// Checks a companion parameter pattern against the grammar the SDK enforces
+/// (`packages/plugin-api/src/companionPattern.ts`, which documents it) and returns the same
+/// pattern in Rust `regex` syntax, with `.` spelled out and `\/` unescaped. Shared fixtures in
+/// `companion-parameter-patterns.json` keep both sides identical.
+pub(super) fn supported_pattern(pattern: &str) -> Option<String> {
+    if pattern.len() > PATTERN_CHARACTERS
+        || !pattern.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        return None;
+    }
+    let mut parser = PatternParser {
+        bytes: pattern.as_bytes(),
+        at: 0,
+        out: String::with_capacity(pattern.len()),
+    };
+    let size = parser.alternation()?;
+    (parser.at == parser.bytes.len() && size <= PATTERN_SIZE).then_some(parser.out)
+}
+
+struct PatternParser<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    out: String,
+}
+
+impl PatternParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.at += 1;
+        Some(byte)
+    }
+
+    /// Writes an escaped character in Rust syntax; Rust needs no escape for `/`.
+    fn escaped(&mut self, byte: u8) {
+        if byte == b'/' {
+            self.out.push('/');
+        } else {
+            self.out.push('\\');
+            self.out.push(byte as char);
+        }
+    }
+
+    fn class_atom(&mut self) -> Option<u8> {
+        match self.next()? {
+            b'\\' => {
+                let escaped = self.next()?;
+                (SYNTAX_ESCAPES.contains(&escaped) || escaped == b'-').then(|| {
+                    self.escaped(escaped);
+                    escaped
+                })
+            }
+            byte if !CLASS_REFUSED.contains(&byte) => {
+                self.out.push(byte as char);
+                Some(byte)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether the class is negated.
+    fn class(&mut self) -> Option<bool> {
+        self.out.push('[');
+        let negated = self.peek() == Some(b'^');
+        if negated {
+            self.at += 1;
+            self.out.push('^');
+        }
+        let mut items = 0;
+        loop {
+            match self.peek()? {
+                b']' => {
+                    self.at += 1;
+                    self.out.push(']');
+                    return (items > 0).then_some(negated);
+                }
+                b'-' => {
+                    if items > 0 && self.bytes.get(self.at + 1) != Some(&b']') {
+                        return None;
+                    }
+                    self.at += 1;
+                    self.out.push_str(r"\-");
+                    items += 1;
+                }
+                _ => {
+                    let start = self.class_atom()?;
+                    items += 1;
+                    if self.peek() == Some(b'-') && self.bytes.get(self.at + 1) != Some(&b']') {
+                        self.at += 1;
+                        self.out.push('-');
+                        if self.class_atom()? < start {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `None` for an invalid quantifier, `Some(None)` without one, else the size factor.
+    fn quantifier(&mut self) -> Option<Option<usize>> {
+        let factor = match self.peek() {
+            Some(b'*' | b'?') => 1,
+            Some(b'+') => 2,
+            Some(b'{') => {
+                let digits = |parser: &mut Self| {
+                    let start = parser.at;
+                    while parser.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                        parser.at += 1;
+                    }
+                    let text = std::str::from_utf8(&parser.bytes[start..parser.at]).ok()?;
+                    (1..=4)
+                        .contains(&text.len())
+                        .then(|| text.parse::<usize>().ok())
+                        .flatten()
+                };
+                let start = self.at;
+                self.at += 1;
+                let min = digits(self)?;
+                let max = if self.peek() == Some(b',') {
+                    self.at += 1;
+                    if self.peek() == Some(b'}') {
+                        None
+                    } else {
+                        Some(digits(self)?)
+                    }
+                } else {
+                    Some(min)
+                };
+                if self.next()? != b'}'
+                    || min > PATTERN_COUNT
+                    || max.is_some_and(|max| max > PATTERN_COUNT || max < min)
+                {
+                    return None;
+                }
+                self.out
+                    .push_str(std::str::from_utf8(&self.bytes[start..self.at]).ok()?);
+                if self.peek() == Some(b'?') {
+                    self.at += 1;
+                    self.out.push('?');
+                }
+                return Some(Some(max.unwrap_or(min + 1).max(1)));
+            }
+            _ => return Some(None),
+        };
+        let operator = self.next()?;
+        self.out.push(operator as char);
+        if self.peek() == Some(b'?') {
+            self.at += 1;
+            self.out.push('?');
+        }
+        Some(Some(factor))
+    }
+
+    fn sequence(&mut self) -> Option<usize> {
+        let mut total = 0usize;
+        let mut items = 0;
+        while let Some(byte) = self.peek().filter(|byte| !matches!(byte, b'|' | b')')) {
+            self.at += 1;
+            let mut size = 1;
+            let mut quantifiable = true;
+            match byte {
+                b'^' | b'$' => {
+                    size = 0;
+                    quantifiable = false;
+                    self.out.push(byte as char);
+                }
+                b'.' => {
+                    size = 2;
+                    self.out.push_str(ANY_CHARACTER);
+                }
+                b'\\' => {
+                    let escaped = self.next()?;
+                    if !SYNTAX_ESCAPES.contains(&escaped) {
+                        return None;
+                    }
+                    self.escaped(escaped);
+                }
+                b'[' => {
+                    if self.class()? {
+                        size = 2;
+                    }
+                }
+                b'(' => {
+                    if self.bytes[self.at..].starts_with(b"?:") {
+                        self.at += 2;
+                    } else if self.peek() == Some(b'?') {
+                        return None;
+                    }
+                    self.out.push_str("(?:");
+                    size = self.alternation()?;
+                    if self.next()? != b')' {
+                        return None;
+                    }
+                    self.out.push(')');
+                }
+                _ if META_CHARACTERS.contains(&byte) => return None,
+                _ => self.out.push(byte as char),
+            }
+            let factor = self.quantifier()?;
+            if factor.is_some() && !quantifiable {
+                return None;
+            }
+            total = total.saturating_add(size.saturating_mul(factor.unwrap_or(1)));
+            items += 1;
+        }
+        (items > 0).then_some(total)
+    }
+
+    fn alternation(&mut self) -> Option<usize> {
+        let mut total = 0usize;
+        loop {
+            total = total.saturating_add(self.sequence()?);
+            if self.peek() != Some(b'|') {
+                return Some(total);
+            }
+            self.at += 1;
+            self.out.push('|');
+        }
     }
 }
 
@@ -643,5 +882,43 @@ pub(super) fn open_command(
         // The verified executable receives the file in both cases. A running single-instance
         // Windows app uses its own open-document forwarding for the second invocation.
         Platform::Windows => (executable.to_owned(), vec![file.into()]),
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::Parameter;
+    use serde_json::Value;
+
+    // The SDK runs the same fixture (plugin-api companionPattern.test.ts).
+    #[test]
+    fn shared_parameter_pattern_fixtures_match_sdk_validation() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-parameter-patterns.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let pattern = case["pattern"].as_str().unwrap();
+            let parameter = Parameter {
+                name: "value".into(),
+                label: "Value".into(),
+                pattern: pattern.into(),
+                max_length: 64,
+            };
+            let compiled = parameter.compile();
+            assert_eq!(
+                compiled.is_ok(),
+                case["valid"].as_bool().unwrap(),
+                "{pattern}: {:?}",
+                compiled.as_ref().err()
+            );
+            let Ok(regex) = compiled else { continue };
+            for (key, expected) in [("matches", true), ("rejects", false)] {
+                for value in case[key].as_array().unwrap() {
+                    let value = value.as_str().unwrap();
+                    assert_eq!(regex.is_match(value), expected, "{pattern} on {value:?}");
+                }
+            }
+        }
     }
 }

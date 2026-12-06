@@ -19,21 +19,17 @@
 //!
 //! Locks, outermost first. Each is only taken while holding locks above it, never below:
 //!
-//! 1. the consent store's `LOCK` (`consent.rs`), held by a launch around the grant check, the app
-//!    identity check and the launch; and by revoke and clear, released before they disarm;
-//! 2. `State::arms`, held by every invalidation through `State`; never held by a launch. Arming
-//!    a click checks `State::closed` and the caller's quit check (`arm_unless`) and inserts the
-//!    click under it, and `close` sets `closed` and ends every click under it, so a click either
-//!    arms before a committed quit or shutdown closes arming (and is ended by it) or sees it
-//!    closed. The quit check only reads atomic flags, so it takes no lock under `arms`;
+//! 1. `State::arms`, held by retirement, arming and a picker save. A picker checks its arm
+//!    and holds this lock through persistence. Launches never take it. Closing sets `closed`
+//!    and retires all arms under this lock, ordering it against arming;
+//! 2. the consent store's `LOCK` (`consent.rs`), held through grant and app verification and
+//!    launch. Revoke and clear release it before retiring any arms;
 //! 3. an arm's `stage`, held by a first launch around the gate, by `disarm_consent` and a duplicate
 //!    `submit` around their invalidation, and briefly elsewhere;
-//! 4. an arm's `gate`, the innermost: while it is held, no other ChemDraft lock is taken and no
-//!    other ChemDraft thread is waited for; only the new process's start is.
+//! 4. an arm's `gate`, held across the live check and process or open start.
 //!
-//! The consent store lock and `arms` are never held together. Only leaf locks, which take no
-//! further lock, are taken under the gate (the `invalidated` watch channel's own lock), so there
-//! is no cycle, and nothing that holds the gate waits on the main thread.
+//! Only leaf locks such as the invalidation channel and the live process registry are
+//! acquired under the gate. No code inside the gate waits on the main thread.
 
 use super::{
     endpoint::CandidateOutputs,
@@ -364,23 +360,24 @@ impl State {
         }
     }
 
-    pub(super) fn for_call(
+    /// Keep invocation retirement ordered with both a picker save and a duplicate submission
+    /// (which invalidates a menu click). Release the stage lock before calling into the store.
+    pub(super) fn with_call<T>(
         &self,
         invocation: &MenuInvocation,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
         writing: bool,
-    ) -> Result<Arc<Arm>, String> {
-        let arm = self
-            .arms
-            .lock()
-            .unwrap()
+        action: impl FnOnce(&Arc<Arm>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let arms = self.arms.lock().unwrap();
+        let now = now();
+        let arm = arms
             .get(&invocation.key())
             .filter(|arm| {
                 Self::matches(arm, invocation)
                     && arm.claimed.get().is_some()
                     && (!arm.is_assistant() || now < arm.expires)
             })
-            .cloned()
             .ok_or(NO_ARMING)?;
         if !writing {
             let stage = arm.stage.lock().unwrap();
@@ -391,7 +388,31 @@ impl State {
                 return Err(NO_ARMING.into());
             }
         }
-        Ok(arm)
+        action(arm)
+    }
+
+    pub(super) fn save_picker_choice<T>(
+        &self,
+        plugin: &str,
+        expected: &Arc<Arm>,
+        save: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_call(&expected.invocation(plugin), Instant::now, false, |arm| {
+            if !Arc::ptr_eq(arm, expected) || Instant::now() >= arm.expires {
+                return Err(NO_ARMING.into());
+            }
+            save()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_call(
+        &self,
+        invocation: &MenuInvocation,
+        now: Instant,
+        writing: bool,
+    ) -> Result<Arc<Arm>, String> {
+        self.with_call(invocation, || now, writing, |arm| Ok(arm.clone()))
     }
 
     #[cfg(test)]
@@ -414,6 +435,10 @@ impl State {
             }
             true
         });
+    }
+
+    pub(crate) fn retain_menu_commands(&self, enabled: impl Fn(&str) -> bool) {
+        self.end_arms(|_, arm| !arm.is_assistant() && !enabled(&arm.command));
     }
 
     pub(super) fn disarm(&self, plugin: &str) {
@@ -482,6 +507,14 @@ impl Arm {
             invalidated: watch::channel(false).0,
             gate: Mutex::new(()),
         }
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.expires
+    }
+
+    pub(super) fn cancellation(&self) -> watch::Receiver<bool> {
+        self.invalidated.subscribe()
     }
 
     pub(super) fn is_assistant(&self) -> bool {

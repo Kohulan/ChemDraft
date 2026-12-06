@@ -41,6 +41,25 @@ port's own hands-on pass.
 
 Speed runs on both platforms: follow the [timing probe protocol](architecture/perf-probe.md), including the bridge-off no-log check.
 
+### Crystal Builder and app handoff
+
+Run on macOS Apple silicon, macOS Intel, and Windows. Linux: not in this build.
+
+- Install the Crystal Builder plugin. In setup choose Crystal Builder in the native app chooser.
+  Repeat with a cancelled chooser, then use **Set Up** in Plugin Manager and choose the app.
+- Select a molecule and Send it to Crystal Builder. Check the native consent box: **Remember this
+  decision** starts unchecked. With it unchecked, answer and Send again; the box asks again. Check
+  it and approve: later sends do not ask for consent. Revoke under Plugin Manager > **App handoff
+  consents**, then check it and refuse: later sends remain refused. Revoke the refusal and verify
+  consent is requested again. Check the same remembered decisions apply to menu and Assistant runs.
+- With a remembered approval, send a request with format warnings: review the warnings-only
+  Continue/Cancel box and check both choices. Send an unrepresentable stereo case: it is refused
+  with a reason and the drawing is unchanged. Status says the open request was sent, not that the
+  file opened.
+- Build MOF from the menu using MOF-5, and from the Assistant with “build UiO-66”. Check the
+  result and reported warnings. Press **Stop** during a build; start another and quit during the
+  build. Check that no Crystal Builder build process remains after either action.
+
 Native drawing presets (macOS and Windows): apply each Structure ▸ Drawing style item to selected molecules/text and to an unselected multi-page document; check new-object defaults, retained chemistry, wedge/hash and double-bond spacing, changed-object selection, save/reopen, and exactly one named Undo/Redo entry. Reapplying a matching preset adds no entry.
 
 Invalid structure exports (macOS and Windows): draw/import a carbon with five single bonds;

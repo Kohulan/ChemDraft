@@ -300,7 +300,8 @@ import { pluginPanelOpenCommand } from "./plugins/pluginPanelOpenCommand";
 import { assistantOverlayStopCommand, canvasOverlayPrompt, OVERLAY_BUSY_MESSAGE, OVERLAY_PROMPT_DISABLED_MESSAGE, pluginCanvasOverlayOpenCommand } from "./plugins/pluginCanvasOverlayControls";
 import type { PluginPanelActionRequest, PluginPanelActionResult } from "./plugins/pluginPanelActionTypes";
 import { handleSpectrumWindowAction, saveBinaryFileHere, saveTextFileHere, spectrumToPdf } from "./plugins/spectrumExport";
-import type { QueuedProposedPatch } from "@chemdraft/plugin-host";
+import type { QueuedProposedPatch, RequestDocument } from "@chemdraft/plugin-host";
+import type { AssistantDocumentBinding } from "./assistant/AssistantToolsController";
 import { hoverKeyFromEvent, isBlockedByModalDialog, resolveHoverKey, shouldIgnoreShortcutTarget, subscribeToModalDialogChanges, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import {
   atomLabelAnchorOffset,
@@ -2549,7 +2550,7 @@ export function MainWindow({
   moleculeStyleOverridePromptRef.current = moleculeStyleOverridePrompt;
   const [interactive3dWorkspace, setInteractive3dWorkspace] = useState<Interactive3dWorkspaceState | undefined>();
   const [, setLastAnalysis] = useState<StructureAnalysisResult | null>(null);
-  const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput }) => void | Promise<void>>(() => undefined);
+  const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => void | Promise<void>>(() => undefined);
   const documentRef = useRef(document);
   // Identifies the working document for a plugin's `documents.applyPatch` (see
   // `DesktopPluginRuntimeOptions.getActiveDocumentKey`). Bumped only in `resetDocumentHistory` — the
@@ -13609,6 +13610,8 @@ export function MainWindow({
     stopping?: boolean;
   }>());
   const [, refreshPluginCommandQueues] = useState(0);
+  // Per overlay command: the plugin Stop invocation bound to its current or last stopped request.
+  const overlayStopInvocationsRef = useRef(new Map<string, AbortController>());
   const pluginCommandGenerationsRef = useRef(new Map<string, number>());
   // Per menu-invoked plugin command: the status of each write it made that carried a warning (a lone-H
   // cache kept as stored), so the command's final status, which reports its selection warnings, keeps it.
@@ -13676,11 +13679,14 @@ export function MainWindow({
     captureRequestDocument: () => {
       const tabId = activeDocumentTabIdRef.current;
       const key = requestDocumentKey(tabId);
-      return {
+      // The tab lets a legacy assistant request begun later by the Worker stay on this Send's tab.
+      const document: RequestDocument & AssistantDocumentBinding = {
         key,
+        tabId,
         read: () => requestDocumentKeysRef.current.get(tabId) === key ? assistantHistoryPort.read(tabId) : undefined,
         viewport: () => assistantHistoryPort.getViewportRect?.(tabId)
       };
+      return document;
     },
     requestPageSpace: {
       plan: planRequestPageFit,
@@ -14466,7 +14472,7 @@ export function MainWindow({
     []
   );
 
-  const invokeUnmeasured = useCallback(async (commandId: string, options?: { input?: PluginCommandInput }) => {
+  const invokeUnmeasured = useCallback(async (commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => {
     if (!isSelectionNudgeCommand(commandId)) arrowNudgeBurstRef.current = undefined;
     if (commandId === "arrow.conditions" && !isDesktopRuntime()) { arrowCommandTargetRef.current = undefined; return; }
     const featureDisabled = compoundLayoutCommandDisabledReason(commandId, compoundLayoutSettingsRef.current);
@@ -14632,6 +14638,14 @@ export function MainWindow({
       pluginCommandGenerationsRef.current.set(queueKey, generation);
       const previous = queued?.completion ?? Promise.resolve();
       const stop = overlayOwned ? new AbortController() : undefined;
+      if (stop) {
+        // A Stop still running for this overlay's previous request is bound to that request: once a
+        // new request starts, it may no longer update the overlay or hold up this request's Stop.
+        overlayStopInvocationsRef.current.get(commandId)?.abort(new Error("Request stopped."));
+        overlayStopInvocationsRef.current.delete(commandId);
+      }
+      // The caller's own signal (the overlay Stop command's), or this overlay request's.
+      const signal = stop?.signal ?? options?.signal;
       // Collected per invocation: the status of each write this run commits with a warning. Kept on
       // failure too, since a committed write stays on the canvas whatever the command does next.
       const writeWarningStatuses: string[] = [];
@@ -14654,7 +14668,7 @@ export function MainWindow({
           try {
             const deadline = stop && setTimeout(() => stop.abort(new Error("The request timed out.")), OVERLAY_REQUEST_TIMEOUT_MS);
             try {
-              result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input, signal: stop?.signal });
+              result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input, signal });
             } finally {
               clearTimeout(deadline);
             }
@@ -14663,7 +14677,7 @@ export function MainWindow({
               pluginWriteWarningStatusesRef.current.delete(commandId);
             }
           }
-          if (superseded() || stop?.signal.aborted) return;
+          if (superseded() || signal?.aborted) return;
           const failure = pluginCommandFailure(result);
           if (failure) {
             setStatus(failedStatus(failure));
@@ -14679,7 +14693,7 @@ export function MainWindow({
           }
         })
         .catch((error: unknown) => {
-          if (superseded() || stop?.signal.aborted) return;
+          if (superseded() || signal?.aborted) return;
           const message = error instanceof Error ? error.message : String(error);
           setStatus(failedStatus(message));
           if (analyzerOwned && owner) showAnalyzerNotice(owner.id, owner.name, message);
@@ -14725,7 +14739,7 @@ export function MainWindow({
 
   // Preserve the action's promise itself. Diagnostics never add an await or alter its outcome.
   const invoke = useMemo(() => {
-    return (commandId: string, options?: { input?: PluginCommandInput }) => {
+    return (commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => {
       if (!perfProbe) return invokeUnmeasured(commandId, options);
       const span = perfHook(() => perfProbe?.command(isForcedDocumentHistoryCommandId(commandId) ? stripForcedDocumentHistorySuffix(commandId) : commandId));
       if (pluginCommandExists(commandId)) perfHook(() => perfProbe?.registryExpected(span));
@@ -14754,7 +14768,17 @@ export function MainWindow({
     const queued = pluginCommandQueuesRef.current.get(`command:${commandId}`);
     if (!queued?.stop || queued.stopping) return;
     queued.stopping = true;
-    const abort = () => queued.stop?.abort(new Error("Request stopped."));
+    const request = queued.stop;
+    // The plugin's Stop command runs bound to the request it stops (this one), never to whichever
+    // request is current when it settles: its signal expires with the fallback, and when the next
+    // request for this overlay starts, so a late Stop can neither update that request's overlay nor
+    // hold up its Stop behind this one in the Stop command's queue.
+    const stopInvocation = new AbortController();
+    const abort = () => {
+      request.abort(new Error("Request stopped."));
+      stopInvocation.abort(new Error("Request stopped."));
+      if (overlayStopInvocationsRef.current.get(commandId) === stopInvocation) overlayStopInvocationsRef.current.delete(commandId);
+    };
     const stopCommand = assistantOverlayStopCommand(pluginRuntime.runtime.host.getPlugin(pluginId)?.manifest);
     if (!stopCommand || !registry.get(stopCommand)?.enabled) {
       abort();
@@ -14764,9 +14788,10 @@ export function MainWindow({
     // and can still cancel the request if that command stalls or no run handle was published.
     const timer = setTimeout(abort, OVERLAY_STOP_GRACE_MS);
     void queued.completion.then(() => clearTimeout(timer));
-    if (!pluginCommandQueuesRef.current.has(`command:${stopCommand}`)) {
-      void Promise.resolve(invokeCommandRef.current(stopCommand)).catch(() => abort());
-    }
+    overlayStopInvocationsRef.current.set(commandId, stopInvocation);
+    void Promise.resolve(invokeCommandRef.current(stopCommand, { signal: stopInvocation.signal })).catch(() => {
+      if (!stopInvocation.signal.aborted) abort();
+    });
   };
   const dispatchOverlayAction = async (pluginId: string, overlayId: string,
     request: PluginPanelActionRequest): Promise<PluginPanelActionResult> => {

@@ -615,6 +615,7 @@ impl<R: Runtime> QuitHost for tauri::AppHandle<R> {
     #[cfg(windows)]
     fn force_exit(&self, waited: Duration, reason: QuitReason) {
         eprintln!("{}", forced_exit_message(reason, waited));
+        self.state::<app_handoff::State>().stop_processes();
         self.state::<ocsr_engine::OcsrEngineState>()
             .kill_for_forced_exit();
         self.state::<naming_engine::NamingEngineState>()
@@ -10672,6 +10673,7 @@ fn sync_plugin_menu_items(
 ) -> Result<(), String> {
     run_on_main_thread_blocking(&app.clone(), move || {
         app.state::<PluginNativeMenuItems>().apply_update(
+            &app.state::<app_handoff::State>(),
             &app.state::<NativeMenuNeedsRebuild>().0,
             items,
             |previous, next| update_installed_plugin_menu(&app, previous, next),
@@ -10686,6 +10688,7 @@ fn sync_plugin_menu_items(
 impl PluginNativeMenuItems {
     fn apply_update(
         &self,
+        handoff: &app_handoff::State,
         needs_rebuild: &AtomicBool,
         items: Vec<PluginMenuItemInput>,
         update_properties: impl FnOnce(
@@ -10694,6 +10697,11 @@ impl PluginNativeMenuItems {
         ) -> Result<(), String>,
         rebuild: impl FnOnce(&[PluginMenuItemInput]) -> Result<(), String>,
     ) -> Result<(), String> {
+        // Native menu clicks and updates are dispatched on the UI thread. Retire
+        // affected clicks at their launch gates before publishing or mutating the model.
+        handoff.retain_menu_commands(|command| {
+            items.iter().any(|item| item.id == command && item.enabled)
+        });
         let previous = self.0.lock().unwrap().clone();
         let result = apply_menu_update(
             needs_rebuild,
@@ -15958,6 +15966,7 @@ mod tests {
         let mut native_enabled = [true, true];
 
         let result = plugin_model.apply_update(
+            &app_handoff::State::default(),
             &needs_rebuild,
             new,
             |previous, next| {

@@ -34,3 +34,26 @@ describe("app handoff serde/Zod wire parity", () => {
     });
   }
 });
+
+// Shared with wire_tests.rs (open_companion_output_fixtures_round_trip_in_both_suites), which encodes
+// each fixture from Rust values and decodes it again.
+describe("openCompanionOutput serde/Zod wire parity", () => {
+  const directory = fileURLToPath(new URL("./__fixtures__/open-companion-output/", import.meta.url));
+  const { request, result } = PluginAppHandoffSchemas.openCompanionOutput;
+  const fixtures = readdirSync(directory).filter(name => name.endsWith(".json")).sort();
+
+  it("covers the original and opt-in filed shapes of the request, success and failure", () => {
+    expect(fixtures).toEqual([
+      "failed.json", "opened-filed.json", "opened.json",
+      "request-include-filed-false.json", "request-include-filed.json", "request.json"
+    ]);
+  });
+
+  it.each(fixtures)("round-trips %s without stripping or adding fields", name => {
+    const value: unknown = JSON.parse(readFileSync(join(directory, name), "utf8"));
+    const schema = name.startsWith("request") ? request : result;
+    const parsed = schema.parse(value);
+    expect(parsed).toEqual(value);
+    expect(JSON.parse(JSON.stringify(parsed))).toEqual(value);
+  });
+});

@@ -335,7 +335,7 @@ it.each([
   expect(host.transport).toHaveBeenCalledOnce();
   const lines = [...container.querySelectorAll("[data-status-message] .status-message-line")].map(el => el.textContent);
   expect(lines).toEqual([
-    "Opened the handoff file in the chosen app.",
+    "Sent the handoff file to the chosen app.",
     "Plugin (Crystal Builder Plugin): File opened.",
     expect.stringMatching(/^Selection warning: Atom label "/)
   ]);

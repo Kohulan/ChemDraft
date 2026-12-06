@@ -9,6 +9,7 @@ import {
   PluginHandoffRunCompanionResultSchema as legacyCompanionResult,
   type PluginAppsAPI as LegacyPluginAppsAPI
 } from "./appHandoff";
+import { isSupportedCompanionPattern } from "./companionPattern";
 import { SharedAssistantToolContributionSchema, SharedAssistantToolPermission } from "./sharedAssistantTools";
 export { PluginPanelReportLimits, snapshotPanelReport } from "./reportLimits";
 export * from "./appHandoff";
@@ -88,16 +89,19 @@ const companionInputName = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/u)
   .refine(name => !/^(?:con|prn|aux|nul|(?:com|lpt)[1-9])$/iu.test(name));
 const companionParameterValue = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.+,=-]{0,63}$/u)
   .refine(value => !value.includes(".."));
+// One grammar for the SDK and the native host (see companionPattern.ts); RegExp stays as a backstop.
 const companionParameterPattern = z.string().max(400).refine(pattern => {
-  if ([...pattern].length > 200 || !pattern.startsWith("^") ||
-      !/(?<!\\)(?:\\\\)*\$$/u.test(pattern)) return false;
+  if (!pattern.startsWith("^") || !/(?<!\\)(?:\\\\)*\$$/u.test(pattern) ||
+      !isSupportedCompanionPattern(pattern)) return false;
   try {
     new RegExp(pattern, "u");
     return true;
   } catch {
     return false;
   }
-}, "Use a valid anchored companion parameter pattern of up to 200 characters.");
+}, "Use an anchored companion parameter pattern of up to 200 characters in the supported grammar: " +
+  "literals, escaped punctuation, '.', classes, groups, alternation and quantifiers, without lookaround, " +
+  "backreferences, named groups, inline flags or class escapes such as \\d.");
 
 export const PluginCompanionParameterSchema = z.object({
   name: companionParameterName,

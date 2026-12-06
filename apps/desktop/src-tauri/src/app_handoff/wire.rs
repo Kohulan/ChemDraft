@@ -466,6 +466,7 @@ pub(super) struct StatusResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum SendCode {
     AppMissing,
@@ -576,6 +577,8 @@ pub(super) enum CandidateResult {
 }
 
 #[derive(Serialize)]
+// Tests decode the shared fixtures to prove the result round-trips.
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(super) enum OpenResult {
     Opened {

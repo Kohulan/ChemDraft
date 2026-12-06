@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openChemDraftPayload } from "@chemdraft/cdx-compat";
 import { createEmptyDocument, nativeDrawingStyleFromObjectStyle, type ChemDraftDocument, type MoleculeObject, type ReactionObject } from "@chemdraft/chem-core";
@@ -573,5 +574,83 @@ describe("selected handoff graph from the live drawing", () => {
     expect(result.points[1]!.anchorAtomId).toBe("a0");
     expect(() => suggestConnectionPointsForPlugin({ ...request, anchors: ["unknown"] }, doc)).toThrow(/unknown/);
     expect(mol.atoms).toHaveLength(2);
+  });
+});
+
+describe("source stereo the handoff graph cannot carry (AGENTS.md section 7)", () => {
+  const alleneFixture = () => {
+    const xml = readFileSync(new URL("../fixtures/handoff/allene-as-r.cdxml", import.meta.url), "utf8");
+    const { document } = openChemDraftPayload(xml);
+    return { ...document!.pages[0]!.objects.find(object => object.type === "molecule")!, id: request.objectId };
+  };
+
+  it.each([false, true])("refuses an imported CDXML allene with AS=R before serialization (stereochemistry list kept: %s)", async keepList => {
+    const mol = alleneFixture();
+    const centre = mol.atoms[2]!.id;
+    expect(mol.chemistry?.stereochemistry).toEqual([`${centre}:R`]);
+    if (!keepList) delete mol.chemistry;
+    expect(() => prepareHandoffGraph(request, selected(mol)))
+      .toThrow(new RegExp(`atom "${centre}" carries a stored R assignment on an allene axis`));
+    // The writer alone drops the assertion: without it, the same drawing hands off as plain CC=C=CC.
+    const bare = { ...mol, chemistry: undefined, compatibility: undefined };
+    expect((await audit(selected(bare))).canonicalSmiles).toBe("CC=C=CC");
+  });
+
+  it.each([
+    ["native OR group", (mol: MoleculeObject) => {
+      mol.compatibility = { warnings: [], unknown: { enhancedStereoByAtomId: { a0: "OR1" } } };
+    }, /enhanced stereo groups \(OR1 at atom "a0"\)/],
+    ["native AND group", (mol: MoleculeObject) => {
+      mol.compatibility = { warnings: [], unknown: { atomEnhancedStereoByAtomId: { a0: "AND2" } } };
+    }, /enhanced stereo groups \(AND2 at atom "a0"\)/],
+    ["retained V3000 STEREL collection", (mol: MoleculeObject) => {
+      mol.structureFormat = "molfile-v3000";
+      mol.structure = ["", "", "", "  0  0  0     0  0            999 V3000", "M  V30 BEGIN CTAB", "M  V30 COUNTS 4 3 0 0 0",
+        "M  V30 BEGIN COLLECTION", "M  V30 MDLV30/STEREL1 ATOMS=(1 1)", "M  V30 END COLLECTION", "M  V30 END CTAB", "M  END"].join("\n");
+    }, /retained V3000 collection STEREL1/],
+    ["retained CXSMILES & group", (mol: MoleculeObject) => {
+      mol.structure = "F[C@H](Cl)Br |&1:1|";
+    }, /retained CXSMILES group &1/]
+  ] as const)("refuses an enhanced stereo group (%s) before serialization", (_name, mutate, reason) => {
+    const mol = tetrahedron([[100, 100], [100, 70], [126, 115], [74, 115]], "wedge");
+    mutate(mol);
+    expect(() => prepareHandoffGraph(request, selected(mol))).toThrow(reason);
+  });
+
+  it("keeps an ABS-only group, which states the drawn configuration the graph already carries", async () => {
+    const mol = tetrahedron([[100, 100], [100, 70], [126, 115], [74, 115]], "wedge");
+    mol.compatibility = { warnings: [], unknown: { enhancedStereoByAtomId: { a0: "ABS" } } };
+    expect((await audit(selected(mol))).canonicalSmiles).toMatch(/@/);
+  });
+
+  it("verifies a stored tetrahedral R/S against RDKit and refuses a mismatch or an undrawn centre", async () => {
+    const wedged = tetrahedron([[100, 100], [100, 70], [126, 115], [74, 115]], "wedge");
+    const independent = (await ensureRdkit()).get_mol(chemicalIdentityMolfile(wedged))! as unknown as { get_stereo_tags(): string; delete(): void };
+    let label: "R" | "S";
+    try { label = (JSON.parse(independent.get_stereo_tags()) as { CIP_atoms: [number, string][] }).CIP_atoms[0]![1].includes("R") ? "R" : "S"; }
+    finally { independent.delete(); }
+    const other = label === "R" ? "S" : "R";
+    const withRecord = (mol: MoleculeObject, assignment: string) => ({ ...mol, compatibility: { warnings: [], unknown: {
+      cdxmlAtomStereochemistryByAtomId: { a0: { assignment, cdxmlAtomId: "4" } } } } });
+    const work = prepareHandoffGraph(request, selected(withRecord(wedged, label)));
+    expect(work.assertedStereocenters).toEqual([{ atom: 0, atomId: "a0", assignment: label }]);
+    expect((await audit(selected(withRecord(wedged, label)))).canonicalSmiles).toMatch(/@/);
+    await expect(audit(selected(withRecord(wedged, other))))
+      .rejects.toThrow(new RegExp(`atom "a0" has a stored ${other} assignment, but the drawn graph reads as ${label}`));
+    const flat = { ...wedged, bonds: wedged.bonds.map(bond => ({ ...bond, display: undefined })) };
+    await expect(audit(selected(withRecord(flat, label)))).rejects.toThrow(/leaves that centre unspecified/);
+    const ethane = { ...molecule(["C", "C"], [[0, 1]]), chemistry: { stereochemistry: ["a0:R"], isotopeLabels: [], warnings: [] } };
+    await expect(audit(selected(ethane))).rejects.toThrow(/stored R assignment, but the drawn graph has no tetrahedral stereocentre/);
+    // Derived analysis labels are not source assertions.
+    const analyzed = { ...molecule(["C", "C"], [[0, 1]]), chemistry: { stereochemistry: ["atom 0 (R)"], isotopeLabels: [], warnings: [] } };
+    expect((await audit(selected(analyzed))).canonicalSmiles).toBe("CC");
+  });
+
+  it("refuses a stereo attribute retained only in a CDXML abbreviation source", () => {
+    const mol = molecule(["C", "C"], [[0, 1]]);
+    mol.compatibility = { warnings: [], unknown: { cdxmlAbbreviations: [{ source: { name: "n", attrs: { AS: "R" } } }] } };
+    expect(() => prepareHandoffGraph(request, selected(mol))).toThrow(/abbreviation source carries the stereo attribute AS="R"/);
+    mol.compatibility = { warnings: [], unknown: { cdxmlAbbreviations: [{ source: { name: "n", attrs: { AS: "U" } } }] } };
+    expect(() => prepareHandoffGraph(request, selected(mol))).not.toThrow();
   });
 });

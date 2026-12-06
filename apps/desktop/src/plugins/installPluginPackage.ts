@@ -442,10 +442,10 @@ export async function updateInstalledPluginPackage(
     });
     await candidate.bridge.whenReady();
 
-    if (current.manifest.permissions.includes("apps.handoff") &&
-        !candidate.manifest.permissions.includes("apps.handoff")) {
-      await runtime.appHandoffConsents?.clearPlugin(pluginId);
-    }
+    // Consent rows are cleared only after the catalog names the replacement (below): a failed
+    // commit keeps the installed version, so it must keep that version's remembered choices too.
+    const dropsHandoff = current.manifest.permissions.includes("apps.handoff") &&
+      !candidate.manifest.permissions.includes("apps.handoff");
     if (!disabled) {
       closePluginPanels(runtime, pluginId);
       runtime.replacePlugin(pluginId, candidate.manifest, candidate.options, record);
@@ -470,6 +470,20 @@ export async function updateInstalledPluginPackage(
           `Plugin "${pluginId}" updated to ${record.version}, but the previous worker did not tear down ` +
             `cleanly: ${teardownFailure instanceof Error ? teardownFailure.message : String(teardownFailure)}`
         );
+      }
+
+      if (dropsHandoff) {
+        try {
+          await runtime.appHandoffConsents?.clearPlugin(pluginId);
+        } catch (clearFailure: unknown) {
+          // The update stands. A leftover row cannot apply again: it belongs to the old handoff
+          // install ID, and re-adding the permission later assigns a new one.
+          runtime.panels.reportDiagnostic(
+            "installed-plugin-update-handoff-consent-clear-failed",
+            `Plugin "${pluginId}" updated to ${record.version} without app handoff, but its saved app handoff ` +
+              `choices could not be deleted: ${clearFailure instanceof Error ? clearFailure.message : String(clearFailure)}`
+          );
+        }
       }
 
       try {

@@ -11,6 +11,9 @@ export interface HandoffGraphWork extends Omit<PluginHandoffGraphResult,
     isotope?: number; radical?: number; statedHydrogens?: number }[];
   bonds: { id: string; a: number; b: number; order: "single" | "double" | "triple" | "aromatic" | "unknown";
     either: boolean; style?: "wedge" | "hashed" | "wavy" }[];
+  /** R/S the source asserts at tetrahedral centres (expanded graph index), read before serialization.
+   * The audit refuses unless RDKit assigns each the same label in the written graph. */
+  assertedStereocenters?: { atom: number; atomId: string; assignment: "R" | "S" }[];
   /** Host-only gates for the original and product of a connection-point edit. */
   connectionPointEdit?: { stage: "original" } | { stage: "marked"; anchors: readonly string[] };
 }
@@ -37,7 +40,7 @@ function assertConnectionPointTopology(
 }
 
 export async function auditHandoffGraph(work: HandoffGraphWork): Promise<PluginHandoffGraphResult> {
-  const { molfile, atoms, bonds, connectionPointEdit, ...metadata } = work;
+  const { molfile, atoms, bonds, connectionPointEdit, assertedStereocenters, ...metadata } = work;
   const rdkit = await ensureRdkit();
   const context = `Handoff graph for molecule "${work.objectId}"`;
   const input = rdkit.get_mol(molfile, JSON.stringify({ removeHs: false }));
@@ -89,6 +92,15 @@ export async function auditHandoffGraph(work: HandoffGraphWork): Promise<PluginH
     const tags = JSON.parse(stereoMol.get_stereo_tags()) as { CIP_atoms: [number, string][] };
     if (connectionPointEdit && (tags.CIP_atoms.length || graph.atoms.some(atom => atom.stereo))) {
       throw new Error(`${stage} has assigned or potential tetrahedral stereochemistry. Draw X by hand.`);
+    }
+    const perceived = new Map(tags.CIP_atoms.map(([i, tag]) => [i, tag.replace(/^\((.*)\)$/, "$1").toUpperCase()]));
+    for (const { atom, atomId, assignment } of assertedStereocenters ?? []) {
+      const label = perceived.get(atom);
+      if (label !== assignment) {
+        throw new Error(`${context}: atom "${atomId}" has a stored ${assignment} assignment, but the drawn graph ${label === undefined
+          ? "has no tetrahedral stereocentre there" : label === "?" ? "leaves that centre unspecified" : `reads as ${label}`}. ` +
+          "The handoff graph carries only tetrahedral and double-bond stereo as drawn, so the assignment would be lost or changed.");
+      }
     }
     const unspecifiedStereocenters = tags.CIP_atoms.flatMap(([i, tag]) => tag === "(?)" ? [i] : []);
     const openDoubleBonds = new Set(unspecifiedDoubleBondIndices(rdkit, input));

@@ -103,6 +103,7 @@ const RETRY_TIMEOUT: &str = "The companion attempts reached their 1200-second to
 pub(crate) struct State {
     pub(super) arms: arming::State,
     setups: setup::Setups,
+    pub(super) processes: runner::LiveProcesses,
     results: Mutex<HashMap<String, PendingResult>>,
     pub(super) stopped: AtomicBool,
 }
@@ -117,7 +118,8 @@ impl State {
     /// The document window reloaded, or the user closed it (on macOS closing only hides it). No
     /// menu click from it stays live, so running companion work launches no further step or
     /// attempt and opens nothing, and no rebuild offer survives. Unlike `shutdown`, a companion
-    /// step already running is left to finish within its time limit, and later clicks arm again.
+    /// menu step already running may finish within its time limit. Assistant steps observe
+    /// their invocation cancellation immediately, and later clicks can arm again.
     pub(crate) fn discard_menu_invocations(&self) {
         self.arms.discard_all();
         self.end_results();
@@ -130,14 +132,23 @@ impl State {
     /// again, including one that checked for a quit just before the commit (`arm_click`). A save
     /// prompt that can still be cancelled does not come here.
     pub(crate) fn end_for_quit(&self) {
+        self.stop_processes();
         self.arms.close();
         self.end_results();
         self.setups.close();
     }
 
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn stop_processes(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.processes.close();
+    }
+
+    pub(crate) fn shutdown(&self) {
         self.end_for_quit();
+    }
+
+    pub(crate) fn retain_menu_commands(&self, enabled: impl Fn(&str) -> bool) {
+        self.arms.retain_menu_commands(enabled);
     }
 
     fn end_results(&self) {
@@ -396,16 +407,15 @@ pub(super) fn authorize_call(
 ) -> Result<AuthorizedCall, String> {
     let (invocation, request) = wire::Call::parse(payload)?;
     let writing = matches!(request, Request::Send(_) | Request::Run(_));
-    let arm = arms.for_call(
+    let (arm, submission) = arms.with_call(
         &invocation,
-        now,
+        || now,
         writing || matches!(request, Request::Open(_)),
+        |arm| {
+            let submission = writing.then(|| arm.submit(now)).transpose()?;
+            Ok((arm.clone(), submission))
+        },
     )?;
-    let submission = if writing {
-        Some(arm.submit(now)?)
-    } else {
-        None
-    };
     Ok(AuthorizedCall {
         plugin_id: invocation.plugin_id,
         arm,
@@ -441,12 +451,17 @@ pub(crate) async fn app_handoff_call(
                             .into(),
                     );
                 }
-                picker::pick(window, platform, purpose, Some(cancelled))
-                    .await?
-                    .map(|path| {
-                        App::read(platform, &path, None).map_err(|error| error.message().to_owned())
-                    })
-                    .transpose()
+                picker::pick(
+                    window,
+                    platform,
+                    purpose,
+                    Some(picker::setup_lifetime(cancelled)),
+                )
+                .await?
+                .map(|path| {
+                    App::read(platform, &path, None).map_err(|error| error.message().to_owned())
+                })
+                .transpose()
             },
             |platform, id, plugin, chosen| {
                 remember_choice(platform, id, plugin, &store(app)?, chosen)
@@ -533,7 +548,12 @@ pub(super) async fn setup_call<T, F: Future<Output = Result<Option<T>, String>>>
             };
             let chosen = async {
                 read_current()?;
-                pick(platform, request.purpose, cancelled).await
+                match pick(platform, request.purpose, cancelled).await {
+                    Err(error) if error == picker::TIMED_OUT => {
+                        Err(format!("{error} In Plugins, run setup again."))
+                    }
+                    result => result,
+                }
             }
             .await;
             wire::encode(state.setups.finish_choice(&invocation, &token, || {
@@ -605,26 +625,26 @@ impl Context<'_> {
     }
 
     async fn choose(&self, purpose: String) -> Result<ChooseResult, String> {
-        let Some(path) = picker::pick(self.window, self.platform, purpose, None).await? else {
+        let Some(path) = picker::while_armed(self.arm, |lifetime| {
+            picker::pick(self.window, self.platform, purpose, Some(lifetime))
+        })
+        .await?
+        else {
             return Ok(ChooseResult::Cancelled);
         };
-        // The picker doesn't consume a gesture. A late picker response must not survive its gesture.
-        let state = self.app().state::<State>();
-        let armed =
-            state
-                .arms
-                .for_call(&self.arm.invocation(self.plugin_id), Instant::now(), false)?;
-        if !Arc::ptr_eq(self.arm, &armed) {
-            return Err("The app picker no longer belongs to the active menu click.".into());
-        }
         let chosen = App::read(self.platform, &path, None).map_err(|error| error.message())?;
-        remember_choice(
-            self.platform,
-            self.plugin_id,
-            &self.plugin,
-            &self.store,
-            chosen,
-        )
+        self.app()
+            .state::<State>()
+            .arms
+            .save_picker_choice(self.plugin_id, self.arm, || {
+                remember_choice(
+                    self.platform,
+                    self.plugin_id,
+                    &self.plugin,
+                    &self.store,
+                    chosen,
+                )
+            })
     }
 
     fn status(&self, id: &str) -> Result<StatusResult, String> {
@@ -1309,7 +1329,9 @@ impl BuildHost for WebviewWindow {
                 "The declared companion executable is missing.",
             )
         })?;
-        runner::ChildProcess::spawn_before(tool, args, cwd, deadline, self.stopped())
+        self.state::<State>()
+            .processes
+            .start(|| runner::ChildProcess::spawn_before(tool, args, cwd, deadline, self.stopped()))
     }
 
     fn open(
@@ -1369,11 +1391,17 @@ struct BuildFolders {
 }
 
 impl BuildFolders {
-    fn run_files<'a>(&'a self, temp: &'a TempFiles) -> runner::RunFiles<'a> {
-        runner::RunFiles {
-            temp,
-            workspace: self.workspace.as_deref(),
-        }
+    fn attempt_workspace(&self) -> Result<Option<PathBuf>, runner::Failure> {
+        self.workspace
+            .as_deref()
+            .map(workspace::attempt)
+            .transpose()
+            .map_err(|_| {
+                runner::Failure::new(
+                    RunCode::WriteFailed,
+                    "ChemDraft could not create a private companion output folder.",
+                )
+            })
     }
 }
 
@@ -1481,6 +1509,8 @@ impl BuildJob {
         proof: &Submission,
         deadline: Instant,
     ) -> Result<RunResult, JobError> {
+        let limit = runner::InvocationLimit::new(host.stopped(), &proof.0, deadline);
+        let deadline = limit.deadline;
         let folders = self.folders(host)?;
         let values = Values {
             combination: &self.build.combination,
@@ -1492,20 +1522,33 @@ impl BuildJob {
         runner::run_range(
             &self.pipeline,
             values,
-            folders.run_files(&preflight_files),
+            runner::RunFiles {
+                temp: &preflight_files,
+                // Validated preflight is always "capabilities --json".
+                workspace: None,
+            },
             |args, cwd, first, deadline| {
                 self.candidate_step(host, proof, (args, cwd, first, deadline))
             },
-            host.stopped(),
+            &limit,
             deadline,
-            0..1,
+            (0..1, &mut runner::ReportBudget::default()),
         )
         .map_err(|(_, error)| JobError::failed(error))?;
         drop(preflight_files);
+        let mut budget = runner::ReportBudget::default();
+        budget
+            .charge(
+                &RunResult::Candidates {
+                    candidates: Vec::new(),
+                },
+                0,
+            )
+            .map_err(JobError::failed)?;
         let mut results = Vec::new();
         let mut outputs = Vec::new();
         for (index, candidate) in self.build.candidates.iter().enumerate() {
-            let outcome = runner::check_launch_time(deadline, host.stopped())
+            let outcome = runner::check_launch_time(deadline, &limit)
                 .and_then(|()| {
                     self.candidate_files(&folders.cache, candidate.input.as_ref(), candidate)
                 })
@@ -1515,38 +1558,61 @@ impl BuildJob {
                         parameters: candidate.parameters.as_ref(),
                         ..values
                     };
+                    let directory = folders.attempt_workspace().map_err(|e| (Vec::new(), e))?;
                     let completed = runner::run_range(
                         &self.pipeline,
                         values,
-                        folders.run_files(&files),
+                        runner::RunFiles {
+                            temp: &files,
+                            workspace: directory.as_deref(),
+                        },
                         |args, cwd, first, deadline| {
                             self.candidate_step(host, proof, (args, cwd, first, deadline))
                         },
-                        host.stopped(),
+                        &limit,
                         deadline,
-                        1..self.pipeline.steps.len(),
+                        (1..self.pipeline.steps.len(), &mut budget),
                     )?;
                     Ok(Attempt { files, completed })
                 });
-            match outcome {
+            runner::check_launch_time(deadline, &limit).map_err(JobError::failed)?;
+            budget.check().map_err(JobError::failed)?;
+            let (mut result, reports) = match outcome {
                 Ok(Attempt { files, completed }) => {
                     outputs.push(completed.output.map(|output| (files, output)));
-                    results.push(CandidateResult::Done {
-                        index,
-                        steps: completed.steps,
-                    });
+                    (
+                        CandidateResult::Done {
+                            index,
+                            steps: Vec::new(),
+                        },
+                        completed.steps,
+                    )
                 }
                 Err((steps, failure)) => {
                     outputs.push(None);
-                    results.push(CandidateResult::Failed {
-                        index,
+                    (
+                        CandidateResult::Failed {
+                            index,
+                            steps: Vec::new(),
+                            code: failure.code,
+                            message: failure.message,
+                            diagnostic: failure.diagnostic,
+                        },
                         steps,
-                        code: failure.code,
-                        message: failure.message,
-                        diagnostic: failure.diagnostic,
-                    });
+                    )
+                }
+            };
+            // Step fragments were charged as they arrived. Charge this candidate's envelope
+            // and failure diagnostic before retaining it or starting another candidate.
+            budget
+                .charge(&result, usize::from(index != 0))
+                .map_err(JobError::failed)?;
+            match &mut result {
+                CandidateResult::Done { steps, .. } | CandidateResult::Failed { steps, .. } => {
+                    *steps = reports
                 }
             }
+            results.push(result);
         }
         proof
             .retain_candidate_outputs(CandidateOutputs {
@@ -1689,10 +1755,15 @@ impl BuildJob {
             )
             .map_err(JobError::failed)?;
         let mut refused = None;
+        let directory = folders.attempt_workspace().map_err(JobError::failed)?;
+        let limit = runner::InvocationLimit::new(host.stopped(), &proof.0, deadline);
         let run = runner::run(
             &self.pipeline,
             &self.build,
-            folders.run_files(&files),
+            runner::RunFiles {
+                temp: &files,
+                workspace: directory.as_deref(),
+            },
             |args, cwd, first, step_deadline| {
                 host.authorized(self, |current| {
                     let start = || host.spawn(current, args, cwd, step_deadline);
@@ -1716,8 +1787,8 @@ impl BuildJob {
                     }
                 })?
             },
-            host.stopped(),
-            deadline,
+            &limit,
+            limit.deadline,
         );
         if let Some(error) = refused {
             return Err(JobError::Refused(error));
@@ -1853,11 +1924,15 @@ fn run_failed(code: RunCode, message: impl Into<String>) -> RunResult {
     }
 }
 fn failure_result(failure: runner::Failure, sequence: Option<Sequence>) -> RunResult {
-    RunResult::Failed {
+    let response = RunResult::Failed {
         code: failure.code,
         message: failure.message,
         diagnostic: failure.diagnostic.map(|diagnostic| *diagnostic),
         sequence,
+    };
+    match runner::ReportBudget::default().charge(&response, 0) {
+        Ok(()) => response,
+        Err(limit) => run_failed(limit.code, limit.message),
     }
 }
 
@@ -1884,18 +1959,49 @@ enum ConsentStatus {
 }
 
 impl ConsentSummary {
-    pub(super) fn new(row: Row, install_id: Option<&str>) -> Self {
+    pub(super) fn new(row: Row, verified_install_id: Option<&str>) -> Self {
         let status = match (row.granted, row.refused) {
             (false, false) => ConsentStatus::Revoked,
-            (true, false) if install_id.is_some_and(|id| row.is_current(id)) => {
+            (true, false) if verified_install_id.is_some_and(|id| row.is_current(id)) => {
                 ConsentStatus::Allowed
             }
-            (false, true) if install_id.is_some_and(|id| row.is_current(id)) => {
+            (false, true) if verified_install_id.is_some_and(|id| row.is_current(id)) => {
                 ConsentStatus::Refused
             }
             _ => ConsentStatus::Inactive,
         };
         Self::from_row(row, status)
+    }
+
+    pub(super) fn current(
+        row: Row,
+        install_id: Option<&str>,
+        platform: Option<Platform>,
+        resolve: impl FnOnce(&str) -> Option<Pipeline>,
+    ) -> Self {
+        let current_install = install_id.filter(|id| {
+            if !(row.granted || row.refused) || !row.is_current(id) {
+                return false;
+            }
+            let pipeline = match row.pipeline.as_deref() {
+                Some(name) => match resolve(name) {
+                    Some(pipeline) => Some(pipeline),
+                    None => return false,
+                },
+                None => None,
+            };
+            let digest = pipeline
+                .as_ref()
+                .map_or_else(send_template_digest, Pipeline::digest);
+            row.template_digest == digest
+                && platform
+                    .and_then(|platform| App::read(platform, &row.app_path, pipeline.as_ref()).ok())
+                    .is_some_and(|app| {
+                        row.decision(&app, row.pipeline.as_deref(), &digest, id)
+                            .is_some()
+                    })
+        });
+        Self::new(row, current_install)
     }
 
     pub(super) fn conflict(row: Row) -> Self {
@@ -1933,7 +2039,7 @@ pub(super) fn main_only(label: &str) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn app_handoff_consent_list(
     window: WebviewWindow,
 ) -> Result<Vec<ConsentSummary>, String> {
@@ -1946,12 +2052,16 @@ pub(crate) fn app_handoff_consent_list(
         .into_iter()
         .map(|entry| match entry {
             ListedConsent::Operation(row) => {
-                let install = installs.entry(row.plugin_id.clone()).or_insert_with(|| {
-                    Plugin::read(app, &row.plugin_id)
-                        .ok()
-                        .map(|plugin| plugin.handoff_install_id)
-                });
-                ConsentSummary::new(row, install.as_deref())
+                let plugin = installs
+                    .entry(row.plugin_id.clone())
+                    .or_insert_with(|| Plugin::read(app, &row.plugin_id).ok())
+                    .as_ref();
+                ConsentSummary::current(
+                    row,
+                    plugin.map(|p| p.handoff_install_id.as_str()),
+                    Platform::current().ok(),
+                    |id| plugin?.pipeline(id).ok(),
+                )
             }
             ListedConsent::Conflict(row) => ConsentSummary::conflict(row),
         })
