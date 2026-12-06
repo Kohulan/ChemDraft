@@ -4,7 +4,7 @@ import { lonePairPlacementPlanForAtom, nativeChargePlacementPointForAtom, native
 export { nativeChargePlacementPointForAtom, nativeChargeMarkSizePx, nativeAtomHitRadiusPx } from "@chemdraft/layout-engine";
 import {
   assertMolfileExportIdentity, type ComputeStructureIdentifiers, moleculeToInteropMolfile,
-  atomProblem, readNativeDocumentContents, formulaSpansFromText,
+  atomProblem, nativeAtomProblemDisplayState, readNativeDocumentContents, formulaSpansFromText,
   nativeElectronMarkAtomKey, nativeElectronMarkAssignments, electronMarkAtomContribution, isEditableNativeMoleculeGraph,
   nativeChargeValue, nativeChargeMarkCenter, nativeChargeAssociationRadiusPx, nativeChargeMarkMaxMagnitude,
   type NativeElectronMarkAssignmentOptions
@@ -264,6 +264,7 @@ import {
 import { bondedElementLabelMeaning } from "@chemdraft/template-library";
 import {
   extractRxnMolfileBlocks,
+  findSingleReadableSdRecord,
   parseMolfileGraph,
   readMolfilePasteTable,
   type ClipboardDetectedPayload,
@@ -968,13 +969,13 @@ export function nativeMoleculeInvalidAtomStates(
 ): NativeAtomValidationState[] {
   const resolution = nativeBondOrderResolution(molecule.atoms, molecule.bonds);
   return molecule.atoms
-    .map((atom) => nativeAtomValidationState(
+    .map((atom) => nativeAtomProblemDisplayState(atom, nativeAtomValidationState(
       atom,
       molecule.bonds,
       atom.formalCharge + (chargeByAtomId.get(atom.id) ?? 0),
       molecule.atoms,
       resolution
-    ))
+    )))
     .filter((state) => !state.valid);
 }
 
@@ -6246,6 +6247,13 @@ function rxnBlockLabel(rxnText: string, index: number): string {
 /** A pasted MOL/RXN keeps its mapped source text, but no native atom carries the maps. */
 const pastedAtomMapsNotKeptStatus = ATOM_MAPS_NOT_KEPT_NOTICE;
 
+/** The other nonblank SD pieces a recovered MOL paste did not insert. */
+function sdfRecordsLeftOutMessage(count: number): string {
+  return count === 1
+    ? "left out 1 other record that is not a readable MOL structure"
+    : `left out ${count} other records that are not readable MOL structures`;
+}
+
 export function applyClipboardPastePayload(
   document: ChemDraftDocument,
   payload: ClipboardDetectedPayload,
@@ -6297,27 +6305,47 @@ export function applyClipboardPastePayload(
     // not a molfile at all. `parseMolfileGraph` throws on malformed input, and an exception here
     // escapes the whole paste handler — paste then does nothing at all, with no message. Fail the
     // same way the RXN branch below does: keep the document, report why (§16).
-    try {
-      const nextDocument = insertCreatedMolfileMolecule(document, createClipboardMolfileMolecule(document, point, payload));
+    // `leftOut` other SD records are reported only once the insert has succeeded (AGENTS.md section 7).
+    const pasteMolfile = (molfile: Extract<ClipboardDetectedPayload, { kind: "molfile" }>, leftOut: number): ClipboardPasteResult => {
+      const nextDocument = insertCreatedMolfileMolecule(document, createClipboardMolfileMolecule(document, point, molfile));
       const selected = getSelectedMolecule(nextDocument);
       const parsedWarnings = selected?.compatibility?.warnings
         .filter((warning) => warning.code.startsWith("clipboard."))
         .map((warning) => ({ code: warning.code, message: warning.message })) ?? [];
+      const omission = leftOut ? [{ code: "clipboard.sdf_records_left_out", message: sdfRecordsLeftOutMessage(leftOut) }] : [];
       return {
         document: nextDocument,
-        status: `Pasted editable ${payload.format === "molfile-v3000" ? "MOL V3000" : "MOL V2000"} structure` +
+        status: `Pasted editable ${molfile.format === "molfile-v3000" ? "MOL V3000" : "MOL V2000"} structure` +
           molfileRadicalAndValenceStatus(selected?.compatibility?.warnings ?? []) +
-          (molfileAtomMapNumbers(payload.text).length ? `; ${pastedAtomMapsNotKeptStatus}` : ""),
+          (molfileAtomMapNumbers(molfile.text).length ? `; ${pastedAtomMapsNotKeptStatus}` : "") +
+          omission.map((warning) => `; ${warning.message}`).join(""),
         kind: payload.kind,
         selectedObjectId: selected?.id,
-        warnings: [...payload.warnings, ...parsedWarnings]
+        warnings: [...molfile.warnings, ...parsedWarnings, ...omission]
       };
-    } catch (error) {
-      if (error instanceof Error && (error.message === molPaste3dWaiting || error.message.startsWith(molPaste3dPrefix))) {
-        return {
+    };
+    const molfile3dResult = (error: unknown): ClipboardPasteResult | undefined =>
+      error instanceof Error && (error.message === molPaste3dWaiting || error.message.startsWith(molPaste3dPrefix))
+        ? {
           document, kind: payload.kind, status: error.message,
           warnings: [...payload.warnings, { code: "clipboard.molfile_3d_paste", message: error.message }]
-        };
+        }
+        : undefined;
+    try {
+      return pasteMolfile(payload, 0);
+    } catch (error) {
+      const result3d = molfile3dResult(error);
+      if (result3d) return result3d;
+      // A generic refusal of SD text: retry the one readable record when no other piece is detected as MOL.
+      const record = findSingleReadableSdRecord(payload.text);
+      if (record) {
+        try {
+          return pasteMolfile({ ...payload, text: record.text, format: record.format }, record.leftOut);
+        } catch (retryError) {
+          const retry3d = molfile3dResult(retryError);
+          if (retry3d) return retry3d;
+          // Any other retry error keeps the original whole-text refusal below.
+        }
       }
       const warning = {
         code: "clipboard.molfile_parse_failed",

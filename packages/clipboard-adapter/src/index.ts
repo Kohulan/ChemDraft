@@ -1244,6 +1244,102 @@ export function detectMolfileFormat(text: string): ClipboardMolfileFormat | unde
   return undefined;
 }
 
+interface SdClipboardRecord {
+  /** The piece's lines, normalized and rejoined with LF; no line is trimmed, added or removed. */
+  text: string;
+  /** `detectMolfileFormat` of this piece alone. */
+  format: ClipboardMolfileFormat | undefined;
+  /** Detected, parsed without throwing, and has at least one atom. */
+  readable: boolean;
+  /** Some line holds a character other than a space or tab. */
+  nonblank: boolean;
+}
+
+/** Recovery looks at no more pieces than this (the CLI's batch job cap); above it the whole-text refusal stands. */
+const MAX_SD_RECOVERY_PIECES = 500;
+
+/**
+ * True when `text` (already normalized) has MAX_SD_RECOVERY_PIECES or more whole `$$$$` lines, the
+ * same rule the split uses (spaces and tabs allowed around it). A bounded scan by index: it stops at
+ * the cap and allocates no line or piece objects, so a huge run of separators never reaches the split.
+ */
+function hasTooManySdSeparatorLines(text: string): boolean {
+  let separators = 0;
+  let start = 0;
+  while (start <= text.length) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = text.length;
+    let from = start;
+    let to = end;
+    while (from < to && (text.charCodeAt(from) === 32 || text.charCodeAt(from) === 9)) from += 1;
+    while (to > from && (text.charCodeAt(to - 1) === 32 || text.charCodeAt(to - 1) === 9)) to -= 1;
+    if (to - from === 4 && text.startsWith("$$$$", from)) {
+      separators += 1;
+      if (separators >= MAX_SD_RECOVERY_PIECES) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
+/**
+ * Split SD text at each whole `$$$$` line (spaces and tabs allowed around it) and classify every
+ * nonblank piece on its own; blank pieces are dropped without being classified. The separator line
+ * belongs to neither piece. Undefined without a separator, or when the text holds
+ * MAX_SD_RECOVERY_PIECES or more separator lines (counted on the normalized text, the text the split
+ * runs on, before any splitting; `$$$$` inside a field value is not a separator and is not counted).
+ */
+function readSdClipboardRecords(text: string): SdClipboardRecord[] | undefined {
+  const normalized = normalizeClipboardText(text);
+  if (hasTooManySdSeparatorLines(normalized)) return undefined;
+  const lines = normalized.split("\n");
+  const pieces: string[][] = [[]];
+  let separated = false;
+  for (const line of lines) {
+    if (/^[ \t]*\$\$\$\$[ \t]*$/.test(line)) {
+      separated = true;
+      pieces.push([]);
+    } else {
+      pieces[pieces.length - 1]!.push(line);
+    }
+  }
+  if (!separated) return undefined;
+  const records: SdClipboardRecord[] = [];
+  for (const pieceLines of pieces) {
+    if (!pieceLines.some((line) => /[^ \t]/.test(line))) continue;
+    const piece = pieceLines.join("\n");
+    const format = detectMolfileFormat(piece);
+    let readable = false;
+    if (format) {
+      try {
+        readable = parseMolfileGraph(piece).atoms.length > 0;
+      } catch {
+        readable = false;
+      }
+    }
+    records.push({ text: piece, format, readable, nonblank: true });
+  }
+  return records;
+}
+
+/**
+ * The one readable MOL record in SD text whose every other piece goes undetected as MOL, with the
+ * number of other nonblank pieces it leaves out. Undefined when there is no separator, no readable
+ * piece, or any other piece is detected as MOL (readable or not).
+ */
+export function findSingleReadableSdRecord(
+  text: string
+): { text: string; format: ClipboardMolfileFormat; leftOut: number } | undefined {
+  const records = readSdClipboardRecords(text);
+  if (!records) return undefined;
+  const readable = records.filter((record) => record.readable);
+  if (readable.length !== 1) return undefined;
+  const chosen = readable[0]!;
+  const others = records.filter((record) => record !== chosen);
+  if (others.some((record) => record.format !== undefined)) return undefined;
+  return { text: chosen.text, format: chosen.format!, leftOut: others.filter((record) => record.nonblank).length };
+}
+
 export function isTextLikeType(type: string): boolean {
   const normalized = type.trim().toLowerCase();
   return textLikeTypePatterns.some((pattern) => normalized === pattern.toLowerCase()) ||

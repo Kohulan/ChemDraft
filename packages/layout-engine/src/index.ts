@@ -123,7 +123,7 @@ export {
 } from "./textLayout";
 export * from "./textEditorLayout";
 import { nativeTextScriptFontScale, nativeTextSubscriptOffsetEm } from "./textMetrics";
-import { nativeGroupLabelDisplay, type AtomLabelAnchor } from "./labelGrammar";
+import { nativeAtomLabelReading as readAtomLabel, nativeGroupLabelDisplay, type AtomLabelAnchor } from "./labelGrammar";
 import { moleculeSketchTickPath, type MoleculeSketchTick } from "./sketchTicks";
 
 export {
@@ -8355,6 +8355,30 @@ function splitAtomLabelCharge(label: string): { body: string; charge?: string } 
   }
 
   return { body: label };
+}
+
+/**
+ * The formal charge an atom label plainly states: 1 or -1 for a single sign at the end of the
+ * written text, which the drawing shows raised ("NH3+", "OMe-", "OH⁻"), else undefined. A charge
+ * with a digit ("Zn2+", "SO42-", "Zn²⁺"), a doubled sign, brackets or any other text states no
+ * single raised charge. The text before the sign must be an exact element symbol or an ASCII
+ * stem the grammar reads as an element, D/T, spelled label, group or formula. Read-only: nothing
+ * about how a label is read, drawn or committed depends on it.
+ */
+export function nativeStatedLabelCharge(label: string): number | undefined {
+  let text = label.trim();
+  if (/[\u2070\u00B9\u00B2\u00B3\u2074-\u2079]/.test(text)) return undefined;
+  const signs = text.match(/[\u207A\u207B]/g);
+  if (signs) {
+    if (signs.length !== 1 || !/[\u207A\u207B]$/.test(text)) return undefined;
+    text = `${text.slice(0, -1)}${text.endsWith("\u207A") ? "+" : "-"}`;
+  }
+  const { body, charge } = splitAtomLabelCharge(text);
+  if (charge !== "+" && charge !== "-") return undefined;
+  if (body.length === 0) return undefined;
+  const recognized = nativeElementFromAtomLabel(body) === body || (/^[A-Za-z][A-Za-z0-9]*$/.test(body)
+    && ["element", "heavy-hydrogen", "spelled", "group", "formula"].includes(readAtomLabel(body).kind));
+  return recognized ? (charge === "+" ? 1 : -1) : undefined;
 }
 
 function atomLabelRunWidth(run: AtomLabelRun, drawingStyle: NativeDrawingStyle): number {
