@@ -42,7 +42,10 @@ afterAll(() => resetRdkitForTesting());
 
 describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 step 2 undo labels on $platform", ({ platform }) => {
   let container: HTMLDivElement, root: Root;
+  // The pointers the page and each pointer's target report as still captured (none unless a case says so).
+  const heldCaptures = new Set<number>();
   beforeEach(() => {
+    heldCaptures.clear();
     const storage = new MemoryStorage();
     storage.setItem(KEYBINDING_STORAGE_KEY, JSON.stringify({ scheme: "chemdraw" }));
     vi.stubGlobal("localStorage", storage);
@@ -85,7 +88,7 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     for (const element of [target, page()] as Array<Element & Partial<HTMLElement>>) {
       element.setPointerCapture = () => {};
       element.releasePointerCapture = () => {};
-      element.hasPointerCapture = () => false;
+      element.hasPointerCapture = (id: number) => heldCaptures.has(id);
     }
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
       buttons: type === "pointerdown" ? 1 : 0, clientX: point.x, clientY: point.y });
@@ -652,8 +655,9 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
   // Review of the capture-loss fix: a Bond placement held on one pointer and a Pencil stroke started on
   // another (its start document holds the placement's preview bond). Had each loss canceled its own
   // gesture, the placement's cancel would drop the bond and the stroke's cancel would restore it with
-  // no Undo step: a molecule Undo could not remove. While another pointer holds a gesture, a loss
-  // does nothing; each gesture ends on its own release.
+  // no Undo step: a molecule Undo could not remove. While another pointer still holds its capture, a
+  // loss does nothing. Once that pointer has lost its capture too, it holds nothing: the second loss
+  // ends its own stroke, back to a start document that still holds the placement's live preview.
   it("lost capture (m): with two pointers held, a loss leaves both gestures armed and Undo removes everything", async () => {
     await holdPlacement();
     const placed = objects();
@@ -666,8 +670,12 @@ describe.each([{ platform: "macos" }, { platform: "windows" }] as const)("C-00 s
     expect(drawing).toEqual(placed);
     expect(molecules()).toHaveLength(1);
 
+    heldCaptures.add(8);
     await pointer("lostpointercapture", { x: 340, y: 300 }, page(), 7);
     expect(objects()).toEqual(drawing);
+    await command("edit.undo");
+    expect(status()).toBe(BLOCKED);
+    heldCaptures.delete(8);
     await pointer("lostpointercapture", { x: 260, y: 540 }, page(), 8);
     expect(objects()).toEqual(drawing);
     await command("edit.undo");

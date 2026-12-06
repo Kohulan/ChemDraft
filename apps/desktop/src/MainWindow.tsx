@@ -15689,18 +15689,25 @@ export function MainWindow({
       if (typeof event.pointerId !== "number" || quitMutationFrozenRef.current) return;
       const pointerId = event.pointerId;
       if (!(event.target instanceof Element) || !event.target.isConnected) return;
-      if (pointerCaptureOwnersRef.current.get(pointerId)?.hasPointerCapture?.(pointerId) ||
-        pageRef.current?.hasPointerCapture?.(pointerId) || canvasRegionRef.current?.hasPointerCapture?.(pointerId)) return;
+      // Live: the owner the app captured the pointer on, the page or the canvas region still has it.
+      const stillCaptured = (id: number) => Boolean(pointerCaptureOwnersRef.current.get(id)?.hasPointerCapture?.(id) ||
+        pageRef.current?.hasPointerCapture?.(id) || canvasRegionRef.current?.hasPointerCapture?.(id));
+      if (stillCaptured(pointerId)) return;
       // While another pointer holds a gesture, the loss does nothing: that gesture's preview may sit
       // in this one's start document (or the reverse), so a cancel here could restore the other
       // gesture's preview with no Undo step. This gesture stays armed and ends on its own pointerup,
       // pointercancel or Escape, as before. A lasso or marquee region previews nothing in the document
-      // and does not count.
+      // and does not count. Held means that pointer still has its capture: a gesture whose pointer
+      // already lost it (its release then went elsewhere) holds nothing and does not count.
       const heldElsewhere = [...snapshotDragRefs, nativeBondDragRef, tapeMeasureDragRef, mechanismArrowDragRef,
-        bezierArtNodeDragRef, spin3dTugDragRef].some(ref => ref.current && ref.current.pointerId !== pointerId);
+        bezierArtNodeDragRef, spin3dTugDragRef].some(ref => ref.current && ref.current.pointerId !== pointerId &&
+        stillCaptured(ref.current.pointerId));
+      const rotatePointerId = spinRotatePointerIdRef.current;
       const lastQueuedPress = deferredSpinGesturesRef.current.at(-1);
-      if (heldElsewhere || (spin3dStateRef.current?.dragging && spinRotatePointerIdRef.current !== pointerId) ||
-        (lastQueuedPress && !lastQueuedPress.up && lastQueuedPress.down.pointerId !== pointerId)) return;
+      if (heldElsewhere || (spin3dStateRef.current?.dragging && rotatePointerId !== undefined &&
+        rotatePointerId !== pointerId && stillCaptured(rotatePointerId)) ||
+        (lastQueuedPress && !lastQueuedPress.up && lastQueuedPress.down.pointerId !== pointerId &&
+          stillCaptured(lastQueuedPress.down.pointerId))) return;
 
       // A held Spin 3D tug settles as its release does; a queued press that loses its capture is
       // recorded as released at its last recorded position, and the ordinary replay decides what it does.
