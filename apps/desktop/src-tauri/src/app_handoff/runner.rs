@@ -9,6 +9,7 @@ use super::{
 use crate::local_engine::platform;
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     ffi::OsString,
     io::{self, Read},
     ops::Range,
@@ -38,13 +39,19 @@ impl Failure {
         }
     }
 
-    fn step(mut self, id: &str, exit: Option<i32>, json: Option<Value>, stderr: &[u8]) -> Self {
+    fn step(
+        mut self,
+        id: &str,
+        (exit, json): (Option<i32>, Option<Value>),
+        stderr: &[u8],
+        roots: &RunRoots,
+    ) -> Self {
         let start = stderr.len().saturating_sub(STDERR_TAIL_BYTES);
         let tail = String::from_utf8_lossy(&stderr[start..]);
         let tail = tail.trim();
         let stderr_tail = if tail.is_empty() {
             None
-        } else if path_like(&String::from_utf8_lossy(stderr)) {
+        } else if roots.redacts(&String::from_utf8_lossy(stderr)) {
             Some("[Companion diagnostic contains a local path.]".into())
         } else {
             let mut end = tail.len().min(STDERR_TAIL_BYTES);
@@ -126,7 +133,7 @@ const RESULT_NODES: usize = 250_000;
 const RESULT_LIMIT: &str =
     "The combined companion reports exceed the 8 MiB or 250,000 JSON node response limit.";
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ReportBudget {
     bytes: usize,
     nodes: usize,
@@ -146,7 +153,7 @@ impl ReportBudget {
             }
         }
         let value = serde_json::to_value(fragment).expect("serializable companion report");
-        self.bytes += serde_json::to_vec(&value).expect("serializable JSON").len() + extra_bytes;
+        self.bytes += sdk_json_bytes(&value) + extra_bytes;
         self.nodes += nodes(&value);
         self.check()
     }
@@ -301,13 +308,19 @@ fn execute_steps(
                 };
                 Failure::new(code, format!("Companion step \"{}\" {message}.", step.id)).step(
                     &step.id,
-                    None,
-                    None,
+                    (None, None),
                     &[],
+                    &RunRoots::default(),
                 )
             })?;
+        // Redact paths under the run's own folders as they are now, after the step.
+        let roots = RunRoots::read(std::iter::once(temp.root.as_path()).chain(files.workspace));
         let open = pipeline.open.as_ref().filter(|open| open.step == step.id);
-        let parsed = parse_output(&captured.stdout, open.map(|open| open.json_field.as_str()));
+        let parsed = parse_output_in(
+            &captured.stdout,
+            open.map(|open| open.json_field.as_str()),
+            &roots,
+        );
         if !captured.status.success() {
             return Err(Failure::new(
                 RunCode::ExitNonzero,
@@ -315,9 +328,9 @@ fn execute_steps(
             )
             .step(
                 &step.id,
-                captured.status.code(),
-                parsed.map(|(json, _)| json),
+                (captured.status.code(), parsed.map(|(json, _)| json)),
                 &captured.stderr,
+                &roots,
             ));
         }
         let (json, reported_path) = parsed.ok_or_else(|| {
@@ -328,7 +341,12 @@ fn execute_steps(
                     step.id
                 ),
             )
-            .step(&step.id, captured.status.code(), None, &captured.stderr)
+            .step(
+                &step.id,
+                (captured.status.code(), None),
+                &captured.stderr,
+                &roots,
+            )
         })?;
         if index == 0
             && !json
@@ -350,10 +368,22 @@ fn execute_steps(
             )
             .step(
                 &step.id,
-                captured.status.code(),
-                Some(json),
+                (captured.status.code(), Some(json)),
                 &captured.stderr,
+                &roots,
             ));
+        }
+        // Check the reply against the SDK's limits before capturing or reporting any output file,
+        // so a reply the plugin would refuse never opens a file. An exceeded budget stays exceeded,
+        // so a candidate batch sharing it stops; a fitting step is charged once it is kept.
+        let report = StepResult {
+            id: step.id.clone(),
+            json,
+        };
+        let mut charged = *budget;
+        if let Err(limit) = charged.charge(&report, usize::from(!results.is_empty())) {
+            *budget = charged;
+            return Err(limit);
         }
         if let Some(open) = open {
             let result = reported_path
@@ -390,11 +420,7 @@ fn execute_steps(
             }
             final_output = Some(Output::Temporary(path.clone()));
         }
-        let report = StepResult {
-            id: step.id.clone(),
-            json,
-        };
-        budget.charge(&report, usize::from(!results.is_empty()))?;
+        *budget = charged;
         results.push(report);
     }
     Ok(if pipeline.open.is_some() {
@@ -872,9 +898,21 @@ fn drain(
     Ok(output)
 }
 
+/// `parse_output_in` with no run folders: only the context-free `path_like` redaction.
+#[cfg(test)]
 pub(super) fn parse_output(
     bytes: &[u8],
     path_field: Option<&str>,
+) -> Option<(Value, Option<String>)> {
+    parse_output_in(bytes, path_field, &RunRoots::default())
+}
+
+/// Parses one step report, takes the declared output path out of it, redacts every other path
+/// (`RunRoots::redacts`), and checks the result against the SDK's step report limit.
+pub(super) fn parse_output_in(
+    bytes: &[u8],
+    path_field: Option<&str>,
+    roots: &RunRoots,
 ) -> Option<(Value, Option<String>)> {
     if bytes.len() > INPUT_BYTES {
         return None;
@@ -885,17 +923,81 @@ pub(super) fn parse_output(
         path = Some(std::mem::replace(text, REDACTED_PATH.into()));
     }
     let mut nodes = 0;
-    (redact(&mut value, 0, &mut nodes) && serde_json::to_vec(&value).ok()?.len() <= INPUT_BYTES)
+    (redact(&mut value, 0, &mut nodes, roots) && sdk_json_bytes(&value) <= INPUT_BYTES)
         .then_some((value, path))
 }
 
-fn redact(value: &mut Value, depth: usize, nodes: &mut usize) -> bool {
+/// The UTF-8 length of `JSON.stringify` of `value` as the plugin receives it. The SDK bounds a
+/// report this way (plugin-api `requestPayload.ts`, `boundedRequestJson`), so the host counts the
+/// same bytes: numbers in JavaScript's shortest form (`1e20` is `100000000000000000000`, `1.0` is
+/// `1`), strings with the escapes both serializers use. The shared fixture
+/// `companion-report-bytes.json` runs in both test suites.
+pub(super) fn sdk_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => js_number_bytes(number.as_f64().unwrap_or(f64::NAN)),
+        Value::String(text) => json_string_bytes(text),
+        Value::Array(values) => {
+            2 + values.len().saturating_sub(1) + values.iter().map(sdk_json_bytes).sum::<usize>()
+        }
+        Value::Object(entries) => {
+            2 + entries.len().saturating_sub(1)
+                + entries
+                    .iter()
+                    .map(|(key, value)| json_string_bytes(key) + 1 + sdk_json_bytes(value))
+                    .sum::<usize>()
+        }
+    }
+}
+
+fn json_string_bytes(text: &str) -> usize {
+    2 + text
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => character.len_utf8(),
+        })
+        .sum::<usize>()
+}
+
+/// The length of ECMAScript `Number::toString` for `number`. Rust prints the same shortest
+/// round-trip digits; only their layout differs.
+fn js_number_bytes(number: f64) -> usize {
+    if !number.is_finite() {
+        // JSON.stringify writes null.
+        return 4;
+    }
+    if number == 0.0 {
+        // Including -0, which JSON.stringify writes as 0.
+        return 1;
+    }
+    let text = format!("{:e}", number.abs());
+    let (mantissa, exponent) = text.split_once('e').expect("exponential notation");
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count() as i64;
+    // The decimal point sits after `point` digits: value = 0.digits × 10^point.
+    let point = exponent.parse::<i64>().expect("decimal exponent") + 1;
+    let length = if digits <= point && point <= 21 {
+        point
+    } else if 0 < point && point <= 21 {
+        digits + 1
+    } else if -6 < point && point <= 0 {
+        2 - point + digits
+    } else {
+        let exponent = (point - 1).unsigned_abs().to_string().len() as i64;
+        digits + i64::from(digits > 1) + 2 + exponent
+    };
+    usize::from(number < 0.0) + length as usize
+}
+
+fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) -> bool {
     *nodes += 1;
     if depth > 32 || *nodes > RESULT_NODES {
         return false;
     }
     match value {
-        Value::String(text) if path_like(text) => {
+        Value::String(text) if roots.redacts(text) => {
             *text = REDACTED_PATH.into();
             true
         }
@@ -903,19 +1005,96 @@ fn redact(value: &mut Value, depth: usize, nodes: &mut usize) -> bool {
             entries.len() <= 1024
                 && entries.iter_mut().all(|(key, value)| {
                     !matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
-                        && !path_like(key)
-                        && redact(value, depth + 1, nodes)
+                        && !roots.redacts(key)
+                        && redact(value, depth + 1, nodes, roots)
                 })
         }
         Value::Array(entries) => entries
             .iter_mut()
-            .all(|value| redact(value, depth + 1, nodes)),
+            .all(|value| redact(value, depth + 1, nodes, roots)),
         _ => true,
     }
 }
 
 /// What a path-like string in a companion report becomes before ChemDraft returns the report.
 pub(super) const REDACTED_PATH: &str = "[local path removed]";
+
+/// At most this many entries of each run folder are read for redaction.
+const ROOT_ENTRIES: usize = 1024;
+
+/// The run's own folders: the handoff folder, which is the companion's working directory, and
+/// the attempt workspace. A companion can name a file there by a relative path such as
+/// `run/output.cif`, which `path_like` cannot tell from `P21/c`; these folders can.
+#[derive(Default)]
+pub(super) struct RunRoots {
+    /// Each folder's absolute path, `normalized`.
+    paths: Vec<String>,
+    /// Each folder's own name and the names of the entries in it, `normalized`.
+    names: HashSet<String>,
+    /// The longest of `names`, in bytes.
+    longest: usize,
+}
+
+impl RunRoots {
+    pub(super) fn read<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut found = Self::default();
+        for root in roots {
+            let path = normalized(&root.to_string_lossy());
+            // A canonical Windows path carries the verbatim prefix, which tools do not print.
+            found.paths.push(
+                path.strip_prefix("//?/")
+                    .map_or(path.clone(), str::to_owned),
+            );
+            found.names.extend(
+                root.file_name()
+                    .map(|name| normalized(&name.to_string_lossy())),
+            );
+            if let Ok(entries) = std::fs::read_dir(root) {
+                found.names.extend(
+                    entries
+                        .take(ROOT_ENTRIES)
+                        .filter_map(Result::ok)
+                        .map(|entry| normalized(&entry.file_name().to_string_lossy())),
+                );
+            }
+        }
+        found.names.retain(|name| !name.is_empty());
+        found.longest = found.names.iter().map(String::len).max().unwrap_or(0);
+        found
+    }
+
+    /// Whether `text` must not reach the plugin: `path_like`, or it names a path under one of
+    /// these folders, absolute or relative, with either separator and in any letter case (as on
+    /// Windows and default macOS volumes). A relative path counts when an entry name, at the start
+    /// of a word, is followed by a separator; a bare name such as `run` is plain text.
+    pub(super) fn redacts(&self, text: &str) -> bool {
+        if path_like(text) {
+            return true;
+        }
+        if self.paths.is_empty() || !text.contains(['/', '\\']) {
+            return false;
+        }
+        let text = normalized(text);
+        let word_start = |start: usize| {
+            text.is_char_boundary(start)
+                && text[..start].chars().next_back().is_none_or(|previous| {
+                    !(previous.is_alphanumeric() || matches!(previous, '_' | '-' | '.' | '+'))
+                })
+        };
+        // Look up the text before each separator that starts a word and is no longer than the
+        // longest entry name, so the cost does not grow with the number of entries.
+        self.paths.iter().any(|path| text.contains(path.as_str()))
+            || text.match_indices('/').any(|(separator, _)| {
+                (separator.saturating_sub(self.longest)..separator)
+                    .any(|start| word_start(start) && self.names.contains(&text[start..separator]))
+            })
+    }
+}
+
+/// Lowercase, with forward slashes, so paths compare as either platform writes them.
+fn normalized(text: &str) -> String {
+    text.to_lowercase().replace('\\', "/")
+}
 
 pub(super) fn path_like(text: &str) -> bool {
     // Do not return toolkit filenames or paths from tool-produced output or traceback text.
@@ -942,6 +1121,36 @@ pub(super) fn path_like(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_handoff::{
+        retry,
+        temp_files::TestDirectory,
+        wire::{Extension, Input, Retry, RetryCondition},
+    };
+    use serde_json::json;
+
+    const STDERR_REDACTED: &str = "[Companion diagnostic contains a local path.]";
+
+    fn fixture(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn redacted_report(text: &str, roots: &RunRoots) -> bool {
+        let bytes = serde_json::to_vec(&json!({ "message": text })).unwrap();
+        let (value, _) = parse_output_in(&bytes, None, roots).unwrap();
+        value["message"] != text
+    }
+
+    fn redacted_stderr(text: &str, roots: &RunRoots) -> bool {
+        let failure = Failure::new(RunCode::ExitNonzero, "failed").step(
+            "build",
+            (Some(1), None),
+            text.as_bytes(),
+            roots,
+        );
+        let stderr = failure.diagnostic.unwrap().stderr_tail.unwrap();
+        assert!(stderr == text || stderr == STDERR_REDACTED, "{stderr}");
+        stderr == STDERR_REDACTED
+    }
 
     #[test]
     fn diagnostics_redact_punctuation_adjacent_paths_in_json_and_stderr() {
@@ -964,21 +1173,137 @@ mod tests {
                 value["message"],
                 if redacted { REDACTED_PATH } else { text }
             );
-            let failure = Failure::new(RunCode::ExitNonzero, "failed").step(
-                "build",
-                Some(1),
-                None,
-                text.as_bytes(),
-            );
-            let stderr = failure.diagnostic.unwrap().stderr_tail.unwrap();
+            assert_eq!(redacted_stderr(text, &RunRoots::default()), redacted);
+        }
+    }
+
+    // The SDK runs the same labels (plugin-api companionParity.test.ts): it refuses a retry label
+    // exactly when the host's path_like holds, and the host refuses the same labels and redacts
+    // the same texts in reports and diagnostics.
+    #[test]
+    fn shared_path_fixture_refuses_the_same_labels_as_the_sdk() {
+        let fixture = fixture(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-path-like.json"
+        ));
+        let input = Input {
+            extension: Extension::Xyz,
+            text: "1\n\nC 0 0 0\n".into(),
+        };
+        for case in fixture["labels"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let expected = case["pathLike"].as_bool().unwrap();
+            assert_eq!(path_like(text), expected, "{text}");
+            let retry = Retry {
+                inputs: vec!["1\n\nC 0 0 0.05\n".into()],
+                when: RetryCondition {
+                    step: "build".into(),
+                    label: text.into(),
+                    not_equal: 0.0,
+                },
+            };
             assert_eq!(
-                stderr,
-                if redacted {
-                    "[Companion diagnostic contains a local path.]"
-                } else {
-                    text
-                }
+                retry::check_request(&retry, Some(&input)).is_err(),
+                expected,
+                "label {text}"
             );
+            assert_eq!(
+                redacted_report(text, &RunRoots::default()),
+                expected,
+                "{text}"
+            );
+            assert_eq!(
+                redacted_stderr(text, &RunRoots::default()),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    // Host only: text naming an entry of the run's own folders is redacted, relative or
+    // absolute, in reports and stderr; crystallographic notation and fractions pass.
+    #[test]
+    fn diagnostics_redact_relative_and_absolute_paths_under_the_run_folders() {
+        let fixture = fixture(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-path-like.json"
+        ));
+        let fixture = &fixture["runRoots"];
+        let handoff = TestDirectory::new();
+        let workspace = TestDirectory::new();
+        for (index, entry) in fixture["entries"].as_array().unwrap().iter().enumerate() {
+            // Entries in either folder count.
+            let folder = if index % 2 == 0 { &handoff } else { &workspace };
+            std::fs::create_dir(folder.0.join(entry.as_str().unwrap())).unwrap();
+        }
+        let roots = RunRoots::read([handoff.0.as_path(), workspace.0.as_path()]);
+        let root = handoff.0.to_string_lossy().replace('\\', "/");
+        let leaf = workspace.0.file_name().unwrap().to_string_lossy();
+        for case in fixture["cases"].as_array().unwrap() {
+            let text = case["text"]
+                .as_str()
+                .unwrap()
+                .replace("{root}", &root)
+                .replace("{leaf}", &leaf);
+            let expected = case["redacted"].as_bool().unwrap();
+            assert_eq!(roots.redacts(&text), expected, "{text}");
+            assert_eq!(redacted_report(&text, &roots), expected, "{text}");
+            assert_eq!(redacted_stderr(&text, &roots), expected, "{text}");
+            // Without the run folders only path_like applies, and relative paths pass.
+            assert_eq!(
+                RunRoots::default().redacts(&text),
+                path_like(&text),
+                "{text}"
+            );
+        }
+    }
+
+    // The SDK runs the same fixture (plugin-api companionParity.test.ts): both count the bytes of
+    // JSON.stringify of what the plugin receives, so a report one accepts the other accepts.
+    #[test]
+    fn shared_report_size_fixture_counts_bytes_as_the_sdk_does() {
+        let fixture = fixture(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-report-bytes.json"
+        ));
+        assert_eq!(fixture["limit"].as_u64().unwrap() as usize, INPUT_BYTES);
+        for case in fixture["values"].as_array().unwrap() {
+            let text = case["json"].as_str().unwrap();
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                sdk_json_bytes(&value) as u64,
+                case["bytes"].as_u64().unwrap(),
+                "{text}"
+            );
+        }
+        for case in fixture["boundary"].as_array().unwrap() {
+            let element = case["element"].as_str().unwrap();
+            let count = case["count"].as_u64().unwrap() as usize;
+            let mut items = Vec::with_capacity(count + 1);
+            if let Some(padding) = case.get("padding") {
+                items.push(padding.to_string());
+            }
+            items.extend(std::iter::repeat_n(element.to_owned(), count));
+            let text = format!("[{}]", items.join(","));
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                sdk_json_bytes(&value) as u64,
+                case["bytes"].as_u64().unwrap()
+            );
+            assert_eq!(
+                parse_output(text.as_bytes(), None).is_some(),
+                case["accepted"].as_bool().unwrap(),
+                "{element} x {count}"
+            );
+            // The combined budget counts the same bytes.
+            let mut budget = ReportBudget::default();
+            budget
+                .charge(
+                    &StepResult {
+                        id: "build".into(),
+                        json: value,
+                    },
+                    0,
+                )
+                .unwrap();
+            assert!(budget.bytes >= case["bytes"].as_u64().unwrap() as usize);
         }
     }
 }

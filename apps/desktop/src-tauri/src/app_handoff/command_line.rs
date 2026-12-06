@@ -122,8 +122,9 @@ impl Parameter {
         {
             return Err("A companion parameter needs a safe name, plain label, anchored pattern, and length limit.".into());
         }
-        // The SDK validates the same grammar (plugin-api companionPattern.ts), so a manifest the
-        // SDK accepts compiles here with the same meaning, and one it refuses is refused here.
+        // The SDK validates the same grammar and size bound (plugin-api companionPattern.ts), so a
+        // manifest the SDK accepts compiles here with the same meaning, and one it refuses is
+        // refused here, before compiling. The compile limits below are only a backstop.
         let pattern = supported_pattern(&self.pattern).ok_or(
             "A companion parameter pattern is outside the supported grammar: no lookaround, backreferences, named groups, inline flags or class escapes.",
         )?;
@@ -213,8 +214,9 @@ impl PatternParser<'_> {
         }
     }
 
-    /// Returns whether the class is negated.
-    fn class(&mut self) -> Option<bool> {
+    /// Returns the class's size in the shared cost bound (see `companionPattern.ts`): 1, or for a
+    /// negated class 2 plus 1 for every 8 items, since each gap between items adds states.
+    fn class(&mut self) -> Option<usize> {
         self.out.push('[');
         let negated = self.peek() == Some(b'^');
         if negated {
@@ -227,7 +229,7 @@ impl PatternParser<'_> {
                 b']' => {
                     self.at += 1;
                     self.out.push(']');
-                    return (items > 0).then_some(negated);
+                    return (items > 0).then_some(if negated { 2 + items / 8 } else { 1 });
                 }
                 b'-' => {
                     if items > 0 && self.bytes.get(self.at + 1) != Some(&b']') {
@@ -331,11 +333,7 @@ impl PatternParser<'_> {
                     }
                     self.escaped(escaped);
                 }
-                b'[' => {
-                    if self.class()? {
-                        size = 2;
-                    }
-                }
+                b'[' => size = self.class()?,
                 b'(' => {
                     if self.bytes[self.at..].starts_with(b"?:") {
                         self.at += 2;
@@ -887,8 +885,75 @@ pub(super) fn open_command(
 
 #[cfg(test)]
 mod pattern_tests {
-    use super::Parameter;
+    use super::{supported_pattern, Parameter, PATTERN_SIZE};
     use serde_json::Value;
+
+    fn parameter(pattern: &str) -> Parameter {
+        Parameter {
+            name: "value".into(),
+            label: "Value".into(),
+            pattern: pattern.into(),
+            max_length: 64,
+        }
+    }
+
+    /// A negated class of `items` single, non-adjacent printable characters: the most gaps, so
+    /// the largest automaton, for its item count.
+    fn fragmented_negated_class(items: usize) -> String {
+        let characters: String = (0x20u8..=0x7e)
+            .step_by(2)
+            .map(char::from)
+            .filter(|character| !r"\[]-^&~".contains(*character))
+            .take(items)
+            .collect();
+        assert_eq!(characters.len(), items);
+        format!("[^{characters}]")
+    }
+
+    // The size bound, not the compile limit, decides: every fixture the SDK refuses is refused
+    // before compiling, by the same grammar and the same cost (plugin-api companionPattern.ts).
+    #[test]
+    fn shared_fixture_patterns_are_decided_by_the_size_bound_before_compiling() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-parameter-patterns.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let pattern = case["pattern"].as_str().unwrap();
+            // Parameter::compile also requires whole-value anchors.
+            let anchored = pattern.starts_with('^')
+                && pattern.strip_suffix('$').is_some_and(|head| {
+                    head.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 0
+                });
+            assert_eq!(
+                anchored && supported_pattern(pattern).is_some(),
+                case["valid"].as_bool().unwrap(),
+                "{pattern}"
+            );
+        }
+    }
+
+    // Any pattern inside the bound compiles under the 1 MiB backstop, including the worst case:
+    // a fragmented negated class repeated as often as its cost allows, beside an alternative.
+    #[test]
+    fn worst_case_patterns_inside_the_size_bound_compile() {
+        for items in [1, 7, 8, 15, 16, 31, 44] {
+            let class = fragmented_negated_class(items);
+            let cost = 2 + items / 8;
+            let repeat = (PATTERN_SIZE - 2) / cost;
+            for pattern in [
+                format!("^ok$|^{class}{{{repeat}}}$"),
+                format!("^(?:ok|(?:{class}){{{repeat}}})$"),
+            ] {
+                assert!(supported_pattern(&pattern).is_some(), "{pattern}");
+                assert!(parameter(&pattern).compile().is_ok(), "{pattern}");
+                // One more repetition is over the bound, and refused before compiling.
+                let over =
+                    pattern.replace(&format!("{{{repeat}}}"), &format!("{{{}}}", repeat + 1));
+                assert!(supported_pattern(&over).is_none(), "{over}");
+            }
+        }
+    }
 
     // The SDK runs the same fixture (plugin-api companionPattern.test.ts).
     #[test]
@@ -899,13 +964,7 @@ mod pattern_tests {
         .unwrap();
         for case in fixture["cases"].as_array().unwrap() {
             let pattern = case["pattern"].as_str().unwrap();
-            let parameter = Parameter {
-                name: "value".into(),
-                label: "Value".into(),
-                pattern: pattern.into(),
-                max_length: 64,
-            };
-            let compiled = parameter.compile();
+            let compiled = parameter(pattern).compile();
             assert_eq!(
                 compiled.is_ok(),
                 case["valid"].as_bool().unwrap(),

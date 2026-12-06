@@ -1,0 +1,272 @@
+{
+  "description": "Path detection shared by the SDK and the native host. labels: the SDK refuses a retry label exactly when pathLike is true (appHandoff.ts companionPathLike), and the host's path_like (runner.rs) gives the same answer, so its retry check refuses the same labels and its redaction rewrites those texts in reports and diagnostics. Each text is a plain label of up to 80 characters.",
+  "labels": [
+    {
+      "text": "Saved:/Users/name/x.cif",
+      "pathLike": true,
+      "note": "Sol probe: the SDK accepted this label and the host refused it"
+    },
+    {
+      "text": "output:/Users/My Files/x.cif",
+      "pathLike": true
+    },
+    {
+      "text": "output:C:\\Users\\name\\x.cif",
+      "pathLike": true
+    },
+    {
+      "text": "Saved:\\\\server\\share\\x.cif",
+      "pathLike": true
+    },
+    {
+      "text": "Saved:C:/Users/name/file.cif",
+      "pathLike": true
+    },
+    {
+      "text": "C:/x.cif",
+      "pathLike": true
+    },
+    {
+      "text": "c:/x",
+      "pathLike": true
+    },
+    {
+      "text": "error,/private/tmp/file",
+      "pathLike": true
+    },
+    {
+      "text": "details—/Users/name/x.cif",
+      "pathLike": true,
+      "note": "a slash after a dash, which is not a letter or digit"
+    },
+    {
+      "text": "/tmp/x",
+      "pathLike": true
+    },
+    {
+      "text": "~/x.cif",
+      "pathLike": true
+    },
+    {
+      "text": "(/Users/x)",
+      "pathLike": true
+    },
+    {
+      "text": "\"/x\"",
+      "pathLike": true
+    },
+    {
+      "text": "x=/tmp",
+      "pathLike": true
+    },
+    {
+      "text": "./run/x.cif",
+      "pathLike": true
+    },
+    {
+      "text": "../x",
+      "pathLike": true
+    },
+    {
+      "text": "see file:x",
+      "pathLike": true
+    },
+    {
+      "text": "a\\b",
+      "pathLike": true
+    },
+    {
+      "text": "a / b",
+      "pathLike": true,
+      "note": "a slash after a space"
+    },
+    {
+      "text": "Energy (eV)/atom",
+      "pathLike": true,
+      "note": "a slash after a parenthesis that is not a screw axis"
+    },
+    {
+      "text": "P2(a)/c",
+      "pathLike": true
+    },
+    {
+      "text": "(1)/c",
+      "pathLike": true,
+      "note": "no axis digit before the parenthesis"
+    },
+    {
+      "text": "P2(1)/c",
+      "pathLike": false,
+      "note": "screw axis"
+    },
+    {
+      "text": "P6(3)/mmc",
+      "pathLike": false
+    },
+    {
+      "text": "P4(2)/n",
+      "pathLike": false
+    },
+    {
+      "text": "P2(1)/c at 1/2 occupancy",
+      "pathLike": false
+    },
+    {
+      "text": "P21/c",
+      "pathLike": false
+    },
+    {
+      "text": "P 1 21/c 1",
+      "pathLike": false
+    },
+    {
+      "text": "P4_2/mnm",
+      "pathLike": false
+    },
+    {
+      "text": "I41/amd",
+      "pathLike": false
+    },
+    {
+      "text": "C2/c",
+      "pathLike": false
+    },
+    {
+      "text": "Fm-3m",
+      "pathLike": false
+    },
+    {
+      "text": "R-3c:H",
+      "pathLike": false
+    },
+    {
+      "text": "-x,y+1/2,-z+1/2",
+      "pathLike": false,
+      "note": "a symmetry operation"
+    },
+    {
+      "text": "x+1/2",
+      "pathLike": false
+    },
+    {
+      "text": "1/2",
+      "pathLike": false
+    },
+    {
+      "text": "Å/atom",
+      "pathLike": false,
+      "note": "a slash after a non-ASCII letter"
+    },
+    {
+      "text": "m²/g",
+      "pathLike": false,
+      "note": "a slash after a superscript digit, which is numeric"
+    },
+    {
+      "text": "run/output.cif",
+      "pathLike": false,
+      "note": "relative; only the host's run-root redaction knows it is a path"
+    },
+    {
+      "text": "a/b",
+      "pathLike": false
+    },
+    {
+      "text": "Total energy",
+      "pathLike": false
+    }
+  ],
+  "runRoots": {
+    "description": "Host only (runner.rs). The test creates these entries in a run root (the handoff folder or the attempt workspace), then checks that diagnostics and reports naming them, relative or absolute, are redacted, while crystallographic notation passes. {root} stands for the run root's absolute path as the host writes it, with forward slashes.",
+    "entries": [
+      "run",
+      "Output.CIF",
+      "work dir"
+    ],
+    "cases": [
+      {
+        "text": "run/output.cif",
+        "redacted": true,
+        "note": "Sol probe"
+      },
+      {
+        "text": "Wrote run/output.cif.",
+        "redacted": true
+      },
+      {
+        "text": "RUN/x",
+        "redacted": true,
+        "note": "case-insensitive, as on Windows and default macOS volumes"
+      },
+      {
+        "text": "output.cif/x",
+        "redacted": true
+      },
+      {
+        "text": "run\\output.cif",
+        "redacted": true
+      },
+      {
+        "text": "saved to 'run/a.cif'",
+        "redacted": true
+      },
+      {
+        "text": "x{root}/run/output.cif",
+        "redacted": true,
+        "note": "an absolute run-root path glued to a word"
+      },
+      {
+        "text": "x{root}",
+        "redacted": true
+      },
+      {
+        "text": "run",
+        "redacted": false,
+        "note": "a bare word, not a path"
+      },
+      {
+        "text": "running/x",
+        "redacted": false
+      },
+      {
+        "text": "rerun/x",
+        "redacted": false
+      },
+      {
+        "text": "work/x",
+        "redacted": false,
+        "note": "the entry is 'work dir'; this token is 'work'"
+      },
+      {
+        "text": "in work dir/x.cif",
+        "redacted": true,
+        "note": "an entry name with a space"
+      },
+      {
+        "text": "x/{leaf}/out.cif",
+        "redacted": true,
+        "note": "the run root's own folder name, as in a path under a symlinked parent such as /var on macOS"
+      },
+      {
+        "text": "P2(1)/c",
+        "redacted": false
+      },
+      {
+        "text": "P21/c",
+        "redacted": false
+      },
+      {
+        "text": "C2/c",
+        "redacted": false
+      },
+      {
+        "text": "1/2",
+        "redacted": false
+      },
+      {
+        "text": "-x,y+1/2,-z+1/2",
+        "redacted": false
+      }
+    ]
+  }
+}

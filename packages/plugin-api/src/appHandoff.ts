@@ -267,13 +267,34 @@ export const PluginHandoffSendFileResultSchema = z.discriminatedUnion("status", 
 /** The host removes path-like strings from companion reports before returning them; this is what they become. */
 const redactedPath = "[local path removed]";
 
-/** Mirrors the host's redaction test: a backslash, `file:`, or a word starting with `/` or a drive such as `C:/`. */
-function pathLike(text: string): boolean {
-  return text.includes("\\") || text.includes("file:") ||
-    text.split(/[\s"'=([]/u).some(word => {
-      const bytes = encoder.encode(word);
-      return word.startsWith("/") || (bytes[1] === 0x3a && bytes[2] === 0x2f);
-    });
+const alphanumeric = /^[\p{Alphabetic}\p{N}]$/u;
+
+/**
+ * The host's path test (`runner.rs`, `path_like`), character for character: a backslash,
+ * `file:`, or a `/` at the start or after any character that is not a letter or digit (so
+ * `Saved:/Users/x`, `C:/x` and `./x`), except after a parenthesized screw axis such as `P2(1)/c`.
+ * Space groups such as `P21/c` and fractions such as `1/2` pass. The shared fixture
+ * `__fixtures__/companion-path-like.json` runs in both test suites.
+ */
+function companionPathLike(text: string): boolean {
+  if (text.includes("\\") || text.includes("file:")) return true;
+  let previous: string | undefined;
+  let offset = 0;
+  for (const character of text) {
+    if (character === "/" && (previous === undefined ||
+        (!alphanumeric.test(previous) && !(previous === ")" && screwAxis(text.slice(0, offset - 1)))))) {
+      return true;
+    }
+    previous = character;
+    offset += character.length;
+  }
+  return false;
+}
+
+/** Whether `before` (the text before a `)`) ends with a digit, `(` and one or more digits, as in `P2(1`. */
+function screwAxis(before: string): boolean {
+  const open = before.lastIndexOf("(");
+  return open > 0 && /[0-9]$/u.test(before.slice(0, open)) && /^[0-9]+$/u.test(before.slice(open + 1));
 }
 
 /**
@@ -283,8 +304,12 @@ function pathLike(text: string): boolean {
  * A missing step, report, table, row or value, a duplicate step or row, or a non-numeric or non-finite
  * value does not hold. Labels are plain text: no control or invisible format characters, no line
  * breaks, and no leading or trailing spaces. The condition reads the report the plugin receives,
- * after path redaction, so a label that looks like a path (a backslash, `file:`, a word starting
- * with `/`, or a drive such as `C:/`) is refused: it could never match.
+ * after path redaction, so a label that looks like a path is refused: it could never match. That is
+ * a backslash, `file:`, or a `/` at the start or after a character other than a letter or digit
+ * (`/tmp/x`, `Saved:/Users/x`, `C:/x`, `./x`), except after a screw axis such as `P2(1)/c`; the host
+ * refuses exactly the same labels. The host also redacts any text naming an entry of the run's own
+ * folders, such as `run/out.cif` when the companion created `run`, so a row labelled that way never
+ * matches either.
  */
 export const PluginCompanionRetryConditionSchema = z.object({
   step: companionId,
@@ -292,7 +317,7 @@ export const PluginCompanionRetryConditionSchema = z.object({
     label => boundedHandoffText(label, limits.retryLabelCharacters, false) === label,
     { message: `Expected a plain label of up to ${limits.retryLabelCharacters} characters.` }
   ).refine(
-    label => !pathLike(label) && label !== redactedPath,
+    label => !companionPathLike(label) && label !== redactedPath,
     { message: "A retry label cannot look like a file path." }
   ),
   notEqual: z.number().finite()

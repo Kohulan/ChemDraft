@@ -280,13 +280,15 @@ describe("app handoff bounded retry (API 0.1.29)", () => {
       { ...when, label: "Width (/ right)" }, { ...when, label: "/twist" }, { ...when, label: "Twist \\ left" },
       { ...when, label: "file:twist" }, { ...when, label: "C:/twist" }, { ...when, label: "Twist 'D:/x'" },
       { ...when, label: "[local path removed]" },
+      // The host refuses a slash after any character other than a letter or digit.
+      { ...when, label: "é:/x" }, { ...when, label: "Saved:/Users/name/x.cif" },
       { ...when, notEqual: Infinity }, { ...when, notEqual: Number.NaN }, { ...when, notEqual: "0" },
       { ...when, path: "$.tables[0]" }, { ...when, pattern: ".*" }, { step: "build", label: "Joint twist left" }
     ]) {
       expect(parse({ ...request, retry: { ...retry, when: invalid } }).success).toBe(false);
     }
     expect(parse({ ...request, retry: { ...retry, extension: "cif" } }).success).toBe(false);
-    for (const label of ["P2(1)/c twist", "1/2 occupancy", "Width (right)", "Angle/deg", "a:b", "é:/x"]) {
+    for (const label of ["P2(1)/c twist", "1/2 occupancy", "Width (right)", "Angle/deg", "a:b", "P21/c", "Å/atom"]) {
       expect(parse({ ...request, retry: { ...retry, when: { ...when, label } } }).success, label).toBe(true);
     }
   });

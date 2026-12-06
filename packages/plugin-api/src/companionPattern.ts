@@ -17,9 +17,13 @@
  * - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` (n ≤ m ≤ 1000), each optionally lazy (`?`), after
  *   a literal, escape, `.`, class or group. Never after an anchor or another quantifier.
  * - An expanded size of at most 1000, so the native automaton stays within its compile limit: each
- *   atom counts 1 (an anchor 0; `.` and a negated class 2, as they span all of Unicode), a group
- *   counts the sum of its alternatives, and a quantifier multiplies by its upper bound (or its lower
- *   bound plus one when unbounded).
+ *   atom counts 1 (an anchor 0; `.` 2; a negated class 2 plus 1 for every 8 items in it, as it spans
+ *   all of Unicode and each gap between its items adds automaton states), a group counts the sum of
+ *   its alternatives, and a quantifier multiplies by its upper bound (or its lower bound plus one
+ *   when unbounded). An item is a literal, an escape, a range or a literal `-`. The host computes the
+ *   same size from the same text and refuses a pattern over the bound before compiling it; its
+ *   1 MiB compile limit stays as a backstop, with at least 1.7 times headroom for any accepted
+ *   pattern.
  */
 export const PluginCompanionPatternLimits = { characters: 200, count: 1000, size: 1000 } as const;
 
@@ -42,8 +46,8 @@ export function companionPatternSize(pattern: string): number | undefined {
     return character !== undefined && !classRefused.includes(character) ? character : undefined;
   };
 
-  // Returns undefined for an invalid class, else whether it is negated.
-  const characterClass = (): boolean | undefined => {
+  // Returns undefined for an invalid class, else its size: 1, or for a negated class 2 plus 1 per 8 items.
+  const characterClass = (): number | undefined => {
     const negated = pattern[at] === "^";
     if (negated) at++;
     let items = 0;
@@ -52,7 +56,7 @@ export function companionPatternSize(pattern: string): number | undefined {
       if (character === undefined) return undefined;
       if (character === "]") {
         at++;
-        return items > 0 ? negated : undefined;
+        return items === 0 ? undefined : negated ? 2 + Math.floor(items / 8) : 1;
       }
       if (character === "-") {
         if (items > 0 && pattern[at + 1] !== "]") return undefined;
@@ -113,9 +117,9 @@ export function companionPatternSize(pattern: string): number | undefined {
       } else if (character === ".") {
         size = 2;
       } else if (character === "[") {
-        const negated = characterClass();
-        if (negated === undefined) return undefined;
-        if (negated) size = 2;
+        const classSize = characterClass();
+        if (classSize === undefined) return undefined;
+        size = classSize;
       } else if (character === "(") {
         if (pattern.startsWith("?:", at)) at += 2;
         else if (pattern[at] === "?") return undefined;

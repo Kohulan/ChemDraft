@@ -1,0 +1,40 @@
+import { describe, expect, it } from "vitest";
+import pathFixture from "./__fixtures__/companion-path-like.json";
+import reportBytes from "./__fixtures__/companion-report-bytes.json";
+import {
+  PluginAppHandoffLimits as limits,
+  PluginCompanionRetryConditionSchema,
+  PluginHandoffDiagnosticSchema,
+  PluginHandoffRunCompanionResultSchema
+} from "./index";
+
+const encoder = new TextEncoder();
+
+// The native host runs the same labels (runner.rs, shared_path_fixture_refuses_the_same_labels_as_the_sdk).
+describe("companion path detection shared with the native host", () => {
+  it.each(pathFixture.labels)("a retry label $text is refused: $pathLike", ({ text, pathLike }) => {
+    const parsed = PluginCompanionRetryConditionSchema.safeParse({ step: "build", label: text, notEqual: 0 });
+    expect(parsed.success).toBe(!pathLike);
+    if (!parsed.success) expect(parsed.error.issues.map(issue => issue.message)).toEqual(["A retry label cannot look like a file path."]);
+  });
+});
+
+// The native host runs the same fixture (runner.rs, shared_report_size_fixture_counts_bytes_as_the_sdk_does).
+describe("companion report size shared with the native host", () => {
+  it("bounds a step report at the host's limit", () => {
+    expect(reportBytes.limit).toBe(limits.stepJsonBytes);
+  });
+
+  it.each(reportBytes.values)("measures $json as $bytes bytes", ({ json, bytes }) => {
+    expect(encoder.encode(JSON.stringify(JSON.parse(json))).length).toBe(bytes);
+  });
+
+  it.each(reportBytes.boundary)("accepts $count copies of $element ($bytes bytes): $accepted", fixture => {
+    const items = [...("padding" in fixture ? [JSON.stringify(fixture.padding)] : []), ...Array<string>(fixture.count).fill(fixture.element)];
+    const json: unknown = JSON.parse(`[${items.join(",")}]`);
+    expect(encoder.encode(JSON.stringify(json)).length).toBe(fixture.bytes);
+    const done = { status: "done", steps: [{ id: "build", json }], opened: false };
+    expect(PluginHandoffRunCompanionResultSchema.safeParse(done).success).toBe(fixture.accepted);
+    expect(PluginHandoffDiagnosticSchema.safeParse({ step: "build", json }).success).toBe(fixture.accepted);
+  });
+});
