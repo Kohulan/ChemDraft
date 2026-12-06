@@ -1950,6 +1950,8 @@ export function MainWindow({
   const spinRafRef = useRef<number | null>(null);
   // Pointer moves applied to the current rotate grab, for the CHEMDRAFT_ENGINE3D_LOG release line.
   const spinRotateMovesRef = useRef(0);
+  // The pointer that pressed the current rotate grab; only its release ends the rotation.
+  const spinRotatePointerIdRef = useRef<number | undefined>(undefined);
   const groupTransformMachineRef = useRef<InteractionState>(initialInteractionState());
   const gestureStartScaleRef = useRef(1);
   const lastCanvasPointerClientPointRef = useRef<ClientPoint | undefined>(undefined);
@@ -6195,6 +6197,7 @@ export function MainWindow({
     }
     logEngine3dDiagnostic(`press ${event.pointerId} at ${pageX.toFixed(1)}, ${pageY.toFixed(1)}: rotate`);
     spinRotateMovesRef.current = 0;
+    spinRotatePointerIdRef.current = event.pointerId;
     applySpin({ ...state, dragging: true, lastClient: { x: event.clientX, y: event.clientY } });
   }, [applySpin, captureGesturePointer, commitSpinFlatten, spinOverlayTugHit]);
 
@@ -6258,6 +6261,20 @@ export function MainWindow({
     }
   }, []);
 
+  // Settles a held tug as its release does: the one end command goes through the dispatcher, which
+  // may set the settling status, send a pending update first, or send nothing once the session is
+  // gone. A lost capture (something outside the app took the pointer away) counts as the release.
+  const settleSpin3dTug = useCallback((pointerId: number, reason: "release" | "lost capture"): boolean => {
+    const tug = spin3dTugDragRef.current;
+    if (!tug || tug.pointerId !== pointerId) return false;
+    spin3dTugDragRef.current = undefined;
+    logEngine3dDiagnostic(reason === "release"
+      ? `release ${pointerId}: pull of atom ${tug.atomId} ended`
+      : `lost capture ${pointerId}: pull of atom ${tug.atomId} settled`);
+    sendInteractive3dDragCommandRef.current("endDrag", tug.atomId);
+    return true;
+  }, []);
+
   const finishSpinOverlayPointer = useCallback((event: SpinOverlayPointer) => {
     const state = spin3dStateRef.current;
     if (!state) return;
@@ -6270,20 +6287,15 @@ export function MainWindow({
     }
     // Releasing a tug ends the drag on the sidecar (which runs its release settle); the overlay
     // keeps the settled geometry and stays in spin mode for the next tug/rotate.
-    const tug = spin3dTugDragRef.current;
-    if (tug && tug.pointerId === event.pointerId) {
-      spin3dTugDragRef.current = undefined;
-      logEngine3dDiagnostic(`release ${event.pointerId}: pull of atom ${tug.atomId} ended`);
-      sendInteractive3dDragCommandRef.current("endDrag", tug.atomId);
-      return;
-    }
+    if (settleSpin3dTug(event.pointerId, "release")) return;
     // Releasing ends the rotation but STAYS in spin mode — grab inside the box again
     // to keep rotating, or click outside to flatten (handled in pointer-down). Esc cancels.
-    if (state.dragging) {
+    // Another pointer's release (a tug held beside the rotation) does not end it.
+    if (state.dragging && spinRotatePointerIdRef.current === event.pointerId) {
       logEngine3dDiagnostic(`release ${event.pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
       applySpin({ ...state, dragging: false, lastClient: undefined });
     }
-  }, [applySpin]);
+  }, [applySpin, settleSpin3dTug]);
 
   const handleSpinOverlayPointerDown = useCallback((event: PointerEvent<SVGSVGElement>) => {
     event.preventDefault();
@@ -15505,8 +15517,10 @@ export function MainWindow({
   }, [releaseGesturePointer]);
 
   // Snapshot previews enter history only on pointerup. Escape must also disarm the session
-  // and discard the deferred CSS preview used by graphics.
-  const cancelSelectionPointerGesture = useCallback((): string | undefined => {
+  // and discard the deferred CSS preview used by graphics. With a `pointerId` (a lost capture), only
+  // the gesture whose ref holds that pointer ends, with its own machine and readout; another gesture
+  // held on another pointer stays armed. No gesture on that pointer: nothing changes.
+  const cancelSelectionPointerGesture = useCallback((pointerId?: number): string | undefined => {
     const sessions = [
       [objectDragRef, "Move"],
       [nativePartDragRef, "Move"],
@@ -15522,17 +15536,32 @@ export function MainWindow({
     ] as const;
     for (const [ref, label] of sessions) {
       const drag = ref.current;
-      if (!drag) continue;
+      if (!drag || (pointerId !== undefined && drag.pointerId !== pointerId)) continue;
       ref.current = null;
       replacePresentDocument(drag.startDocument);
       clearObjectTransformPreview(drag.pointerId);
-      objectDragMachineRef.current = initialInteractionState();
-      objectRotateMachineRef.current = initialInteractionState();
-      groupTransformMachineRef.current = initialInteractionState();
-      setObjectResizeReadout(undefined);
-      setObjectRotateReadout(undefined);
-      setProjectedPlaneTiltReadout(undefined);
-      setNativeDoubleBondSidePreview(undefined);
+      if (pointerId === undefined) {
+        objectDragMachineRef.current = initialInteractionState();
+        objectRotateMachineRef.current = initialInteractionState();
+        groupTransformMachineRef.current = initialInteractionState();
+        setObjectResizeReadout(undefined);
+        setObjectRotateReadout(undefined);
+        setProjectedPlaneTiltReadout(undefined);
+        setNativeDoubleBondSidePreview(undefined);
+      } else {
+        // Both object move presses and the native-part press start the object-drag machine, so it is
+        // reset only while it still tracks this pointer. The other machines and readouts are one ref's own.
+        if ((ref === objectDragRef || ref === nativePartDragRef) && objectDragMachineRef.current.pointerId === pointerId) {
+          objectDragMachineRef.current = initialInteractionState();
+        }
+        if (ref === objectRotateDragRef) {
+          objectRotateMachineRef.current = initialInteractionState();
+          setObjectRotateReadout(undefined);
+        }
+        if (ref === groupTransformDragRef) groupTransformMachineRef.current = initialInteractionState();
+        if (ref === objectResizeDragRef) setObjectResizeReadout(undefined);
+        if (ref === nativeBondEditDragRef) setNativeDoubleBondSidePreview(undefined);
+      }
       releaseGesturePointer(drag.pointerId);
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
@@ -15543,7 +15572,30 @@ export function MainWindow({
       setArrowEditTargetId(undefined);
       return `${label} canceled`;
     }
-    const region = selectionLassoRef.current ?? selectionMarqueeRef.current;
+    if (pointerId !== undefined) {
+      // Only the region this pointer holds ends, restoring the selection it saved at its press.
+      const lasso = selectionLassoRef.current;
+      const marquee = selectionMarqueeRef.current;
+      const heldRegion = lasso?.pointerId === pointerId ? lasso : marquee?.pointerId === pointerId ? marquee : undefined;
+      if (heldRegion) {
+        setSelectedNativeMoleculeParts(heldRegion.startNativeSelections);
+        if (heldRegion === lasso) {
+          selectionLassoRef.current = null;
+          lassoMachineRef.current = initialInteractionState();
+          setSelectionLasso(undefined);
+        } else {
+          selectionMarqueeRef.current = null;
+          marqueeMachineRef.current = initialInteractionState();
+          setSelectionMarquee(undefined);
+          setEraserSweepPreview(undefined);
+        }
+        releaseGesturePointer(heldRegion.pointerId);
+        assignHoveredNativeDeleteTarget(undefined);
+        setHoveredNativeAtom(undefined);
+        return "Selection canceled";
+      }
+    }
+    const region = pointerId === undefined ? selectionLassoRef.current ?? selectionMarqueeRef.current : undefined;
     if (region) {
       setSelectedNativeMoleculeParts(region.startNativeSelections);
       selectionLassoRef.current = null;
@@ -15558,10 +15610,10 @@ export function MainWindow({
       setHoveredNativeAtom(undefined);
       return "Selection canceled";
     }
-    if (nativeBondDragRef.current) {
-      const pointerId = nativeBondDragRef.current.pointerId;
+    const bondDrag = nativeBondDragRef.current;
+    if (bondDrag && (pointerId === undefined || bondDrag.pointerId === pointerId)) {
       nativeBondDragRef.current = null;
-      releaseGesturePointer(pointerId);
+      releaseGesturePointer(bondDrag.pointerId);
       setNativeDoubleBondSidePreview(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
@@ -15580,6 +15632,134 @@ export function MainWindow({
     tapeMeasureDragRef.current = null;
     releaseGesturePointer(drag.pointerId);
   }, [releaseGesturePointer]);
+
+  /** Abandon an in-flight corner-radius drag, restoring its start document. False when none is held. */
+  const cancelGraphicCornerRadiusDrag = useCallback((): boolean => {
+    const graphicCornerRadiusDrag = graphicCornerRadiusDragRef.current;
+    if (!graphicCornerRadiusDrag) {
+      return false;
+    }
+    replacePresentDocument(graphicCornerRadiusDrag.startDocument);
+    graphicCornerRadiusDragRef.current = null;
+    setGraphicCornerRadiusReadout(undefined);
+    releaseGesturePointer(graphicCornerRadiusDrag.pointerId);
+    setStatus("Corner radius canceled");
+    return true;
+  }, [releaseGesturePointer, replacePresentDocument]);
+
+  /** Abandon an in-flight Pencil or Brush stroke, restoring its start document. False when none is held. */
+  const cancelFreehandArtDrag = useCallback((): boolean => {
+    const freehandArtDrag = freehandArtDragRef.current;
+    if (!freehandArtDrag) {
+      return false;
+    }
+    replacePresentDocument(freehandArtDrag.startDocument);
+    clearNativeFreehandArtDrag();
+    setStatus(freehandArtStatusLabel(freehandArtDrag.commandId));
+    return true;
+  }, [clearNativeFreehandArtDrag, replacePresentDocument]);
+
+  /** Abandon an in-flight 3D tilt, restoring its start document and part. False when none is held. */
+  const cancelProjectedPlaneTiltDrag = useCallback((): boolean => {
+    const projectedPlaneTiltDrag = projectedPlaneTiltDragRef.current;
+    if (!projectedPlaneTiltDrag) {
+      return false;
+    }
+    projectedPlaneTiltMachineRef.current = initialInteractionState();
+    if (!projectedPlaneTiltDrag.spin3dModel) replacePresentDocument(projectedPlaneTiltDrag.startDocument);
+    setSelectedNativeMoleculePart(projectedPlaneTiltDrag.target);
+    clearProjectedPlaneTiltDrag();
+    setProjectedPlaneTiltReadout(undefined);
+    setStatus("3D rotate canceled");
+    return true;
+  }, [clearProjectedPlaneTiltDrag, replacePresentDocument, setSelectedNativeMoleculePart]);
+
+  // Something outside the app (an app switch while the button is held) can take a held pointer away,
+  // so that no pointerup or pointercancel ever reaches the drag: its ref would stay set and Undo and
+  // Redo would stay refused. The gesture whose ref holds the lost pointer ends as its own cancel route
+  // ends it, with no Undo step (Q:undo-guard-stale-ref-after-capture-loss). Not a loss: an owner that
+  // left the document (the event goes to the document), and a capture the app moved to the page, the
+  // canvas region or another owner, which still holds or is about to hold the pointer. A Spin 3D tug
+  // settles as a release does, and the last queued Spin press is recorded as released. A normal release
+  // nulls each ref in its pointerup before the browser's own lostpointercapture, which then finds
+  // nothing to end.
+  useEffect(() => {
+    const endGestureOnLostCapture = (event: globalThis.PointerEvent) => {
+      // `replacePresentDocument` throws once quit is completing.
+      if (typeof event.pointerId !== "number" || quitMutationFrozenRef.current) return;
+      const pointerId = event.pointerId;
+      if (!(event.target instanceof Element) || !event.target.isConnected) return;
+      // Live: the owner the app captured the pointer on, the page or the canvas region still has it.
+      const stillCaptured = (id: number) => Boolean(pointerCaptureOwnersRef.current.get(id)?.hasPointerCapture?.(id) ||
+        pageRef.current?.hasPointerCapture?.(id) || canvasRegionRef.current?.hasPointerCapture?.(id));
+      if (stillCaptured(pointerId)) return;
+      // While another pointer holds a gesture, the loss does nothing: that gesture's preview may sit
+      // in this one's start document (or the reverse), so a cancel here could restore the other
+      // gesture's preview with no Undo step. This gesture stays armed and ends on its own pointerup,
+      // pointercancel or Escape, as before. A lasso or marquee region previews nothing in the document
+      // and does not count. Held means that pointer still has its capture: a gesture whose pointer
+      // already lost it (its release then went elsewhere) holds nothing and does not count.
+      const heldElsewhere = [...snapshotDragRefs, nativeBondDragRef, tapeMeasureDragRef, mechanismArrowDragRef,
+        bezierArtNodeDragRef, spin3dTugDragRef].some(ref => ref.current && ref.current.pointerId !== pointerId &&
+        stillCaptured(ref.current.pointerId));
+      const rotatePointerId = spinRotatePointerIdRef.current;
+      const lastQueuedPress = deferredSpinGesturesRef.current.at(-1);
+      if (heldElsewhere || (spin3dStateRef.current?.dragging && rotatePointerId !== undefined &&
+        rotatePointerId !== pointerId && stillCaptured(rotatePointerId)) ||
+        (lastQueuedPress && !lastQueuedPress.up && lastQueuedPress.down.pointerId !== pointerId &&
+          stillCaptured(lastQueuedPress.down.pointerId))) return;
+
+      // A held Spin 3D tug settles as its release does; a queued press that loses its capture is
+      // recorded as released at its last recorded position, and the ordinary replay decides what it does.
+      if (settleSpin3dTug(pointerId, "lost capture")) return;
+      const queuedPress = deferredSpinGesturesRef.current.at(-1);
+      if (queuedPress && queuedPress.down.pointerId === pointerId && !queuedPress.up) {
+        queuedPress.up = queuedPress.move ?? queuedPress.down;
+        logEngine3dDiagnostic(`lost capture ${pointerId}: queued press released`);
+        return;
+      }
+      if (nativePlacementDragRef.current?.pointerId === pointerId) {
+        cancelNativePlacementDrag();
+        return;
+      }
+      if (tapeMeasureDragRef.current?.pointerId === pointerId) {
+        setTapeMeasure(undefined);
+        clearTapeMeasureDrag();
+        setStatus("Measurement canceled");
+        return;
+      }
+      if (mechanismArrowDragRef.current?.pointerId === pointerId) {
+        cancelMechanismArrowDrag();
+        setStatus("Electron push arrow canceled");
+        return;
+      }
+      if (graphicCornerRadiusDragRef.current?.pointerId === pointerId) {
+        cancelGraphicCornerRadiusDrag();
+        return;
+      }
+      if (freehandArtDragRef.current?.pointerId === pointerId) {
+        cancelFreehandArtDrag();
+        return;
+      }
+      if (projectedPlaneTiltDragRef.current?.pointerId === pointerId) {
+        cancelProjectedPlaneTiltDrag();
+        return;
+      }
+      if (bezierArtNodeDragRef.current?.pointerId === pointerId) {
+        // As the page's pointercancel: the whole Pen path being drawn is abandoned.
+        const draw = pathArtDrawRef.current;
+        clearNativePathArtDraw();
+        if (draw) setStatus(pathArtDrawStatusLabel(draw.pathKind));
+        return;
+      }
+      const canceled = cancelSelectionPointerGesture(pointerId);
+      if (canceled) setStatus(canceled);
+    };
+    window.addEventListener("lostpointercapture", endGestureOnLostCapture, true);
+    return () => window.removeEventListener("lostpointercapture", endGestureOnLostCapture, true);
+  }, [cancelFreehandArtDrag, cancelGraphicCornerRadiusDrag, cancelMechanismArrowDrag, cancelNativePlacementDrag,
+    cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag,
+    settleSpin3dTug, snapshotDragRefs]);
 
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current
@@ -15705,22 +15885,14 @@ export function MainWindow({
       }
 
       if (event.key === "Escape" && graphicCornerRadiusDragRef.current) {
-        const graphicCornerRadiusDrag = graphicCornerRadiusDragRef.current;
         event.preventDefault();
-        replacePresentDocument(graphicCornerRadiusDrag.startDocument);
-        graphicCornerRadiusDragRef.current = null;
-        setGraphicCornerRadiusReadout(undefined);
-        releaseGesturePointer(graphicCornerRadiusDrag.pointerId);
-        setStatus("Corner radius canceled");
+        cancelGraphicCornerRadiusDrag();
         return;
       }
 
       if (event.key === "Escape" && freehandArtDragRef.current) {
-        const freehandArtDrag = freehandArtDragRef.current;
         event.preventDefault();
-        replacePresentDocument(freehandArtDrag.startDocument);
-        clearNativeFreehandArtDrag();
-        setStatus(freehandArtStatusLabel(freehandArtDrag.commandId));
+        cancelFreehandArtDrag();
         return;
       }
 
@@ -15756,14 +15928,8 @@ export function MainWindow({
       }
 
       if (event.key === "Escape" && projectedPlaneTiltDragRef.current) {
-        const projectedPlaneTiltDrag = projectedPlaneTiltDragRef.current;
         event.preventDefault();
-        projectedPlaneTiltMachineRef.current = initialInteractionState();
-        if (!projectedPlaneTiltDrag.spin3dModel) replacePresentDocument(projectedPlaneTiltDrag.startDocument);
-        setSelectedNativeMoleculePart(projectedPlaneTiltDrag.target);
-        clearProjectedPlaneTiltDrag();
-        setProjectedPlaneTiltReadout(undefined);
-        setStatus("3D rotate canceled");
+        cancelProjectedPlaneTiltDrag();
         return;
       }
 
@@ -15897,6 +16063,9 @@ export function MainWindow({
     cancelSelectionPointerGesture,
     cancelMechanismArrowDrag,
     cancelNativePlacementDrag,
+    cancelGraphicCornerRadiusDrag,
+    cancelFreehandArtDrag,
+    cancelProjectedPlaneTiltDrag,
     clearNativeFreehandArtDrag,
     clearNativePathArtDraw,
     clearProjectedPlaneTiltDrag,
