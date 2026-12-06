@@ -6258,6 +6258,20 @@ export function MainWindow({
     }
   }, []);
 
+  // Settles a held tug as its release does: the one end command goes through the dispatcher, which
+  // may set the settling status, send a pending update first, or send nothing once the session is
+  // gone. A lost capture (something outside the app took the pointer away) counts as the release.
+  const settleSpin3dTug = useCallback((pointerId: number, reason: "release" | "lost capture"): boolean => {
+    const tug = spin3dTugDragRef.current;
+    if (!tug || tug.pointerId !== pointerId) return false;
+    spin3dTugDragRef.current = undefined;
+    logEngine3dDiagnostic(reason === "release"
+      ? `release ${pointerId}: pull of atom ${tug.atomId} ended`
+      : `lost capture ${pointerId}: pull of atom ${tug.atomId} settled`);
+    sendInteractive3dDragCommandRef.current("endDrag", tug.atomId);
+    return true;
+  }, []);
+
   const finishSpinOverlayPointer = useCallback((event: SpinOverlayPointer) => {
     const state = spin3dStateRef.current;
     if (!state) return;
@@ -6270,20 +6284,14 @@ export function MainWindow({
     }
     // Releasing a tug ends the drag on the sidecar (which runs its release settle); the overlay
     // keeps the settled geometry and stays in spin mode for the next tug/rotate.
-    const tug = spin3dTugDragRef.current;
-    if (tug && tug.pointerId === event.pointerId) {
-      spin3dTugDragRef.current = undefined;
-      logEngine3dDiagnostic(`release ${event.pointerId}: pull of atom ${tug.atomId} ended`);
-      sendInteractive3dDragCommandRef.current("endDrag", tug.atomId);
-      return;
-    }
+    if (settleSpin3dTug(event.pointerId, "release")) return;
     // Releasing ends the rotation but STAYS in spin mode — grab inside the box again
     // to keep rotating, or click outside to flatten (handled in pointer-down). Esc cancels.
     if (state.dragging) {
       logEngine3dDiagnostic(`release ${event.pointerId}: rotate ended after ${spinRotateMovesRef.current} moves`);
       applySpin({ ...state, dragging: false, lastClient: undefined });
     }
-  }, [applySpin]);
+  }, [applySpin, settleSpin3dTug]);
 
   const handleSpinOverlayPointerDown = useCallback((event: PointerEvent<SVGSVGElement>) => {
     event.preventDefault();
@@ -15668,8 +15676,9 @@ export function MainWindow({
   // ends it, with no Undo step (Q:undo-guard-stale-ref-after-capture-loss). Not a loss: an owner that
   // left the document (the event goes to the document), and a capture the app moved to the page, the
   // canvas region or another owner, which still holds or is about to hold the pointer. A Spin 3D tug
-  // and the Spin press queue are left to their own handling. A normal release nulls each ref in its
-  // pointerup before the browser's own lostpointercapture, which then finds nothing to end.
+  // settles as a release does, and the last queued Spin press is recorded as released. A normal release
+  // nulls each ref in its pointerup before the browser's own lostpointercapture, which then finds
+  // nothing to end.
   useEffect(() => {
     const endGestureOnLostCapture = (event: globalThis.PointerEvent) => {
       // `replacePresentDocument` throws once quit is completing.
@@ -15679,6 +15688,15 @@ export function MainWindow({
       if (pointerCaptureOwnersRef.current.get(pointerId)?.hasPointerCapture?.(pointerId) ||
         pageRef.current?.hasPointerCapture?.(pointerId) || canvasRegionRef.current?.hasPointerCapture?.(pointerId)) return;
 
+      // A held Spin 3D tug settles as its release does; a queued press that loses its capture is
+      // recorded as released at its last recorded position, and the ordinary replay decides what it does.
+      if (settleSpin3dTug(pointerId, "lost capture")) return;
+      const queuedPress = deferredSpinGesturesRef.current.at(-1);
+      if (queuedPress && queuedPress.down.pointerId === pointerId && !queuedPress.up) {
+        queuedPress.up = queuedPress.move ?? queuedPress.down;
+        logEngine3dDiagnostic(`lost capture ${pointerId}: queued press released`);
+        return;
+      }
       if (nativePlacementDragRef.current?.pointerId === pointerId) {
         cancelNativePlacementDrag();
         return;
@@ -15719,7 +15737,8 @@ export function MainWindow({
     window.addEventListener("lostpointercapture", endGestureOnLostCapture, true);
     return () => window.removeEventListener("lostpointercapture", endGestureOnLostCapture, true);
   }, [cancelFreehandArtDrag, cancelGraphicCornerRadiusDrag, cancelMechanismArrowDrag, cancelNativePlacementDrag,
-    cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag]);
+    cancelProjectedPlaneTiltDrag, cancelSelectionPointerGesture, clearNativePathArtDraw, clearTapeMeasureDrag,
+    settleSpin3dTug]);
 
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current
