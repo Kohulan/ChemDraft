@@ -806,7 +806,7 @@ impl Context<'_> {
                     proof.launch_file(
                         &self.plugin.revision,
                         || Plugin::read(app, self.plugin_id).map(|plugin| plugin.revision),
-                        || current.open(self.platform, &file),
+                        || current.open(self.platform, &file, || proof.still_live()),
                     )
                 })
             })
@@ -816,6 +816,10 @@ impl Context<'_> {
             Ok(launched) => launched?,
             Err(error) => return Ok(send_identity(error)),
         };
+        // None: the click ended while the open rechecked the app, so nothing started.
+        let launched = launched
+            .transpose()
+            .ok_or_else(|| proof.ended_before_start())?;
         // The open started inside the click's launch boundary; its receipt is read out here.
         match launched.and_then(Opening::accepted) {
             Ok(()) => {
@@ -1287,6 +1291,23 @@ pub(super) trait BuildHost {
         file: &Path,
         workspace_output: bool,
     ) -> io::Result<Opening>;
+    /// Starts opening `file` only if `live` still holds right before the open starts, after any
+    /// slow check of the app the open makes first (`None`: nothing started). A host whose open
+    /// makes no such check only needs `open`.
+    fn open_if_live(
+        &self,
+        current: &App,
+        platform: Platform,
+        file: &Path,
+        workspace_output: bool,
+        live: &dyn Fn() -> bool,
+    ) -> io::Result<Option<Opening>> {
+        if !live() {
+            return Ok(None);
+        }
+        self.open(current, platform, file, workspace_output)
+            .map(Some)
+    }
 }
 
 impl BuildHost for WebviewWindow {
@@ -1375,7 +1396,20 @@ impl BuildHost for WebviewWindow {
         file: &Path,
         workspace_output: bool,
     ) -> io::Result<Opening> {
-        current.open_companion(platform, file, workspace_output)
+        // Launches use `open_if_live`, which checks the click again after the app's recheck.
+        self.open_if_live(current, platform, file, workspace_output, &|| true)?
+            .ok_or_else(|| io::Error::other("The companion output open did not start."))
+    }
+
+    fn open_if_live(
+        &self,
+        current: &App,
+        platform: Platform,
+        file: &Path,
+        workspace_output: bool,
+        live: &dyn Fn() -> bool,
+    ) -> io::Result<Option<Opening>> {
+        current.open_companion(platform, file, workspace_output, live)
     }
 }
 
@@ -1543,8 +1577,10 @@ impl BuildJob {
                         runner::Output::Temporary(path) if runner::verified_output(&files.root, path) => (path.as_path(), false),
                         runner::Output::Temporary(_) => return Ok(None),
                     };
-                    // An assistant click can expire while this waits for the install gate.
-                    self.launch(host, || proof.start_if_live(|| host.open(current, self.platform, path, workspace_output)))?
+                    // An assistant click can expire while this waits for the install gate, and
+                    // again while the open rechecks the app.
+                    self.launch(host, || proof.start_if_live(|| host.open_if_live(current, self.platform, path, workspace_output, &|| proof.still_live())))?
+                        .and_then(Result::transpose)
                         .map(Some)
                         .ok_or_else(stopped)
                 })

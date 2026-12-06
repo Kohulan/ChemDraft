@@ -151,11 +151,30 @@ enum Stereo {
     Tetrahedron([usize; 4]),
     DoubleBond([usize; 4]),
     Axial([usize; 4]),
+    Plane(Vec<usize>),
 }
 
 impl Stereo {
     fn sign(&self, positions: &[Point]) -> Result<Option<bool>, &'static str> {
         let value = match self {
+            Self::Plane(indices) => {
+                let [a, b, c, ..] = indices.as_slice() else {
+                    return Err(AMBIGUOUS_STEREO);
+                };
+                let (a, b, c) = (positions[*a], positions[*b], positions[*c]);
+                let normal = cross(difference(b, a), difference(c, a));
+                let scale = dot(normal, normal).sqrt();
+                if !scale.is_finite() || scale == 0.0 {
+                    return Err(AMBIGUOUS_STEREO);
+                }
+                for &i in indices {
+                    let displacement = dot(difference(positions[i], a), normal);
+                    if !displacement.is_finite() || displacement.abs() > 1e-4 * scale {
+                        return Err(AMBIGUOUS_STEREO);
+                    }
+                }
+                return Ok(None);
+            }
             Self::Tetrahedron(indices) => {
                 let [a, b, c, d] = indices.map(|i| positions[i]);
                 // Signed volume in cubic ångströms; d is the centre for a pyramid.
@@ -251,6 +270,13 @@ fn stereo_checks(
         let sign = centre.sign(origin)?;
         if sign.is_some() || adjacent.len() >= 4 {
             checks.push((centre, sign));
+        }
+        if sign.is_none() && adjacent.len() >= 5 {
+            let mut points = vec![indices[0], indices[1], indices[2], i];
+            points.extend_from_slice(&adjacent[3..]);
+            let plane = Stereo::Plane(points);
+            plane.sign(origin)?;
+            checks.push((plane, None));
         }
     }
     let interior = |i: usize| double_degree[i] == 2 && neighbours[i].len() == 2;
@@ -586,6 +612,22 @@ mod tests {
             );
         }
         assert!(check(&height("0.0001"), vec![height("-0.0001")]).is_ok());
+    }
+
+    #[test]
+    fn near_planar_five_coordinate_centres_check_every_ligand() {
+        let first = "6\n\nFe 0 0 0\nCl 1 0 0\nCl 0 1 0\nCl -1 0 0\nCl 0 -1 0\nCl 1 1 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+        assert!(check(first, vec![translated(first)]).is_ok());
+        for (ligand, moved) in [
+            ("Cl 1 0 0", "Cl 1 0 0.02"),
+            ("Cl 0 1 0", "Cl 0 1 0.02"),
+            ("Cl -1 0 0", "Cl -1 0 0.02"),
+            ("Cl 0 -1 0", "Cl 0 -1 0.02"),
+            ("Cl 1 1 0", "Cl 1 1 0.02"),
+        ] {
+            let moved = first.replace(ligand, moved);
+            assert_eq!(check(first, vec![moved]).unwrap_err(), AMBIGUOUS_STEREO);
+        }
     }
 
     #[test]

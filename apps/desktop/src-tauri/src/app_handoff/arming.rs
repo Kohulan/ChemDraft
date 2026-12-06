@@ -30,7 +30,9 @@
 //! 5. the catalog's install gate, held through the final revision check and launch. A catalog
 //!    commit takes this gate alone. Waiting for it, or rereading the catalog, can outlast an
 //!    assistant click's deadline, so liveness is checked again inside it, right before the
-//!    process or open starts (`Submission::start_if_live`).
+//!    process or open starts (`Submission::start_if_live`). A macOS open then rereads and hashes
+//!    the app's executable, so it checks once more after that, right before `/usr/bin/open`
+//!    starts (`Submission::still_live`).
 //!
 //! Only leaf locks such as the invalidation channel and the live process registry are
 //! acquired within the final install check and launch. No code inside the gates waits on the main thread.
@@ -642,7 +644,7 @@ impl Arm {
     }
 
     fn live(&self) -> bool {
-        !*self.invalidated.borrow() && (!self.is_assistant() || Instant::now() < self.expires)
+        !*self.invalidated.borrow() && (!self.is_assistant() || now() < self.expires)
     }
 
     pub(super) fn take_candidate_outputs(&self, index: usize) -> Result<CandidateOutputs, String> {
@@ -723,6 +725,19 @@ impl Submission {
     /// liveness is checked again here, with both gates held, right before `start` runs.
     pub(super) fn start_if_live<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
         self.0.live().then(start)
+    }
+
+    /// For a start inside `start_if_live` that first does slow work of its own (a macOS open
+    /// rereads and hashes the app's executable): its last check, right before the process or
+    /// open starts, with both gates still held.
+    pub(super) fn still_live(&self) -> bool {
+        self.0.live()
+    }
+
+    /// The refusal for a start that `still_live` stopped.
+    #[track_caller]
+    pub(super) fn ended_before_start(&self) -> String {
+        refused_arm("ended while the app was rechecked")
     }
 
     pub(super) fn bind_consent(&self, id: String) -> Result<(), String> {
@@ -1026,6 +1041,44 @@ impl<T> ResultSession<T> {
             combination: self.rebuild_as,
             ..self.build
         })
+    }
+}
+
+/// The time an assistant click's deadline is compared with. A test moves one thread's clock past a
+/// deadline at an exact point (`test_clock::pass`) instead of waiting for the deadline.
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+use test_clock::now;
+
+/// Lets a deadline test expire a click at the exact point it is testing, on the launching thread.
+#[cfg(test)]
+pub(super) mod test_clock {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    thread_local! {
+        static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// This thread's clock, as click liveness sees it.
+    pub(in crate::app_handoff) fn now() -> Instant {
+        Instant::now() + AHEAD.get()
+    }
+
+    /// Moves this thread's clock just past `deadline`.
+    pub(in crate::app_handoff) fn pass(deadline: Instant) {
+        AHEAD.set(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+    }
+
+    /// Puts this thread's clock back to real time.
+    pub(in crate::app_handoff) fn reset() {
+        AHEAD.set(Duration::ZERO);
     }
 }
 

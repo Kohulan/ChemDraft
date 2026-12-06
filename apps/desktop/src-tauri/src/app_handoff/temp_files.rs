@@ -293,6 +293,11 @@ impl Drop for TempFiles {
     }
 }
 
+fn cleanup_identity(pin: &PinnedFolder) -> String {
+    let (volume, file) = pin.identity;
+    format!("{volume:016x}{file:016x}")
+}
+
 fn remove_pinned_folder(path: &Path, pin: &PinnedFolder) {
     // A link in the handoff or plugin directory can still resolve to the original run folder.
     let verify = |path: &Path| -> io::Result<()> {
@@ -311,7 +316,8 @@ fn remove_pinned_folder(path: &Path, pin: &PinnedFolder) {
     // Detach the entry from the name given to the companion before recursive removal.
     // Recheck the detached entry in case the name was exchanged during the rename.
     let remove = || -> io::Result<()> {
-        let detached = path.with_file_name(format!(".cleanup-{}", nonce()?));
+        let detached =
+            path.with_file_name(format!(".cleanup-{}-{}", nonce()?, cleanup_identity(pin)));
         fs::rename(path, &detached)?;
         verify(&detached).map_err(|error| {
             io::Error::other(format!(
@@ -349,24 +355,35 @@ pub(super) fn clean(cache: &Path, now: SystemTime) {
         let Ok(directories) = fs::read_dir(plugin.path()) else {
             continue;
         };
-        for directory in directories.flatten() {
+        // A retry detaches the entry under a fresh name. Visit each candidate once per sweep.
+        let directories: Vec<_> = directories.flatten().collect();
+        for directory in directories {
             let name = directory.file_name();
-            if name.to_str().is_none_or(|name| {
-                name.len() != 32 || !name.bytes().all(|ch| ch.is_ascii_hexdigit())
-            }) {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let detached = name
+                .strip_prefix(".cleanup-")
+                .and_then(|rest| rest.split_once('-'));
+            let nonce = detached.map_or(name, |(nonce, _)| nonce);
+            if nonce.len() != 32 || !nonce.bytes().all(|ch| ch.is_ascii_hexdigit()) {
                 continue;
             }
             let path = directory.path();
             let Ok(pin) = PinnedFolder::capture(&path) else {
                 continue;
             };
-            if pin
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| now.duration_since(time).ok())
-                .is_some_and(|age| age >= Duration::from_secs(86400))
-            {
+            let eligible = match detached {
+                // A replacement at the detached name must survive even a later sweep.
+                Some((_, identity)) => cleanup_identity(&pin) == identity,
+                None => pin
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| now.duration_since(time).ok())
+                    .is_some_and(|age| age >= Duration::from_secs(86400)),
+            };
+            if eligible {
                 remove_pinned_folder(&path, &pin);
             }
         }
@@ -398,6 +415,61 @@ mod tests {
     use crate::app_handoff::workspace;
 
     const PLUGIN: &str = "org.test.private";
+
+    #[test]
+    fn sweep_recovers_the_same_detached_directory_after_a_removal_failure() {
+        let parent = TestDirectory::new();
+        let temp = TempFiles::new(&parent.0, PLUGIN).unwrap();
+        let plugin = temp.root.parent().unwrap().to_owned();
+        let blocked = temp.root.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("input"), b"handoff").unwrap();
+        #[cfg(unix)]
+        let restore = {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = fs::metadata(&blocked).unwrap().permissions();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+            |path| fs::set_permissions(path, permissions).unwrap()
+        };
+        #[cfg(windows)]
+        let restore = {
+            let acl = |path: &Path, arguments: &[&str]| {
+                assert!(std::process::Command::new("icacls")
+                    .arg(path)
+                    .args(arguments)
+                    .status()
+                    .unwrap()
+                    .success());
+            };
+            // Deny listing this nonempty child so recursive removal fails after the rename.
+            acl(&blocked, &["/deny", "*S-1-1-0:(RD)"]);
+            move |path: PathBuf| acl(&path, &["/remove:d", "*S-1-1-0"])
+        };
+        drop(temp);
+        let mut entries = fs::read_dir(&plugin).unwrap();
+        let detached = entries.next().unwrap().unwrap();
+        assert!(entries.next().is_none());
+        drop(entries);
+        assert!(detached
+            .file_name()
+            .to_str()
+            .unwrap()
+            .starts_with(".cleanup-"));
+        let detached = detached.path();
+        restore(detached.join("blocked"));
+
+        let saved = plugin.join("saved");
+        fs::rename(&detached, &saved).unwrap();
+        private_dir(&detached, false).unwrap();
+        fs::write(detached.join("keep"), b"replacement").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(86401);
+        clean(&parent.0, later);
+        assert_eq!(fs::read(detached.join("keep")).unwrap(), b"replacement");
+        fs::remove_dir_all(&detached).unwrap();
+        fs::rename(&saved, &detached).unwrap();
+        clean(&parent.0, later);
+        assert!(fs::read_dir(plugin).unwrap().next().is_none());
+    }
 
     #[test]
     fn drop_preserves_a_replacement_directory_and_its_contents() {

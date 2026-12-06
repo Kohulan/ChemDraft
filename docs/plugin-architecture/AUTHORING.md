@@ -505,7 +505,9 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   earlier input has it. Alternatives are refused when the first input has no bond records, or when
   the host detects a changed or near-planar double-bond or allene configuration. It also checks every
   atom with three or more bonded neighbours, regardless of element, and refuses an alternative that
-  inverts or flattens a centre non-planar in the first input; centres near-planar in the first input are skipped.
+  inverts or flattens a centre non-planar in the first input. Three-coordinate centres near-planar in
+  the first input are skipped; centres with four or more neighbours near-planar in the first input
+  must keep every ligand near the plane.
   Before anything is shown or run, the host refuses any other request with
   `bad-param`.
 - **Condition.** `when` is data, not code: a declared step ID, a row label of 1–80 plain characters

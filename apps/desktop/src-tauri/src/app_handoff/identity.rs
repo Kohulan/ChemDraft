@@ -56,6 +56,8 @@ impl ExecutableIdentity {
         if file_hash(&mut file).map_err(|_| Error::Changed)? != self.sha256 {
             return Err(Error::Changed);
         }
+        #[cfg(test)]
+        hashing::hashed();
         Ok(())
     }
 
@@ -328,9 +330,15 @@ impl App {
         Ok(launch(&current))
     }
 
-    /// Starts opening `file` in this app. Only starting it belongs in a click's launch boundary;
-    /// read the receipt with `Opening::accepted` after leaving it.
-    pub(super) fn open(&self, platform: Platform, file: &Path) -> io::Result<Opening> {
+    /// Starts opening `file` in this app if `live` still holds right before the open starts
+    /// (`None`: nothing started). Only starting it belongs in a click's launch boundary; read the
+    /// receipt with `Opening::accepted` after leaving it.
+    pub(super) fn open(
+        &self,
+        platform: Platform,
+        file: &Path,
+        live: impl FnOnce() -> bool,
+    ) -> io::Result<Option<Opening>> {
         self.start_open(
             platform,
             command_line::open_command(
@@ -340,6 +348,7 @@ impl App {
                 file,
                 OpenRoute::Document,
             ),
+            live,
         )
     }
 
@@ -348,7 +357,8 @@ impl App {
         platform: Platform,
         file: &Path,
         workspace_output: bool,
-    ) -> io::Result<Opening> {
+        live: impl FnOnce() -> bool,
+    ) -> io::Result<Option<Opening>> {
         self.start_open(
             platform,
             command_line::companion_open_command(
@@ -359,6 +369,7 @@ impl App {
                 workspace_output,
                 || self.is_running(),
             ),
+            live,
         )
     }
 
@@ -394,11 +405,14 @@ impl App {
         false
     }
 
+    /// `live` is checked last, right before the open starts: on macOS rereading and hashing the
+    /// app's executable comes first and takes time, and the click can end meanwhile.
     fn start_open(
         &self,
         platform: Platform,
         (program, args): (PathBuf, Vec<OsString>),
-    ) -> io::Result<Opening> {
+        live: impl FnOnce() -> bool,
+    ) -> io::Result<Option<Opening>> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -413,16 +427,23 @@ impl App {
             };
             command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
         }
+        #[cfg(target_os = "macos")]
+        if platform == Platform::Mac {
+            self.recheck_bundle_executable()?;
+        }
+        if !live() {
+            return Ok(None);
+        }
         if platform == Platform::Mac {
             // open exits after submitting the LaunchServices request. The GUI app has
             // its own lifetime, so checking this receipt does not wait on or own it.
-            #[cfg(target_os = "macos")]
-            self.recheck_bundle_executable()?;
-            return command.spawn().map(Opening::LaunchServicesRequest);
+            return command
+                .spawn()
+                .map(|open| Some(Opening::LaunchServicesRequest(open)));
         }
         // On Windows the process is the GUI app itself. Drop the detached process handle.
         command.spawn()?;
-        Ok(Opening::started())
+        Ok(Some(Opening::started()))
     }
 
     #[cfg(target_os = "macos")]
@@ -438,6 +459,29 @@ impl App {
             return Err(changed());
         }
         self.identity.main.recheck_bytes().map_err(|_| changed())
+    }
+}
+
+/// Lets a test act on the thread that rereads and hashes an executable, right after the hash.
+#[cfg(all(test, target_os = "macos"))]
+mod hashing {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Calls `hook` each time this thread finishes hashing an executable again before a launch.
+    pub(super) fn on_hash(hook: impl Fn() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn hashed() {
+        HOOK.with(|slot| {
+            if let Some(hook) = &*slot.borrow() {
+                hook();
+            }
+        });
     }
 }
 
@@ -783,10 +827,99 @@ mod tests {
                 let replacement = parent.0.join("replacement");
                 fs::write(&replacement, "changed").unwrap();
                 fs::rename(replacement, &verified.identity.main.path).unwrap();
-                verified.start_open(Platform::Mac, ("/usr/bin/true".into(), vec![]))
+                verified.start_open(Platform::Mac, ("/usr/bin/true".into(), vec![]), || true)
             })
             .unwrap();
         assert_eq!(result.err().unwrap().to_string(), Error::Changed.message());
+    }
+
+    /// An assistant click that is live when its open enters the launch boundary expires while the
+    /// open rereads and hashes the app's executable: `/usr/bin/open` (here `/usr/bin/true`) must
+    /// not start.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_open_whose_click_expires_while_the_executable_is_hashed_starts_nothing() {
+        use super::super::arming::{test_clock, State};
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+        let parent = TestDirectory::new();
+        let target = bundle(&parent.0.join("Selected.app"));
+        let state = State::default();
+        let now = Instant::now();
+        let invocation = state
+            .arm_assistant(
+                "org.chemdraft.handoff.crystalBuilder",
+                "request-one",
+                "send_file-invocation-one",
+                now,
+                Duration::from_secs(60),
+                || Ok(Default::default()),
+            )
+            .unwrap();
+        let arm = state.for_call(&invocation, now, true).unwrap();
+        let proof = arm.submit(now).unwrap();
+        proof.record_consent(true).unwrap();
+        let deadline = arm.deadline();
+        let hashed = Rc::new(Cell::new(false));
+        {
+            let hashed = hashed.clone();
+            hashing::on_hash(move || {
+                hashed.set(true);
+                test_clock::pass(deadline);
+            });
+        }
+        let result = target
+            .with_verified_launch(Platform::Mac, None, |verified| {
+                proof.launch_file(
+                    &Default::default(),
+                    || Ok(Default::default()),
+                    || {
+                        verified.start_open(Platform::Mac, ("/usr/bin/true".into(), vec![]), || {
+                            proof.still_live()
+                        })
+                    },
+                )
+            })
+            .unwrap();
+        hashing::on_hash(|| {});
+        test_clock::reset();
+        assert!(hashed.get(), "the open never rehashed the executable");
+        assert!(
+            matches!(result, Ok(Ok(None))),
+            "an expired click started its open"
+        );
+    }
+
+    /// The liveness check comes before the process starts on both platforms: a program that
+    /// cannot start shows whether a start was attempted.
+    #[test]
+    fn an_open_whose_click_ended_starts_nothing() {
+        let app = App {
+            path: PathBuf::from("Selected.exe"),
+            name: "Selected".into(),
+            identity: Identity {
+                main: ExecutableIdentity {
+                    path: PathBuf::from("Selected.exe"),
+                    sha256: String::new(),
+                    signing_identity: None,
+                    extra: BTreeMap::new(),
+                },
+                companion: None,
+                bundle_id: None,
+                extra: BTreeMap::new(),
+            },
+        };
+        let missing = || (PathBuf::from("chemdraft-no-such-program"), vec![]);
+        assert!(matches!(
+            app.start_open(Platform::Windows, missing(), || false),
+            Ok(None)
+        ));
+        assert!(app
+            .start_open(Platform::Windows, missing(), || true)
+            .is_err());
     }
 
     #[cfg(target_os = "macos")]

@@ -2,7 +2,10 @@ use super::{
     arming::ApprovedBuild,
     command_line::{Pipeline, Values},
     temp_files::{self, TempFiles},
-    wire::{Diagnostic, RunCode, StepResult, INPUT_BYTES, STDERR_BYTES, STDERR_TAIL_BYTES},
+    wire::{
+        Diagnostic, RetryCondition, RunCode, StepResult, INPUT_BYTES, STDERR_BYTES,
+        STDERR_TAIL_BYTES,
+    },
     workspace,
 };
 #[cfg(unix)]
@@ -197,16 +200,22 @@ pub(super) fn run(
         },
         0,
     )?;
-    run_range(
+    let mut steps = Vec::new();
+    let output = execute_steps(
         pipeline,
         values,
         files,
         start_step,
         stopped,
         deadline,
-        (0..pipeline.steps.len(), &mut budget),
-    )
-    .map_err(|(_, failure)| failure)
+        (
+            &mut steps,
+            0..pipeline.steps.len(),
+            &mut budget,
+            build.retry.as_ref().map(|retry| &retry.when),
+        ),
+    )?;
+    Ok(Completed { steps, output })
 }
 
 /// Runs an independent segment so a candidate batch can share its preflight. A failed segment
@@ -228,7 +237,7 @@ pub(super) fn run_range(
         start_step,
         stopped,
         deadline,
-        (&mut results, range, budget),
+        (&mut results, range, budget, None),
     );
     match output {
         Ok(output) => Ok(Completed {
@@ -246,7 +255,12 @@ fn execute_steps(
     mut start_step: impl FnMut(&[OsString], &Path, bool, Instant) -> Result<ChildProcess, Failure>,
     stopped: &dyn Stop,
     deadline: Instant,
-    (results, range, budget): (&mut Vec<StepResult>, Range<usize>, &mut ReportBudget),
+    (results, range, budget, retry): (
+        &mut Vec<StepResult>,
+        Range<usize>,
+        &mut ReportBudget,
+        Option<&RetryCondition>,
+    ),
 ) -> Result<Option<Output>, Failure> {
     let mut previous = None;
     let mut final_output = None;
@@ -343,7 +357,10 @@ fn execute_steps(
                 )
             })?;
         // Redact paths under the run's own folders as they are now, after the step.
-        let roots = RunRoots::read(&folders)?;
+        let retry_label = retry
+            .filter(|condition| condition.step == step.id)
+            .map(|condition| condition.label.as_str());
+        let roots = RunRoots::read(&folders, retry_label)?;
         let open = pipeline.open.as_ref().filter(|open| open.step == step.id);
         let parsed = parse_output_in(
             &captured.stdout,
@@ -952,7 +969,10 @@ pub(super) fn parse_output_in(
         path = Some(std::mem::replace(text, REDACTED_PATH.into()));
     }
     let mut nodes = 0;
-    (redact(&mut value, 0, &mut nodes, roots) && sdk_json_bytes(&value) <= INPUT_BYTES)
+    // Only tables[].rows[].label supplies a retry reading. None denotes an array element.
+    let label_path = [Some("tables"), None, Some("rows"), None, Some("label")];
+    (redact(&mut value, 0, &mut nodes, roots, Some(&label_path))
+        && sdk_json_bytes(&value) <= INPUT_BYTES)
         .then_some((value, path))
 }
 
@@ -1020,13 +1040,23 @@ fn js_number_bytes(number: f64) -> usize {
     usize::from(number < 0.0) + length as usize
 }
 
-fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) -> bool {
+fn redact(
+    value: &mut Value,
+    depth: usize,
+    nodes: &mut usize,
+    roots: &RunRoots,
+    label_path: Option<&[Option<&str>]>,
+) -> bool {
     *nodes += 1;
     if depth > 32 || *nodes > RESULT_NODES {
         return false;
     }
+    let descend = |key: Option<&str>| {
+        let (next, rest) = label_path?.split_first()?;
+        (*next == key).then_some(rest)
+    };
     match value {
-        Value::String(text) if roots.redacts(text) => {
+        Value::String(text) if roots.redacts_text(text, label_path == Some(&[])) => {
             *text = REDACTED_PATH.into();
             true
         }
@@ -1035,12 +1065,12 @@ fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) 
                 && entries.iter_mut().all(|(key, value)| {
                     !matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
                         && !roots.redacts(key)
-                        && redact(value, depth + 1, nodes, roots)
+                        && redact(value, depth + 1, nodes, roots, descend(Some(key)))
                 })
         }
         Value::Array(entries) => entries
             .iter_mut()
-            .all(|value| redact(value, depth + 1, nodes, roots)),
+            .all(|value| redact(value, depth + 1, nodes, roots, descend(None))),
         _ => true,
     }
 }
@@ -1051,7 +1081,7 @@ pub(super) const REDACTED_PATH: &str = "[local path removed]";
 /// Keep the original handle live so a removed folder's identity cannot be recycled mid-run.
 pub(super) struct PinnedFolder {
     original: File,
-    identity: (u64, u64),
+    pub(super) identity: (u64, u64),
 }
 
 impl PinnedFolder {
@@ -1206,7 +1236,7 @@ fn directory_names(_file: &File, path: &Path) -> io::Result<Vec<OsString>> {
 
 struct ReportEntry {
     name: OsString,
-    directory: OnceCell<Option<Box<ReportDirectory>>>,
+    directory: OnceCell<Option<File>>,
 }
 
 struct ReportDirectory {
@@ -1238,25 +1268,13 @@ impl ReportDirectory {
         Ok(dir)
     }
 
-    fn child(&self, name: &str) -> Option<&Self> {
-        let entry = self.entries.get(name)?;
-        entry
-            .directory
-            .get_or_init(|| {
-                let file = open_directory(Path::new(&entry.name), Some(self), true).ok()?;
-                Self::read(file, self.path.join(&entry.name))
-                    .ok()
-                    .map(Box::new)
-            })
-            .as_deref()
-    }
-
-    fn names_entry(&self, tail: &str) -> bool {
-        self.entries.contains_key(tail)
-            || tail
-                .char_indices()
-                .take_while(|(end, _)| *end <= self.longest)
-                .any(|(end, _)| path_ends(&tail[end..]) && self.entries.contains_key(&tail[..end]))
+    fn has_directory(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|entry| {
+            entry
+                .directory
+                .get_or_init(|| open_directory(Path::new(&entry.name), Some(self), true).ok())
+                .is_some()
+        })
     }
 }
 
@@ -1272,12 +1290,16 @@ fn path_ends(tail: &str) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct RunRoots {
+pub(super) struct RunRoots<'a> {
     folders: Vec<(String, String, ReportDirectory)>,
+    retry_label: Option<&'a str>,
 }
 
-impl RunRoots {
-    fn read(pinned: &[(&Path, &PinnedFolder)]) -> Result<Self, Failure> {
+impl<'a> RunRoots<'a> {
+    fn read(
+        pinned: &[(&Path, &PinnedFolder)],
+        retry_label: Option<&'a str>,
+    ) -> Result<Self, Failure> {
         // Verify both names before enumerating either one.
         let verified = pinned
             .iter()
@@ -1302,16 +1324,33 @@ impl RunRoots {
             })?;
             folders.push((absolute, leaf, directory));
         }
-        Ok(Self { folders })
+        Ok(Self {
+            folders,
+            retry_label,
+        })
     }
 
     pub(super) fn redacts(&self, text: &str) -> bool {
+        self.redacts_text(text, false)
+    }
+
+    fn redacts_text(&self, text: &str, row_label: bool) -> bool {
         if path_like(text) {
             return true;
         }
         if self.folders.is_empty() || !text.contains('/') {
             return false;
         }
+        // A table row carries the caller's exact label. Diagnostics may echo a bare label
+        // on its own, optionally followed by a full stop.
+        let retry_label = self.retry_label.is_some_and(|label| {
+            if row_label {
+                text == label
+            } else {
+                !label.contains(char::is_whitespace)
+                    && (text == label || text.strip_suffix('.') == Some(label))
+            }
+        });
         let text = normalized(text);
         self.folders.iter().any(|(absolute, leaf, dir)| {
             if text.match_indices(absolute.as_str()).any(|(start, _)| {
@@ -1334,18 +1373,21 @@ impl RunRoots {
                             .chars()
                             .next_back()
                             .is_none_or(|ch| ch != '/' && !path_word(ch))
-                        && dir.child(&before[start..]).is_some_and(|child| {
-                            // A bare ratio such as Energy/atom may be a retry label. For
-                            // that ambiguous pair we still require an actual entry.
-                            start != 0
-                                || tail.is_empty()
-                                || tail.trim_end_matches('.').contains(['.', '/'])
-                                || child.names_entry(tail)
-                        })
+                        && dir.has_directory(&before[start..])
+                        && !(retry_label && ratio_token(&text[..start], tail))
                 })
             })
         })
     }
+}
+
+// A label can contain a word/word ratio after a space. Filename extensions, additional
+// separators, and a path introduced by punctuation still count as paths in a label.
+fn ratio_token(prefix: &str, tail: &str) -> bool {
+    let end = tail
+        .find(|ch: char| !ch.is_alphanumeric())
+        .unwrap_or(tail.len());
+    prefix.chars().next_back().is_none_or(char::is_whitespace) && end > 0 && path_ends(&tail[end..])
 }
 
 /// Lowercase, with forward slashes, so paths compare as either platform writes them.
@@ -1381,7 +1423,7 @@ mod tests {
     use crate::app_handoff::{
         retry,
         temp_files::TestDirectory,
-        wire::{Extension, Input, Retry, RetryCondition},
+        wire::{Extension, Input, Retry},
     };
     use serde_json::json;
 
@@ -1391,11 +1433,18 @@ mod tests {
         serde_json::from_str(text).unwrap()
     }
 
-    fn report_roots(handoff: &Path, workspace: &Path) -> RunRoots {
-        RunRoots::read(&[
-            (handoff, &PinnedFolder::capture(handoff).unwrap()),
-            (workspace, &PinnedFolder::capture(workspace).unwrap()),
-        ])
+    fn report_roots<'a>(
+        handoff: &Path,
+        workspace: &Path,
+        retry_label: Option<&'a str>,
+    ) -> RunRoots<'a> {
+        RunRoots::read(
+            &[
+                (handoff, &PinnedFolder::capture(handoff).unwrap()),
+                (workspace, &PinnedFolder::capture(workspace).unwrap()),
+            ],
+            retry_label,
+        )
         .unwrap()
     }
 
@@ -1639,7 +1688,7 @@ mod tests {
         ] {
             std::fs::write(folder.0.join(relative), []).unwrap();
         }
-        let roots = report_roots(&handoff.0, &workspace.0);
+        let roots = report_roots(&handoff.0, &workspace.0, None);
         let root = handoff.0.to_string_lossy().replace('\\', "/");
         let leaf = workspace.0.file_name().unwrap().to_string_lossy();
         for case in fixture["cases"].as_array().unwrap() {
@@ -1670,12 +1719,14 @@ mod tests {
         let deleted = results.join("deleted.cif");
         std::fs::write(&deleted, []).unwrap();
         std::fs::remove_file(deleted).unwrap();
-        let roots = report_roots(&handoff.0, &workspace.0);
+        let roots = report_roots(&handoff.0, &workspace.0, None);
         let leaf = workspace.0.file_name().unwrap().to_string_lossy();
         for text in [
             "failed writing results/missing.cif".into(),
             "results/deleted.cif".into(),
             "failed writing results/missing".into(),
+            "results/missing".into(),
+            "(results/missing).".into(),
             "results/missing/nested-file".into(),
             format!("x/{leaf}/missing"),
             format!("x{}/missing", normalized(&workspace.0.to_string_lossy())),
@@ -1683,6 +1734,50 @@ mod tests {
             assert!(redacted_report(&text, &roots), "{text}");
             assert!(redacted_stderr(&text, &roots), "{text}");
         }
+    }
+
+    #[test]
+    fn a_multiword_table_row_label_can_start_the_next_attempt() {
+        let handoff = TestDirectory::new();
+        let workspace = TestDirectory::new();
+        std::fs::create_dir(workspace.0.join("Energy")).unwrap();
+        std::fs::create_dir(workspace.0.join("results")).unwrap();
+        let label = "Mean Energy/atom";
+        let roots = report_roots(&handoff.0, &workspace.0, Some(label));
+        let condition = RetryCondition {
+            step: "build".into(),
+            label: label.into(),
+            not_equal: 0.0,
+        };
+        let (attempts, result) = retry::run_sequence(
+            2,
+            |index| {
+                let report = json!({
+                    "label": label,
+                    "tables": [{"rows": [
+                        {"label": label, "value": 1 - index},
+                        {"label": "results/missing", "value": 0}
+                    ]}]
+                });
+                let (json, _) =
+                    parse_output_in(report.to_string().as_bytes(), None, &roots).unwrap();
+                assert_eq!(json["label"], REDACTED_PATH);
+                assert_eq!(json["tables"][0]["rows"][1]["label"], REDACTED_PATH);
+                (
+                    true,
+                    Ok::<_, ()>([StepResult {
+                        id: "build".into(),
+                        json,
+                    }]),
+                )
+            },
+            |steps| retry::wants_retry(steps, &condition),
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            result.unwrap()[0].json["tables"][0]["rows"][0]["label"],
+            label
+        );
     }
 
     #[test]
@@ -1697,7 +1792,12 @@ mod tests {
         #[cfg(windows)]
         crate::local_engine::handoff_test_junction(&workspace.0, &handoff.0.join("linked"))
             .unwrap();
-        let roots = report_roots(&handoff.0, &workspace.0);
+        let condition = RetryCondition {
+            step: "build".into(),
+            label: "Energy/atom".into(),
+            not_equal: 0.0,
+        };
+        let roots = report_roots(&handoff.0, &workspace.0, Some(&condition.label));
         for (text, expected) in [
             ("Energy/atom", false),
             ("Energy/atom.", false),
@@ -1715,11 +1815,6 @@ mod tests {
         }
         let bytes = br#"{"tables":[{"rows":[{"label":"Energy/atom","value":1}]}]}"#;
         let (json, _) = parse_output_in(bytes, None, &roots).unwrap();
-        let condition = RetryCondition {
-            step: "build".into(),
-            label: "Energy/atom".into(),
-            not_equal: 0.0,
-        };
         assert!(retry::wants_retry(
             &[StepResult {
                 id: "build".into(),

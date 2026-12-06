@@ -14,7 +14,7 @@
 //! Closing or reloading the document window leaves a running process to finish.
 
 use super::super::{
-    arming::{lock_wait, Arm},
+    arming::{lock_wait, test_clock, Arm},
     runner::ExitPoll,
 };
 use super::*;
@@ -437,8 +437,9 @@ fn a_catalog_commit_waits_for_a_launch_that_verified_the_install() {
 }
 
 /// An assistant file send enters the launch boundary while its click is live, then waits for the
-/// install gate, which a catalog commit holds until the click's deadline has passed. Once the
-/// gate is free and the catalog reread, the click has expired: nothing opens.
+/// install gate, which a catalog commit holds; the click's deadline passes during that wait (the
+/// launching thread's clock is moved past it there, `test_clock`). Once the gate is free and the
+/// catalog reread, the click has expired: nothing opens.
 #[test]
 fn an_assistant_file_send_that_expires_waiting_for_the_install_gate_opens_nothing() {
     let state = State::default();
@@ -449,7 +450,7 @@ fn an_assistant_file_send_that_expires_waiting_for_the_install_gate_opens_nothin
             "request-one",
             "send_file-invocation-one",
             now,
-            Duration::from_millis(500),
+            Duration::from_secs(60),
             installed_revision,
         )
         .unwrap();
@@ -472,18 +473,16 @@ fn an_assistant_file_send_that_expires_waiting_for_the_install_gate_opens_nothin
         gate_held.recv_timeout(GUARD).unwrap();
         {
             let waited = waited.clone();
-            // Runs on this thread when the send has to wait for the install gate: keep the gate
-            // held until the click's deadline has passed, then let the commit finish.
+            // Runs on this thread when the send has to wait for the install gate: the click's
+            // deadline passes while the gate is held, then the commit finishes.
             lock_wait::on_wait(move || {
                 waited.store(true, Ordering::SeqCst);
-                while Instant::now() <= deadline {
-                    thread::sleep(Duration::from_millis(2));
-                }
+                test_clock::pass(deadline);
                 let _ = release.send(());
             });
         }
         assert!(
-            Instant::now() < deadline,
+            test_clock::now() < deadline,
             "the click expired before the send"
         );
         let result = proof.launch_file(&expected, installed_revision, || {
@@ -497,7 +496,8 @@ fn an_assistant_file_send_that_expires_waiting_for_the_install_gate_opens_nothin
         waited.load(Ordering::SeqCst),
         "the send never waited for the install gate"
     );
-    assert!(Instant::now() > deadline);
+    assert!(test_clock::now() > deadline);
+    test_clock::reset();
     assert_eq!(
         result,
         Err("Start app handoff from the plugin's native menu.".into())
@@ -1216,9 +1216,10 @@ fn assistant_build_click(
 }
 
 /// Runs `job` for an assistant click. At `at`, outside the launch boundary and while the click is
-/// still live, a catalog commit takes the install gate and keeps it until the click's deadline has
-/// passed. The launch that follows enters the arm's launch gate while the click is live, then waits
-/// for the install gate; once it has it, the click has expired. Returns the outcome, the processes
+/// still live, a catalog commit takes the install gate. The launch that follows enters the arm's
+/// launch gate while the click is live, then waits for the install gate; the click's deadline
+/// passes during that wait (the launching thread's clock is moved past it there, `test_clock`), so
+/// once it has the gate, the click has expired. Returns the outcome, the processes
 /// started, the files opened, and how many times the host was asked to start a process or open a
 /// file once the gate was taken (`Launching` or `Opening` after `at`).
 fn run_expiring_at_the_install_gate(
@@ -1242,16 +1243,17 @@ fn run_expiring_at_the_install_gate(
             }
         });
         let mut take_gate = Some(|| {
-            assert!(Instant::now() < deadline, "the click expired before {at:?}");
+            assert!(
+                test_clock::now() < deadline,
+                "the click expired before {at:?}"
+            );
             go_tx.send(()).unwrap();
             held.recv_timeout(GUARD).unwrap();
             let waited = waited.clone();
             // Runs on this thread when the launch has to wait for the install gate.
             lock_wait::on_wait(move || {
                 waited.store(true, Ordering::SeqCst);
-                while Instant::now() <= deadline {
-                    thread::sleep(Duration::from_millis(2));
-                }
+                test_clock::pass(deadline);
                 let _ = release.send(());
             });
         });
@@ -1277,7 +1279,8 @@ fn run_expiring_at_the_install_gate(
         waited.load(Ordering::SeqCst),
         "the launch never waited for the install gate"
     );
-    assert!(Instant::now() > deadline);
+    assert!(test_clock::now() > deadline);
+    test_clock::reset();
     let (ended, spawned, opened) = outcome;
     (ended, spawned, opened, asked.get())
 }
@@ -1288,7 +1291,7 @@ fn an_assistant_build_step_that_expires_waiting_for_the_install_gate_starts_noth
     rust_stub();
     let state = State::default();
     let approved = build("small");
-    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_millis(500));
+    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_secs(60));
     let (ended, spawned, opened, asked) = run_expiring_at_the_install_gate(
         |host| ended(stub_job(approved).run(host, &proof)),
         arm.deadline(),
@@ -1312,7 +1315,7 @@ fn an_assistant_candidate_step_that_expires_waiting_for_the_install_gate_starts_
     let mut approved = build("small");
     approved.open_output = false;
     approved.candidates = vec![super::super::wire::Candidate::default(); 2].into();
-    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_millis(500));
+    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_secs(60));
     let (ended, spawned, opened, asked) = run_expiring_at_the_install_gate(
         |host| {
             ended(stub_job(approved).run_candidates(
@@ -1340,8 +1343,7 @@ fn an_assistant_output_open_that_expires_waiting_for_the_install_gate_opens_noth
     rust_stub();
     let state = State::default();
     let approved = build("small");
-    // Long enough for the three steps to finish before the open.
-    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_secs(5));
+    let (arm, proof) = assistant_build_click(&state, &approved, Duration::from_secs(60));
     // The three steps' checks come first; the fourth is the open's.
     let (ended, spawned, opened, asked) = run_expiring_at_the_install_gate(
         |host| ended(stub_job(approved).run(host, &proof)),
