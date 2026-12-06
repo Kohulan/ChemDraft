@@ -96,7 +96,7 @@ function register(
   makeOptions: (manifest: PluginManifest) => RegisterPluginOptions,
   permissions: PluginPermission[] = []
 ) {
-  const manifest = parsePluginManifest({ ...plugin, version: "1", apiVersion: "^0.1.30", entry: "worker.js",
+  const manifest = parsePluginManifest({ ...plugin, version: "1", apiVersion: "^0.1.29", entry: "worker.js",
     permissions: [...permissions, SharedAssistantToolPermission], contributes: { assistantTools } });
   return host.registerPlugin(manifest, makeOptions(manifest));
 }
@@ -124,7 +124,7 @@ describe("shared assistant tools", () => {
   it("refuses unconfigured and mid-setup calls before arming, then allows the same session after setup", async () => {
     const arming = { armAssistantToolHandoff: vi.fn(async () => {}), disarmAssistantToolHandoff: vi.fn(async () => {}) };
     const s = setup(arming);
-    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.31", entry: "worker.js", setup: true,
+    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.29", entry: "worker.js", setup: true,
       permissions: [SharedAssistantToolPermission, "apps.handoff", "native.execute"],
       contributes: { assistantTools: [tool("build_framework", 600)] } });
     let finishSetup!: () => void;
@@ -183,7 +183,7 @@ describe("shared assistant tools", () => {
       disarmAssistantToolHandoff: vi.fn(() => new Promise<void>(() => {}))
     };
     const s = setup(arming);
-    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.31", entry: "worker.js", setup: true,
+    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.29", entry: "worker.js", setup: true,
       permissions: [SharedAssistantToolPermission, "apps.handoff", "native.execute"],
       contributes: { assistantTools: [tool("build_framework")] } });
     const handler = vi.fn(async () => result);
@@ -214,7 +214,7 @@ describe("shared assistant tools", () => {
     try {
       register(s.host, { id: "org.test.first", name: "First" }, ["build_framework", "duplicate", "get_document", "local"].map(name => tool(name)), opts);
       register(s.host, { id: "org.test.second", name: "Second" }, [tool("duplicate")], opts);
-      expect(() => s.host.registerPlugin({ id: "org.test.ungranted", name: "Ungranted", version: "1", apiVersion: "^0.1.30",
+      expect(() => s.host.registerPlugin({ id: "org.test.ungranted", name: "Ungranted", version: "1", apiVersion: "^0.1.29",
         entry: "worker.js", permissions: [], contributes: { assistantTools: [tool("ungranted")] } }, opts()))
         .toThrow("Shared assistant tools require assistant.tools.share");
       const disabled = register(s.host, { id: "org.test.disabled", name: "Disabled" }, [tool("disabled")], opts);
@@ -470,7 +470,7 @@ describe("shared assistant tools", () => {
     });
     vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: native } });
     const s = setup(undefined, true);
-    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.30", entry: "worker.js",
+    const manifest = parsePluginManifest({ ...crystalBuilder, version: "1", apiVersion: "^0.1.29", entry: "worker.js",
       permissions: [SharedAssistantToolPermission, "apps.handoff", "native.execute"],
       contributes: { assistantTools: [tool("build_framework", 600)] },
       companions: [{ id: "mofBuild", tool: { macos: "Contents/MacOS/xtal", windows: "xtal.exe" }, testedVersions: ["1.1.1"],

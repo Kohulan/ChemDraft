@@ -582,7 +582,7 @@ fn app_handoff_wire_fixtures_are_current() {
             encode(OpenResult::Opened { filed: None }).unwrap(),
         ),
     ];
-    let subdirectory = directory.join("v0.1.30");
+    let subdirectory = directory.join("v0.1.29");
     if update {
         fs::create_dir_all(&subdirectory).unwrap();
     }

@@ -174,7 +174,7 @@ const handoffCommand = "plugin.crystalBuilder.buildMof";
 it.each([1, 2])("routes setup chooser tokens and recovers from %i rejected finishes", async failedFinishes => {
   const manifest = parsePluginManifest({
     id: "org.chemdraft.handoff.crystalBuilder", name: "Setup Fixture", version: "1.0.0",
-    apiVersion: "^0.1.31", entry: "entry.js", setup: true,
+    apiVersion: "^0.1.29", entry: "entry.js", setup: true,
     permissions: ["apps.handoff", "native.execute", "plugin.storage", "document.read"],
     contributes: {
       commands: [{ id: handoffCommand, title: "Build" }],
@@ -283,7 +283,7 @@ it.each([1, 2])("routes setup chooser tokens and recovers from %i rejected finis
 
 it("refuses forged setup calls to the undeclared chooser and declared document capabilities", async () => {
   const manifest = parsePluginManifest({
-    id: "org.test.setup", name: "Setup Fixture", version: "1.0.0", apiVersion: "^0.1.31",
+    id: "org.test.setup", name: "Setup Fixture", version: "1.0.0", apiVersion: "^0.1.29",
     entry: "entry.js", setup: true, permissions: ["document.read"]
   });
   const { mainSide, workerSide } = linkedEndpoints();
@@ -724,7 +724,7 @@ describe("PluginWorkerBridge — M34 isolation boundary", () => {
   });
   it.each([false, true])("requires selection.read for selected handoff chemistry (declared = %s)", async declared => {
     const commandId = "plugin.graph.run";
-    const manifest = parsePluginManifest({ id: "org.test.handoff-graph", name: "Graph", version: "0", apiVersion: "^0.1.28",
+    const manifest = parsePluginManifest({ id: "org.test.handoff-graph", name: "Graph", version: "0", apiVersion: "^0.1.29",
       entry: "worker.js", permissions: ["chemistry.compute", ...(declared ? ["selection.read"] : [])],
       contributes: { commands: [{ id: commandId, title: "Graph" }] } });
     const doc = createEmptyDocument({ id: "test-doc", pageId: "p1" });

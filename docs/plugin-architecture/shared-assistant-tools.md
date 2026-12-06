@@ -1,6 +1,6 @@
 # Shared assistant tools
 
-## 0.1.30
+## 0.1.29
 
 Tools contributed by an installed, enabled plugin are available in MCP sessions opened by other
 plugins through `assistant.createToolSession`. Declare `assistant.tools.share` and register
@@ -8,7 +8,7 @@ plugins through `assistant.createToolSession`. Declare `assistant.tools.share` a
 
 ```json
 {
-  "apiVersion": "^0.1.30",
+  "apiVersion": "^0.1.29",
   "permissions": ["assistant.tools.share", "document.read", "selection.read"],
   "contributes": {
     "assistantTools": [
@@ -43,6 +43,6 @@ or inserting a table also requires `document.read`, `selection.read`, `document.
 committed insertions. Writes join the request's labelled undo entry.
 
 An owner that declares `apps.handoff` and `native.execute` needs a host-authorized relay scoped to
-the shared invocation. App handoff provenance checks still apply, and each send or companion run
-requires a native confirmation. Ending the request, cancelling the call or reaching its deadline
+the shared invocation. App handoff provenance checks still apply, and the native Build or Send confirmation
+uses the same revocable remembered approval or refusal as a menu invocation. Ending the request, cancelling the call or reaching its deadline
 cancels its Worker capabilities and disarms the relay.

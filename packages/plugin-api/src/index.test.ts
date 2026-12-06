@@ -755,7 +755,7 @@ describe("SDK document-type re-exports (M33 boundary)", () => {
   });
 });
 
-describe("0.1.30 companion handoff", () => {
+describe("0.1.29 companion handoff", () => {
   const pipeline = {
     id: "mofBuild",
     tool: { macos: "Contents/MacOS/build", windows: "bin/build.exe" },

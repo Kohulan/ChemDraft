@@ -449,10 +449,6 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       return this.withInvocationFrame(() => super.invokeAppHandoffMenuCommand<Result>(invocation));
     }
 
-    override async invokeAppHandoffMenuCommand<Result = unknown>(invocation: AppHandoffMenuInvocation): Promise<Result> {
-      return this.withInvocationFrame(() => super.invokeAppHandoffMenuCommand<Result>(invocation));
-    }
-
     override async invokeAssistantTool(...args: Parameters<PluginHost["invokeAssistantTool"]>) {
       return this.withInvocationFrame(() => super.invokeAssistantTool(...args), args[2]);
     }

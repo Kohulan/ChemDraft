@@ -8,7 +8,7 @@ import type { ApplyPatchOptions, DocumentObject, DocumentPatch, DocumentPage, Mo
 import { duplicateIdRefusalMessage, insertionPins, objectInWriteScope, objectIsInWriteScope, objectLocations, pinnedObjectMissingMessage,
   pinObject, pinSelectionPages, resolveObjectOnPage, resolvePinnedObject, resolvePinnedObjects, resolvePinnedPages, scopedObjectRefs, withoutPins, withPins,
   type PageObjectRef, type PagePin, type PinnedObjectPages, type PluginWriteScopePages } from "./pageObjects";
-import { applyPatch, atomIgnoresStatedHydrogenCount, atomWithIgnoredHydrogenCount, hasObjectIdentity, ignoredHydrogenCountAtomKind,
+import { applyPatch, atomicNumberForElementSymbol, atomIgnoresStatedHydrogenCount, atomWithIgnoredHydrogenCount, clearChangedAtomHydrogenHints, hasObjectIdentity, ignoredHydrogenCountAtomKind,
   isEngineDocument,
   objectIdentity, planOrphanedRepeatUnitCleanup, pruneReactionObjectReferences, removeOrphanedRepeatUnitBrackets, sameBracketIdentity } from "@chemdraft/chem-core";
 // Bundle the grammar from source in the SDK without a published layout-engine dependency.
@@ -1623,19 +1623,6 @@ export class PluginHost {
       signal: options.signal
     });
     return options.signal ? untilAborted(options.signal, run) : run();
-  }
-
-  /** The native receiver has authenticated this invocation before dispatch. */
-  async invokeAppHandoffMenuCommand<Result = unknown>(invocation: AppHandoffMenuInvocation): Promise<Result> {
-    const { commandId, pluginId } = invocation;
-    const plugin = pluginId ? this.plugins.get(pluginId) : undefined;
-    if (!plugin || this.commands.get(commandId)?.pluginId !== pluginId || !plugin.permissions.has("apps.handoff") || !commandId.startsWith("plugin.") ||
-        !plugin.manifest.contributes.menus.some(menu => menu.commandId === commandId)) {
-      throw new PluginHostError(`Command "${commandId}" is not an app handoff menu command.`);
-    }
-    const context: CommandInvocationContext = { pluginId, permissions: plugin.permissions };
-    this.#handoffMenuDispatches.set(context, invocation);
-    return await this.commands.invoke<Result>(commandId, context);
   }
 
   /** The native receiver has authenticated this invocation before dispatch. */

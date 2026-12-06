@@ -526,7 +526,7 @@ it.each([false, true])("selects an atom, nudges it, undoes and redoes (earlier m
   expect(drawn().atoms.map(atom => atom.id)).toEqual([..."abcef", ...markers]);
 });
 
-it("preserves live whole-object selection for a pre-0.1.28 plugin", async () => {
+it("preserves live whole-object selection for a pre-0.1.29 plugin", async () => {
   await render({ ...source, atoms: source.atoms.filter(atom => atom.element !== "He") });
   const inspect = deferred<void>();
   const firstRead = deferred<void>();
@@ -540,7 +540,7 @@ it("preserves live whole-object selection for a pre-0.1.28 plugin", async () => 
       firstRead.resolve();
       await inspect.promise;
       final = await context.selection!.getSelection();
-    }, "^0.1.27");
+    }, "^0.1.28");
     invocation = runtime.invokeCommand(commandId);
     await firstRead.promise;
   });

@@ -6,7 +6,7 @@ import { PluginHost, type PluginSetupAppChooser, type RegisterPluginOptions } fr
 const id = "org.chemdraft.handoff.crystalBuilder";
 const commandId = "plugin.testSetup.run";
 const base = {
-  id, name: "Setup Test", version: "1.0.0", apiVersion: "^0.1.31", setup: true, entry: "entry.js",
+  id, name: "Setup Test", version: "1.0.0", apiVersion: "^0.1.29", setup: true, entry: "entry.js",
   contributes: { commands: [{ id: commandId, title: "Run" }] }
 };
 const official = { source: "catalog", repository: "jgassens/ChemDraft-CrystalBuilder-Plugin", checksumVerified: true } as const;

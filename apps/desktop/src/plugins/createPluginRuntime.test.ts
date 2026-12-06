@@ -48,7 +48,7 @@ it("cancels external runs from the stopped overlay invocation, including a late 
   const cancel = vi.spyOn(runtime.externalTools, "cancel").mockResolvedValue(undefined);
   const request = { tool: "codex" as const, conversationId: "test-conversation", prompt: "Test", systemPrompt: "" };
   runtime.registerPlugin({
-    id: pluginId, name: "Overlay runs", entry: "index.js", apiVersion: "^0.1.32", version: "1",
+    id: pluginId, name: "Overlay runs", entry: "index.js", apiVersion: "^0.1.29", version: "1",
     permissions: ["ui.canvas", "assistant.run", "native.execute"], contributes: {
       commands: [{ id: send, title: "Send" }, { id: other, title: "Other task" }],
       canvasOverlays: [{ id: "overlay.overlayRuns.chat", commandId: send, title: "Overlay", icon: "data:image/png;base64,YQ==",

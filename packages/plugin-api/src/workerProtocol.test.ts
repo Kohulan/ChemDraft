@@ -208,7 +208,7 @@ describe("isPluginApiVersionCompatible", () => {
     expect(isPluginApiVersionCompatible("^0.1.14", "0.1.13")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.15", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.15", "0.1.14")).toBe(false);
-    expect(PluginApiVersion).toBe("0.1.32");
+    expect(PluginApiVersion).toBe("0.1.29");
     expect(isPluginApiVersionCompatible("^0.1.23", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.24", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.24", "0.1.23")).toBe(false);
@@ -219,8 +219,6 @@ describe("isPluginApiVersionCompatible", () => {
     expect(isPluginApiVersionCompatible("^0.1.28", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.29", PluginApiVersion)).toBe(true);
     expect(isPluginApiVersionCompatible("^0.1.29", "0.1.28")).toBe(false);
-    expect(isPluginApiVersionCompatible("^0.1.30", PluginApiVersion)).toBe(true);
-    expect(isPluginApiVersionCompatible("^0.1.30", "0.1.29")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.28", "0.1.27")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.23", "0.1.22")).toBe(false);
     expect(isPluginApiVersionCompatible("^0.1.16", PluginApiVersion)).toBe(true);
@@ -244,7 +242,7 @@ describe("chemistry worker capability allowlist", () => {
   it("includes command-scoped table insertion", () => {
     expect(PLUGIN_WORKER_CAPABILITY_METHODS.documents).toContain("insertTable");
   });
-  it("includes all chemistry methods through API 0.1.28", () => {
+  it("includes all chemistry methods through API 0.1.29", () => {
     expect(PLUGIN_WORKER_CAPABILITY_METHODS.chemistry).toEqual([
       "properties", "isotopeEnvelope", "nameToStructure", "structureFromSmiles", "structureToName", "embed3d", "minimize3d", "flatten3d",
       "handoffGraph", "suggestConnectionPoints", "inspectStructure", "rings"
@@ -315,7 +313,7 @@ describe("runPluginWorker", () => {
     const endpoint = new ControlledEndpoint();
     const seen: boolean[] = [];
     runPluginWorker({
-      manifest: { ...manifest(["apps.handoff", "native.execute"]), apiVersion: "^0.1.28" },
+      manifest: { ...manifest(["apps.handoff", "native.execute"]), apiVersion: "^0.1.29" },
       commandHandlers: {},
       onAssistantToolCall: context => {
         seen.push("apps" in context);
@@ -365,7 +363,7 @@ describe("runPluginWorker", () => {
     const endpoint = new ControlledEndpoint();
     const requests = { purpose: "Send the structure" };
     runPluginWorker({
-      manifest: { ...manifest(["apps.handoff", "native.execute"]), apiVersion: "^0.1.28" },
+      manifest: { ...manifest(["apps.handoff", "native.execute"]), apiVersion: "^0.1.29" },
       commandHandlers: { [commandId]: async context => {
         const spoofed = { ...requests, token: "proof" };
         await expect(context.apps!.chooseApp(spoofed)).rejects.toMatchObject({ code: PluginWorkerErrorCodes.MalformedMessage });
@@ -840,7 +838,7 @@ describe("refusal reason and details (API 0.1.27)", () => {
     expect(PluginRequestErrorSchema.safeParse({ code: "invalid", message: "Refused.", reason: "hydrogen_count_unrepresentable", details }).success).toBe(true);
     expect(PluginRequestErrorSchema.safeParse({ code: "invalid", message: "Refused.", reason: "Bad Reason" }).success).toBe(false);
     expect(PluginRequestErrorSchema.safeParse({ code: "invalid", message: "Refused.", details: { atom: { id: "h" } } }).success).toBe(false);
-    expect(["^0.1.27", "~0.1.27", "0.1.30", "^0.1.26", "^0.1.0", "bogus"].map(supportsPluginRefusalFields))
+    expect(["^0.1.27", "~0.1.27", "0.1.29", "^0.1.26", "^0.1.0", "bogus"].map(supportsPluginRefusalFields))
       .toEqual([true, true, true, false, false, false]);
   });
 });

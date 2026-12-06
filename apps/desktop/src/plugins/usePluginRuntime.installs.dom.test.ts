@@ -173,7 +173,7 @@ describe("usePluginRuntime installed catalog readiness", () => {
       return setup.promise;
     });
     const descriptor = {
-      manifest: { ...candidate.manifest, apiVersion: "^0.1.31", setup: true },
+      manifest: { ...candidate.manifest, apiVersion: "^0.1.29", setup: true },
       options: { onSetup },
       installedRecord: candidate.record
     };

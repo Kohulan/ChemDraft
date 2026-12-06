@@ -256,7 +256,7 @@ describe("Assistant overlay request lifetime", () => {
     try {
       await act(async () => {
         native.runtime!.registerPlugin({
-          id: pluginId, name: "Assistant", version: "1", apiVersion: "^0.1.32", entry: "index.js", permissions: ["ui.canvas", "ui.menu"],
+          id: pluginId, name: "Assistant", version: "1", apiVersion: "^0.1.29", entry: "index.js", permissions: ["ui.canvas", "ui.menu"],
           contributes: {
             commands: [{ id: commandId, title: "Send" }, { id: stopId, title: "Stop" }],
             menus: [{ id: "menu.assistant.send", title: "Send", location: "plugins", commandId }],

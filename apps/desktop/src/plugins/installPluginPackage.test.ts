@@ -1458,7 +1458,7 @@ describe("plugin storage lifecycle", () => {
 
 describe("installed plugin setup", () => {
   const setupCommand = pluginSetupCommandId(PLUGIN_ID);
-  const apiVersion = "^0.1.31";
+  const apiVersion = "^0.1.29";
 
   it("returns committed install and update records independently of a pending setup hook", async () => {
     const zip = await createPackage({ manifest: manifestDocument({ apiVersion, setup: true }) });

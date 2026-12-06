@@ -318,7 +318,7 @@ export function supportsPluginRefusalFields(declaredRange: string): boolean {
 /** Whether the plugin opted into the command's drawn atom selection. */
 export function supportsPluginHandoffSelection(declaredRange: string): boolean {
   const minimum = parseSemver(declaredRange.trim().replace(/^[~^]/, ""));
-  return minimum !== undefined && compareSemver(minimum, { major: 0, minor: 1, patch: 28 }) >= 0;
+  return minimum !== undefined && compareSemver(minimum, { major: 0, minor: 1, patch: 29 }) >= 0;
 }
 
 /**

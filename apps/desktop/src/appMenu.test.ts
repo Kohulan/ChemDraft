@@ -191,7 +191,7 @@ describe("app menu model", () => {
     expect([PLUGIN_MANAGER_COMMAND_ID, PLUGIN_UPDATES_COMMAND_ID].some(id => id.startsWith("plugin."))).toBe(false);
     const emit = source.split("fn emit_menu_command")[1]?.split("fn emit_command_to_main")[0];
     expect(emit).toContain("if target_label == MAIN_WINDOW_LABEL {\n        return emit_command_to_main(app, command_id);");
-    const main = readFileSync("apps/desktop/src/MainWindow.tsx", "utf8");
+    const main = readMainWindowSources();
     expect(main).toContain("for (const commandId of [PLUGIN_MANAGER_COMMAND_ID, PLUGIN_UPDATES_COMMAND_ID]) register(");
     expect(main).not.toContain("plugin.runtime.showUpdates");
   });

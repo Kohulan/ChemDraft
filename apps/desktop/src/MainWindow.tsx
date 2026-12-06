@@ -1,5 +1,5 @@
 import type { ListenForAppHandoff } from "./appHandoff/nativeMenu";
-import { basename } from "@tauri-apps/api/path";
+import "@tauri-apps/api/path";
 import { interactive3dWorkspaceStatusText, Interactive3dWorkspaceStatus } from "./Interactive3dWorkspaceStatus";
 import { CanvasContextMenu, NATIVE_CANVAS_MENU_CLOSED_EVENT } from "./CanvasContextMenu";
 import { PLUGIN_CHANGE_REFUSED, RECOGNITION_REFUSED, chemistryRefusalOf, refusalSentence } from "./plugins/requestWrites/chemistryRefusal";
@@ -1424,34 +1424,6 @@ const OBJECT_DRAG_THRESHOLD = 4;
 const GRAPHIC_HANDLE_DRAG_THRESHOLD = 1;
 const LASSO_POINT_SPACING_PX = 3;
 
-/** A connection-point mark's history entry and the native part selections on either side of it. */
-interface ConnectionPointMarkHistory {
-  before: ChemDraftDocument;
-  after: ChemDraftDocument;
-  selectionBefore: NativeMoleculeSelectionPart[];
-  markers: NativeMoleculeSelectionPart[];
-}
-
-interface ConnectionPointMarks {
-  byBefore: WeakMap<ChemDraftDocument, ConnectionPointMarkHistory>;
-  byAfter: WeakMap<ChemDraftDocument, ConnectionPointMarkHistory>;
-}
-
-/**
- * The mark whose own history step `direction` would take from `history`, if any: undo when the
- * entry below the present is the mark's before-document and the present has the mark's content;
- * redo when the next entry is its after-document and the present has the content from before it.
- */
-function connectionPointMarkStep(marks: ConnectionPointMarks, history: DocumentHistory,
-  direction: "undo" | "redo"): ConnectionPointMarkHistory | undefined {
-  const neighbour = direction === "undo" ? history.past.at(-1) : history.future[0];
-  const mark = neighbour && (direction === "undo" ? marks.byBefore : marks.byAfter).get(neighbour);
-  if (!mark) return undefined;
-  const expected = direction === "undo" ? mark.after : mark.before;
-  return assistantDocumentContentUnchanged(expected, history.present, { checkBracketIdentity: true }) ? mark : undefined;
-}
-
-const CURRENT_BUILD_STAMP = "12.03.21.12-codex";
 const OVERLAY_REQUEST_TIMEOUT_MS = 35 * 60_000;
 const OVERLAY_STOP_GRACE_MS = 5_000;
 

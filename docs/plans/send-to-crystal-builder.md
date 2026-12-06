@@ -1,7 +1,6 @@
 # Send to Crystal Builder: plugin plan
 
-API 0.1.28 in this branch must not ship before the change taking API 0.1.27 lands. API 0.1.29 adds
-the bounded companion retry (see "Owner decision (2026-11-26): automatic bounded retry").
+API 0.1.29 adds app handoff and the bounded companion retry (see "Owner decision (2026-11-26): automatic bounded retry").
 
 Status: plan approved by the owner 2026-11-10; revised 2026-11-20 for the one-command build and the
 return trip (owner direction below), and again the same afternoon after the hand-built "MOF-5" turned
@@ -15,9 +14,8 @@ local branch `plan/crystal-builder` (see "After approval").
 
 Approved in principle, with these conditions:
 
-1. **No code until 1.2.2 ships** (master session, 2026-11-20). This is 1.2.3 work (owner, 2026-11-23; was 1.3). Main is already at
-   plugin API 0.1.26 (request-bound tools, PR #418), so this capability takes the **next patch
-   version, 0.1.28 for this slice**; PR #468 reserves the preceding patch for stated hydrogen counts.
+1. **No code until 1.2.2 ships** (master session, 2026-11-20). This is 1.2.3 work (owner, 2026-11-23; was 1.3). Release 1.2.4 already uses
+   plugin API 0.1.28 for insert-then-edit, so this capability takes the **next patch version, 0.1.29**.
 2. ~~**Build phase runs from a MacBook session.**~~ **Changed (owner, 2026-11-20): workers run on the
    Intel iMac** through agentctl, installed there 2026-11-20 (smoke test: run `imac-smoke-0-3`).
 3. **Before any code:** one Kimi high review of this plan, after the 1.2 big review, focused on the
@@ -276,7 +274,7 @@ building blocks (confirmed by test, below).
 `M  RGP` line and a "not an element symbol" warning, exactly like a real R-group
 (`chem-core/src/molfile.ts`, via `apps/desktop/src/plugins/selectionSnapshot.ts`). A plugin therefore
 cannot tell a connection point from an R-group, and must not guess. The fix is in the host, as an
-additive API change in the same 0.1.28 bump: `PluginSelectedMolecule` gains
+additive API change in the same 0.1.29 bump: `PluginSelectedMolecule` gains
 `connectionPoints: { atom: number; anchor: number; bondOrder: number }[]` (1-based molfile atom
 indices), listing exactly the atoms whose drawn label is `X`, with their one neighbor and bond order (`anchor: 0` when the `X` has no neighbor or more than one, so the plugin refuses it by name).
 The molfile itself is unchanged for existing plugins; the warning for a listed atom names it as a
@@ -445,7 +443,7 @@ Platform parity for (a):
 
 ## Decision 3: the host gap (smallest general capability)
 
-New API, `PluginApiVersion` 0.1.26 → **0.1.28** (additive; PR #468 reserves the preceding patch for stated hydrogen counts). Sketch for workers;
+New API, `PluginApiVersion` 0.1.28 → **0.1.29** (additive). Sketch for workers;
 exact names are settled in review.
 
 ```ts
@@ -685,9 +683,9 @@ from one host (§1, §14).
   `menu.crystalBuilder.markConnectionPoints` (task 2G), location `plugins`.
 - **Permissions**: `selection.read`, `chemistry.compute`, `apps.handoff`, `native.execute`,
   `plugin.storage`, `ui.menu`, and `document.write` (task 2G, Mark Connection Points; owner
-  2026-11-20). `apiVersion: "^0.1.28"`. Nothing else: no network, no clipboard, no filesystem.
+  2026-11-20). `apiVersion: "^0.1.29"`. Nothing else: no network, no clipboard, no filesystem.
 - **Release assets**: `crystal-builder-handoff-X.Y.Z.zip` and `.zip.sha256`, with the two release-body
-  markers (`ChemDraft-Plugin-API: ^0.1.28`, `ChemDraft-Min-App:` the first app version with 0.1.28).
+  markers (`ChemDraft-Plugin-API: ^0.1.29`, `ChemDraft-Min-App:` the first app version with 0.1.29).
 - **Host catalog**: one entry in `OFFICIAL_PLUGIN_CATALOG` (`apps/desktop/src/plugins/pluginUpdates.ts`)
   and four exact URLs in `apps/desktop/src-tauri/capabilities/plugin-updates.json` (latest,
   `?per_page=20`, `.zip`, `.zip.sha256`); `pluginUpdates.test.ts` guards them.
@@ -716,7 +714,7 @@ Windows installer comes only from the GitHub workflow; the Windows session tests
 
 | Task | Owned paths | Acceptance and tests | Review |
 |---|---|---|---|
-| 1A API contract | `packages/plugin-api/src/index.ts` (+ new `appHandoff.ts`, `appHandoff.test.ts`), header comment, `packages/plugin-api/package.json` (version must match, `index.test.ts` checks it), `packages/plugin-api/src/workerProtocol.ts` (whitelist `apps`) | Schemas for the four methods and the manifest `companions` pipelines; permission added and marked dangerous; manifest refuses `apps.handoff` without `native.execute`, refuses a step whose placeholder is undeclared or sits inside a larger argument other than after a fixed `key=` prefix, refuses any plugin-chosen value but a declared `combination` id (each combination's values validated per rule 11), and refuses timeouts over the rule 15 caps; version 0.1.28. Tests: name sanitizing, extension allowlist, size and warning limits, permission pairing, combination values that look like options or paths refused, failure `diagnostic` shape | Kimi |
+| 1A API contract | `packages/plugin-api/src/index.ts` (+ new `appHandoff.ts`, `appHandoff.test.ts`), header comment, `packages/plugin-api/package.json` (version must match, `index.test.ts` checks it), `packages/plugin-api/src/workerProtocol.ts` (whitelist `apps`) | Schemas for the four methods and the manifest `companions` pipelines; permission added and marked dangerous; manifest refuses `apps.handoff` without `native.execute`, refuses a step whose placeholder is undeclared or sits inside a larger argument other than after a fixed `key=` prefix, refuses any plugin-chosen value but a declared `combination` id (each combination's values validated per rule 11), and refuses timeouts over the rule 15 caps; version 0.1.29. Tests: name sanitizing, extension allowlist, size and warning limits, permission pairing, combination values that look like options or paths refused, failure `diagnostic` shape | Kimi |
 | 1B Host gate | `packages/plugin-host/src/**` (capability wiring + tests); the trusted entry points in `apps/desktop/src/` (the native menu handler and the Rust-shown boxes) that call `invokeCommandFromUser`; the agent bridge untouched except tests | User intent per rule 2: handoff commands start only from Rust's run-command message (native menu, Rust-shown boxes), which carries no secret; the host relays the Worker's calls to `app_handoff_call` and never holds a token; Worker-only execution for `apps.handoff` plugins, in-process registration refused; arming required by `status` and `chooseApp` but consumed only by the send; spoofing tests for `bridge.command`, `bridge.click`, synthetic key events, MCP, both tool paths, self-invocation, and `source` in input; official-only allowlist per rule 13 at registration and on every call, with the sideload tests; absent without both permissions; one pipeline or send per invocation, refused calls not counted; worker and in-process paths behave the same | Kimi |
 | 1C Native side | `apps/desktop/src-tauri/src/app_handoff/**`, `lib.rs` registration, `apps/desktop/src-tauri/build.rs` (register the new commands so their permissions are generated), `capabilities/app-handoff.json` (window `main` only) | Pure command-line builder tested for macOS and Windows from one host; Rust-held arming, authenticated invocation begin/finish, and the nonce-bound `app_handoff_call` endpoint per rule 2, with the binding tests listed there; Rust-held result session and Rebuild run in Rust per rule 16; companion pipeline runner per rules 11, 14, and 15 (tool resolved inside the app folder, symlink, junction, and `..` escapes refused, preflight version check, `inspect` only on the file `build` wrote, timeout kills the tree, output caps with concurrent draining, null stdin, cleared environment, no console window on Windows), tested with a stub tool on both platforms; app identity per rule 6 (hashes, signing identity, re-check before every launch); picker accepts only `.app` / `.exe` and refuses `.lnk`; temp path and cleanup tests (backslashes, 8.3 paths, reserved names); new `app_handoff` consent store per rule 5 (separate file, `schemaVersion`, `templateDigest` re-checked on every call, owner-only file on both platforms, unknown fields kept), with tests for disable, a changed pipeline, app changed, and revoke; the external-tools store untouched; app-changed detection; serde/Zod wire fixtures like `externalToolsWire.test.ts`; clippy clean on both `cfg` sides | Kimi |
 | 1D Desktop wiring | `apps/desktop/src/appHandoff/**`, plugin runtime hookup, Plugin Manager consent rows (own section, not the AI-tool rows), `apps/desktop/src/plugins/installPluginPackage.ts` and the update path (uninstall deletes rows; permission dropped on update deletes rows; install provenance recorded for rule 13) with their tests | Native message boxes for consent and warnings (no in-viewport dialog, §12); the host-owned **build confirmation dialog** (task 1H); status-line success; specific errors with paths only in host UI; consent visible and revocable; lifecycle tests for uninstall, update, and permission dropped | Kimi |
@@ -806,7 +804,7 @@ The picture-only fallback was considered and dropped (owner, 2026-11-20).
 
 For the owner:
 
-1. ~~**Release target.**~~ **Answered (owner, 2026-11-20): 1.3; changed (owner, 2026-11-23): ship the host capability in 1.2.3** (API 0.1.28; PR #468 reserves the preceding patch for stated hydrogen counts).
+1. ~~**Release target.**~~ **Answered (owner, 2026-11-20): 1.3; changed (owner, 2026-11-23): ship the host capability in 1.2.3** (API 0.1.29 in the 1.2.4 integration).
 2. ~~**How often to ask.**~~ **Answered (owner, 2026-11-20): one-time consent, then a
    message box only when something specific would be lost.** Consent is scoped to the plugin, app,
    and operation as described in rule 5.

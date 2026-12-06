@@ -60,19 +60,15 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * 0.1.26 adds optional request-bound document access, tool sessions, chemistry and depiction, and document-change events.
  * 0.1.27 adds optional machine-readable refusal fields, `reason` and `details`, on PluginWorkerErrorPayload,
  * PluginWorkerCapabilityError and PluginRequestError (first reason: `hydrogen_count_unrepresentable`).
- * 0.1.28 adds native app handoff and manifest-declared companion pipelines, gated by `apps.handoff` and `native.execute`.
- * 0.1.28 adds drawn X connection points to selection snapshots.
- * 0.1.28 adds the selected-molecule handoff graph and bond growth suggestions, and graph input to embed3d.
- * 0.1.28 adds companion warnings, host identity, selected atom IDs, connection point writes, and handoff success status.
- * 0.1.29 adds an optional bounded `retry` to `apps.runCompanion`: up to two alternative inputs under one
- *   confirmation, differing from the first only in atom coordinates and by at most 0.1 Å per atom, tried
- *   only after a completed attempt whose declared report row is a finite number other than the declared
- *   one, with `attempts` and `variant` in the result.
- * 0.1.30 adds declared companion parameters, named XYZ and CGD inputs and consented candidate batches,
- *   plus shared assistant tools with the `assistant.tools.share` permission.
- * 0.1.31 adds opt-in worker setup with scoped plugin storage and the native app chooser.
- * 0.1.32 adds persistent companion workspaces and manifest-declared JSON output paths.
- * 0.1.32 patch: `openCompanionOutput` can return the workspace-relative `filed` path on request.
+ * 0.1.28 changes no plugin-facing type. It restores the 0.1.26 insert-then-edit contract for an embedder
+ * that omits `onCommitted` and answers `getActiveDocument` with a promise: the host awaits that read once,
+ * right after the write, and pins the command's insertion by the identity it holds there.
+ * 0.1.29 adds native app handoff and manifest-declared companion pipelines, warnings, success status and host identity.
+ * Selection snapshots expose atom IDs and drawn X connection points. Commands can mark connection points, request
+ * handoff graphs and bond growth suggestions, and pass a graph to embed3d.
+ * Companion builds support bounded coordinate retries, parameters, named XYZ and CGD inputs, candidate batches,
+ * persistent workspaces, JSON output paths and an optional workspace-relative filed path from openCompanionOutput.
+ * Plugins can share assistant tools and declare a Worker setup hook with scoped storage and a native app chooser.
  *
  * The MINOR stays at 1 for both. For a 0.x release `isPluginApiVersionCompatible` treats the minor as
  * the compatibility boundary, so 0.2.0 would have made every plugin declaring `^0.1.0` — the NMR
@@ -82,7 +78,7 @@ import type { DocumentObject } from "@chemdraft/chem-core";
  * local structure recognition, `^0.1.7` for structure naming, `^0.1.8` for external tools), which this host satisfies and an
  * older one correctly does not.
  */
-export const PluginApiVersion = "0.1.32" as const;
+export const PluginApiVersion = "0.1.29" as const;
 
 // The public manifest extends the original handoff grammar. The native host compiles the
 // declarations and re-checks every request against the installed manifest before showing consent.

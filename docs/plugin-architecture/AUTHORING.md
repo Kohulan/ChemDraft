@@ -141,7 +141,7 @@ into core — e.g. `import type { ChemDraftDocument, DocumentPatch } from "@chem
 ```
 
 `apiVersion` in your manifest declares the SDK contract you target (`PluginApiVersion`, currently
-`0.1.32`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
+`0.1.29`). API 0.1.21 adds plugin chemistry properties and plugin assistant tools (#310).
 API 0.1.22 adds optional name-to-structure `source`, `matchedName` and `matchedCas` provenance for the offline name dictionary (#318).
 API 0.1.23 adds native wavy single bonds (#327).
 Set `MoleculeBond.display.bondStyle: "wavy"` only with `order: "single"`; the schema rejects other orders.
@@ -150,18 +150,15 @@ assign R/S there. The SDK exports `MoleculeBond` and `MoleculeBondDisplay`; plug
 should declare `^0.1.23`.
 API 0.1.24 adds reaction `arrowObjectIds`/`plusObjectIds` for shared scheme arrows and plus signs (#335),
 and binary CDX import/export (#316). API 0.1.25 adds optional bracketUsage, repeatCount and scoped crossingBondIds (#338 bracketed groups).
-API 0.1.28 adds [app handoff](#app-handoff), selection connection points, and handoff chemistry graphs.
-API 0.1.29 adds an optional [bounded companion retry](#bounded-companion-retry) to `runCompanion`.
-API 0.1.30 adds [companion parameters, named inputs, candidate batches, and shared-tool handoff](#0130).
-API 0.1.31 adds [installed plugin setup](#plugin-setup).
-API 0.1.32 adds [persistent companion workspaces and JSON output selection](#companion-workspaces).
-The 0.1.32 patch adds an opt-in workspace-relative `filed` path to `openCompanionOutput`.
 API 0.1.26 adds [request-bound plugin tools](#request-bound-plugin-tools), depiction, and document-change notifications.
 API 0.1.27 adds optional machine-readable [refusal fields](#refusal-reasons-and-details), `reason` and
 `details`, beside a refused call's code and message.
 API 0.1.28 changes nothing a plugin sees. It restores the 0.1.26 contract that a command may edit its
 own insertion when the embedding host omits `onCommitted` and returns the committed document
 asynchronously (see [Embedding hosts: object identity](#embedding-hosts-object-identity-123)).
+API 0.1.29 adds [app handoff](#app-handoff), selection connection points and handoff graphs,
+[bounded retries](#bounded-companion-retry), [shared assistant tools and companion batches](#shared-assistant-tools-and-companion-batches),
+[installed plugin setup](#plugin-setup), and [companion workspaces and JSON output selection](#companion-workspaces).
 API 0.1.20 adds optional `tableStyle.autoColumnMinEm`, the minimum auto column width in em. API 0.1.19 bounds panel reports: strings, collection sizes, aggregate work and UTF-8 JSON
 size are validated before a report is forwarded to the renderer (see [Panel report limits](#panel-report-limits)).
 API 0.1.17 adds optional `MoleculeBond.stereo: "either"` for an E/Z-unspecified double bond.
@@ -183,16 +180,13 @@ API 0.1.7 adds host-owned `context.chemistry.structureToName`; plugins that use 
 use it should declare `^0.1.6`. API 0.1.5 added command-scoped `context.images.requestImage`, 0.1.4 added
 `context.documents.applyPatch`, and 0.1.3 added the host-owned `context.dialogs.promptText`
 capability. API 0.1.9 adds `context.assistant` for request-scoped tools and MCP sessions.
-Existing `^0.1.0` through `^0.1.27` packages remain compatible, each on a host at or above the version
+Existing `^0.1.0` through `^0.1.28` packages remain compatible, each on a host at or above the version
 it declares.
 
 | API version | Additive capability | Permission |
 | --- | --- | --- |
-| 0.1.32 | Companion workspaces, JSON output selection, and an opt-in relative `filed` path | `apps.handoff` and `native.execute` |
-| 0.1.31 | Optional installed plugin setup hook | `plugin.storage` for settings, plus `apps.handoff` and `native.execute` for the app chooser |
-| 0.1.30 | Shared assistant tools, companion parameters, named inputs, and candidate batches | `assistant.tools.share` to contribute tools, plus `apps.handoff` and `native.execute` for handoff |
-| 0.1.29 | Optional bounded `retry` on `apps.runCompanion`, with `attempts` and `variant` in its result | No new permission; `apps.handoff` and `native.execute` as for 0.1.28 |
-| 0.1.28 | App handoff and companion pipelines, warnings and success status; host identity; selection connection points and atom IDs; handoff chemistry graphs, graph input to `embed3d`, and connection point writes | `apps.handoff` and `native.execute` for handoff; `selection.read` and `chemistry.compute` for handoff chemistry; `document.write` for connection point writes |
+| 0.1.29 | App handoff with warnings and success status, host identity, atom IDs, connection points, handoff graphs and graph input to `embed3d`. Companion pipelines support bounded retries, parameters, named inputs, candidate batches, workspaces, JSON output selection and the relative `filed` path. Plugins may declare setup and share assistant tools. | `apps.handoff` and `native.execute` for handoff and the setup chooser, `plugin.storage` for setup settings, `selection.read` and `chemistry.compute` for handoff chemistry, `document.write` for connection point writes, `assistant.tools.share` for shared tools |
+| 0.1.28 | No plugin-facing change: an embedder that omits `onCommitted` and returns the committed document asynchronously again lets a command edit its own insertion | No new permission |
 | 0.1.27 | Optional refusal `reason` and `details` on `PluginWorkerCapabilityError` and request failures (first reason: `hydrogen_count_unrepresentable`) | No new permission |
 | 0.1.26 | Request lifecycle, pinned document reads and patches, session-local tools, chemistry and depiction, and document-change notifications | Existing permissions, listed below |
 | 0.1.25 | Optional bracketUsage, repeatCount and crossingBondIds (scoped objectId/bondId references); legacy repeatUnit remains supported | No new permission |
@@ -209,14 +203,15 @@ it declares.
 
 ## App handoff
 
-Declare `apiVersion: "^0.1.28"` and both `apps.handoff` and `native.execute`.
+Declare `apiVersion: "^0.1.29"` and both `apps.handoff` and `native.execute`.
 Stable builds require an allowlisted plugin installed from its matching catalog repository with a
 verified checksum. ChemDraft (dev) also accepts hand-installed packages and legacy install records
 for allowlisted IDs. The native consent box explains when a hand-installed package is accepted only
 because this is a development build. Handoff plugins must run in a Worker. Their own user-started
-native menu commands and host-routed shared assistant tools can authorize handoff. An assistant-requested
-send or build needs native confirmation unless the user ticked **Remember this decision** for that plugin,
-app identity, and pipeline or file send. The saved approval or refusal also applies to matching menu runs.
+native menu commands and host-routed shared assistant tools can authorize handoff.
+The native Build and Send confirmations open with **Remember this decision** unchecked. With the
+box unchecked, the answer applies only to that invocation. Checking it saves either approval or
+refusal for the same plugin, app identity, and pipeline or file send, including assistant runs.
 The user can revoke either decision under **Plugins ▸ Add or Remove Plugins ▸ App handoff consents**.
 The host authenticates the Worker relay for that invocation. One invocation can send
 one file or run one pipeline. A shown host box consumes the allowance even when cancelled.
@@ -266,7 +261,7 @@ if (picked.status === "chosen") {
 ```
 
 The optional `context.host?.version` identifies the running ChemDraft version. Web hosts and hosts
-without a native version may omit `host`. In ordinary commands targeting `^0.1.28` or later,
+without a native version may omit `host`. In ordinary commands targeting `^0.1.29` or later,
 `selection.getSelection()` keeps the starting object and atom IDs and reads current molecule
 content from those objects. A second read can see X atoms added by the command. For earlier API
 versions, each read uses the current whole-object selection, which may change while a command runs.
@@ -308,7 +303,7 @@ plugin success summary.
 
 Companion pipelines are declared in the manifest's `companions` array, including an ID, relative
 macOS and Windows tool paths inside the chosen app, tested versions, ordered steps with arguments and
-timeouts, and named `combinations` or [parameters](#0130). The Windows tool must be an `.exe`. Start every pipeline with
+timeouts, and named `combinations` or [parameters](#shared-assistant-tools-and-companion-batches). The Windows tool must be an `.exe`. Start every pipeline with
 the `preflight` step and arguments `["capabilities", "--json"]`. Declare the XYZ inputs a companion
 step needs. When the pipeline declares combinations, the plugin supplies a declared combination
 ID. Host placeholders provide file paths and declared values. Each occupies a whole argument or
@@ -332,7 +327,7 @@ as success.
 
 ### Companion workspaces
 
-Declare `apiVersion: "^0.1.32"` and both handoff permissions. Use `{workspaceDir}` as a whole
+Declare `apiVersion: "^0.1.29"` and both handoff permissions. Use `{workspaceDir}` as a whole
 argument or after a fixed `key=` prefix. ChemDraft creates the directory on demand in its app
 data. Each plugin ID and companion pipeline ID has its own directory, which survives restarts and
 handoff cache cleanup. The companion app may write files there. Use distinct output paths for
@@ -366,7 +361,7 @@ in reports returned to the plugin.
 ```
 
 For a single build, pass `openOutput: true` to open the verified result. For a batch, use
-`apps.openCompanionOutput({ candidate: index })` in the same invocation. In the 0.1.32 patch, pass
+`apps.openCompanionOutput({ candidate: index })` in the same invocation. Pass
 `includeFiled: true` to receive `filed` on a successful workspace open, for example
 `"Filed results/framework.cif"`. The path is relative to the workspace, uses `/` on both platforms,
 and can be shown in a saved-file message. Requests without `includeFiled` keep the original result
@@ -378,15 +373,15 @@ select their last declared temporary output and use the macOS open-document even
 On Windows, ChemDraft passes the file path directly to the verified executable.
 `{outputFile:ext}` and `{previousOutput}` control temporary pipeline files.
 
-### 0.1.30
+### Shared assistant tools and companion batches
 
-Declare `apiVersion: "^0.1.30"`, `assistant.tools.share`, and `contributes.assistantTools` to make
+Declare `apiVersion: "^0.1.29"`, `assistant.tools.share`, and `contributes.assistantTools` to make
 up to eight tools available to other plugins' assistant MCP sessions. Register `onAssistantToolCall`
 in your Worker to handle them. The session catalog accommodates up to 48 tools including host and
 session-local tools. Each shared tool can set `timeoutSeconds` between 1 and 600, with a default of
 120. See [Shared assistant tools](shared-assistant-tools.md) for the manifest and handler contract.
 
-Declare `apiVersion: "^0.1.30"` and both handoff permissions to use the companion additions. A pipeline can
+Declare `apiVersion: "^0.1.29"` and both handoff permissions to use the companion additions. A pipeline can
 declare up to eight `parameters` alongside `combinations` or by themselves. Each parameter has `name`,
 `label`, `pattern`, and `maxLength`. Use a lowercase ASCII letter followed by at most 31 ASCII letters
 or digits for the name. Labels are plain text
@@ -513,7 +508,7 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   companion step has started: one stopped before that (the time limit, revoked consent, an ended
   menu click, quitting) is not counted, and its failure carries the counts of the attempts that ran.
   A failure on a later attempt is returned as that failure, never as an earlier attempt's success. Requests without `retry` return
-  results without these fields, exactly as in 0.1.28.
+  results without these fields.
 
 The plugin judges the final result itself and applies the same judgement to every variant.
 
@@ -1608,7 +1603,7 @@ shimmed. This grants no additional permissions or network access.
 
 ### Plugin setup
 
-Declare `apiVersion: "^0.1.31"` and `setup: true` in your manifest and supply
+Declare `apiVersion: "^0.1.29"` and `setup: true` in your manifest and supply
 `onSetup?: (context: PluginSetupContext) => void | Promise<void>` in the worker registration.
 ChemDraft runs setup after installing or updating the package and retries incomplete setup on the next
 enable or app launch. In Add or Remove Plugins, users can select **Set Up <plugin name>…** to run it again.
