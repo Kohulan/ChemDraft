@@ -15581,6 +15581,47 @@ export function MainWindow({
     releaseGesturePointer(drag.pointerId);
   }, [releaseGesturePointer]);
 
+  /** Abandon an in-flight corner-radius drag, restoring its start document. False when none is held. */
+  const cancelGraphicCornerRadiusDrag = useCallback((): boolean => {
+    const graphicCornerRadiusDrag = graphicCornerRadiusDragRef.current;
+    if (!graphicCornerRadiusDrag) {
+      return false;
+    }
+    replacePresentDocument(graphicCornerRadiusDrag.startDocument);
+    graphicCornerRadiusDragRef.current = null;
+    setGraphicCornerRadiusReadout(undefined);
+    releaseGesturePointer(graphicCornerRadiusDrag.pointerId);
+    setStatus("Corner radius canceled");
+    return true;
+  }, [releaseGesturePointer, replacePresentDocument]);
+
+  /** Abandon an in-flight Pencil or Brush stroke, restoring its start document. False when none is held. */
+  const cancelFreehandArtDrag = useCallback((): boolean => {
+    const freehandArtDrag = freehandArtDragRef.current;
+    if (!freehandArtDrag) {
+      return false;
+    }
+    replacePresentDocument(freehandArtDrag.startDocument);
+    clearNativeFreehandArtDrag();
+    setStatus(freehandArtStatusLabel(freehandArtDrag.commandId));
+    return true;
+  }, [clearNativeFreehandArtDrag, replacePresentDocument]);
+
+  /** Abandon an in-flight 3D tilt, restoring its start document and part. False when none is held. */
+  const cancelProjectedPlaneTiltDrag = useCallback((): boolean => {
+    const projectedPlaneTiltDrag = projectedPlaneTiltDragRef.current;
+    if (!projectedPlaneTiltDrag) {
+      return false;
+    }
+    projectedPlaneTiltMachineRef.current = initialInteractionState();
+    if (!projectedPlaneTiltDrag.spin3dModel) replacePresentDocument(projectedPlaneTiltDrag.startDocument);
+    setSelectedNativeMoleculePart(projectedPlaneTiltDrag.target);
+    clearProjectedPlaneTiltDrag();
+    setProjectedPlaneTiltReadout(undefined);
+    setStatus("3D rotate canceled");
+    return true;
+  }, [clearProjectedPlaneTiltDrag, replacePresentDocument, setSelectedNativeMoleculePart]);
+
   useEffect(() => installPopoverEscapeRouting(() => Boolean(
     activeAtomLabelEditRef.current || activeTextEditObjectIdRef.current || tableCellEditRef.current
   )), []);
@@ -15705,22 +15746,14 @@ export function MainWindow({
       }
 
       if (event.key === "Escape" && graphicCornerRadiusDragRef.current) {
-        const graphicCornerRadiusDrag = graphicCornerRadiusDragRef.current;
         event.preventDefault();
-        replacePresentDocument(graphicCornerRadiusDrag.startDocument);
-        graphicCornerRadiusDragRef.current = null;
-        setGraphicCornerRadiusReadout(undefined);
-        releaseGesturePointer(graphicCornerRadiusDrag.pointerId);
-        setStatus("Corner radius canceled");
+        cancelGraphicCornerRadiusDrag();
         return;
       }
 
       if (event.key === "Escape" && freehandArtDragRef.current) {
-        const freehandArtDrag = freehandArtDragRef.current;
         event.preventDefault();
-        replacePresentDocument(freehandArtDrag.startDocument);
-        clearNativeFreehandArtDrag();
-        setStatus(freehandArtStatusLabel(freehandArtDrag.commandId));
+        cancelFreehandArtDrag();
         return;
       }
 
@@ -15756,14 +15789,8 @@ export function MainWindow({
       }
 
       if (event.key === "Escape" && projectedPlaneTiltDragRef.current) {
-        const projectedPlaneTiltDrag = projectedPlaneTiltDragRef.current;
         event.preventDefault();
-        projectedPlaneTiltMachineRef.current = initialInteractionState();
-        if (!projectedPlaneTiltDrag.spin3dModel) replacePresentDocument(projectedPlaneTiltDrag.startDocument);
-        setSelectedNativeMoleculePart(projectedPlaneTiltDrag.target);
-        clearProjectedPlaneTiltDrag();
-        setProjectedPlaneTiltReadout(undefined);
-        setStatus("3D rotate canceled");
+        cancelProjectedPlaneTiltDrag();
         return;
       }
 
@@ -15897,6 +15924,9 @@ export function MainWindow({
     cancelSelectionPointerGesture,
     cancelMechanismArrowDrag,
     cancelNativePlacementDrag,
+    cancelGraphicCornerRadiusDrag,
+    cancelFreehandArtDrag,
+    cancelProjectedPlaneTiltDrag,
     clearNativeFreehandArtDrag,
     clearNativePathArtDraw,
     clearProjectedPlaneTiltDrag,
