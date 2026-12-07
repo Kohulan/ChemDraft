@@ -314,7 +314,7 @@ function screwAxis(before: string): boolean {
  * `Saved:/Users/x`, `C:/x`, `./x`, `C%3A/x`), except after a screw axis such as `P2(1)/c`; the host
  * refuses exactly the same labels. Redaction replaces the home, temporary and run folders with
  * `[local path removed]` at folder boundaries only: where such a folder starts the text or follows a
- * character other than a letter or digit, and ends it or is followed by a separator. A known folder
+ * character other than a letter or digit. A known folder
  * ends at end of text, a separator, whitespace, a control character, a quote, or one of
  * `, ; : = < > | ) ] } ? # &`. It reads percent-encoded text as decoded and keeps the rest of
  * the path, so every label it could rewrite is refused here.

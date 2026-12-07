@@ -333,8 +333,11 @@ as success.
 `CHEMDRAFT_TRACE_APP_HANDOFF=1` and it writes one line to stderr for each traced event, in the
 form `[app handoff +<ms>ms] <event> (<file>:<line>:<column>)`: the milliseconds since the first
 traced event, a fixed event name, and the place in ChemDraft's source that recorded it. The trace
-follows the menu arming lifecycle of a handoff (arming, dispatch, submission claim, presentation
-and retirement, plus the reasons an arming is refused), not every step of a handoff. The lines hold no
+follows the menu arming lifecycle of a handoff (a menu click armed, dispatch begun, submission
+claimed, presentation authorized, an arm retired, and the refusals that come after a click is
+armed: a dispatch, capability call, submission or presentation that is refused or ended). It does
+not record a menu click that arms nothing because arming is closed or the app is shutting down, and
+it does not record every step of a handoff. The lines hold no
 paths, file contents or document data, so they can be attached to a bug report as they are. Any
 other value, or none, leaves the trace off. On macOS, run the app's binary from Terminal, for
 example `CHEMDRAFT_TRACE_APP_HANDOFF=1 /Applications/ChemDraft.app/Contents/MacOS/chemdraft`. On
