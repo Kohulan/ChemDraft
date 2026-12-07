@@ -155,60 +155,77 @@ const PLANE_TOLERANCE: f64 = 1e-4;
 /// The least root-mean-square spread, in ångströms, of a near-planar neighbourhood along its
 /// second principal axis. A thinner neighbourhood describes a line or a point, not a plane.
 const MIN_PLANE_SPREAD: f64 = 1e-3;
-/// Cyclic Jacobi sweeps for a 3x3 covariance. Convergence is quadratic, so a few sweeps reach
-/// machine precision; the fixed bound keeps the cost constant.
+/// The farthest any ligand of a near-planar centre may lie from that centre, in ångströms.
+/// Generous for any real bond; a wider neighbourhood is declined rather than judged.
+const MAX_LIGAND_DISTANCE: f64 = 10.0;
+/// Cyclic one-sided Jacobi sweeps for an n x 3 matrix. Convergence is quadratic, so a few
+/// sweeps reach machine precision; the fixed bound keeps the cost constant.
 const JACOBI_SWEEPS: usize = 32;
 
 enum Stereo {
     Tetrahedron([usize; 4]),
     DoubleBond([usize; 4]),
     Axial([usize; 4]),
-    /// Points that must stay within `PLANE_TOLERANCE` of their least-squares plane. The plane is
-    /// fitted afresh to each coordinate set (see `plane_fit`).
+    /// A centre followed by its ligands. Every point must stay within `PLANE_TOLERANCE` of their
+    /// least-squares plane, which is fitted afresh to each coordinate set (see `plane_fit`), and
+    /// every ligand within `MAX_LIGAND_DISTANCE` of the centre.
     Plane(Vec<usize>),
 }
 
-fn squared(a: Point) -> f64 {
-    dot(a, a)
+/// Whether every point after the first lies within `MAX_LIGAND_DISTANCE` of the first.
+fn within_reach(points: &[usize], positions: &[Point]) -> bool {
+    let Some(&centre) = points.first() else {
+        return false;
+    };
+    points
+        .iter()
+        .all(|&i| distance(&positions[i], &positions[centre]) <= MAX_LIGAND_DISTANCE)
 }
 
-/// Eigenvalues and unit eigenvectors of a symmetric 3x3 matrix by cyclic Jacobi rotations.
-/// `vectors[k]` belongs to `values[k]`. The input must be finite.
-fn symmetric_eigen(mut a: [[f64; 3]; 3]) -> ([f64; 3], [Point; 3]) {
-    // Columns of `v` accumulate the rotations, so column k is the k-th eigenvector.
+/// Singular values and right singular vectors of the n x 3 matrix whose rows are `rows`, by
+/// cyclic one-sided Jacobi rotations applied to the matrix itself, so small singular values keep
+/// their accuracy instead of being squared as in the covariance. `vectors[k]` belongs to
+/// `values[k]`. The input must be finite and of moderate magnitude.
+fn singular_values(mut rows: Vec<Point>) -> ([f64; 3], [Point; 3]) {
+    // Columns of `v` accumulate the rotations, so column k is the k-th right singular vector.
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..JACOBI_SWEEPS {
-        if a[0][1] == 0.0 && a[0][2] == 0.0 && a[1][2] == 0.0 {
-            break;
-        }
+        let mut rotated = false;
         for (p, q) in [(0, 1), (0, 2), (1, 2)] {
-            if a[p][q] == 0.0 {
+            let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
+            for row in &rows {
+                alpha += row[p] * row[p];
+                beta += row[q] * row[q];
+                gamma += row[p] * row[q];
+            }
+            if gamma == 0.0 || gamma.abs() <= f64::EPSILON * (alpha * beta).sqrt() {
                 continue;
             }
-            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
-            // The smaller rotation angle; `hypot` keeps a huge `theta` from overflowing.
-            let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
+            rotated = true;
+            let zeta = (beta - alpha) / (2.0 * gamma);
+            // The smaller rotation angle; `hypot` keeps a huge `zeta` from overflowing.
+            let t = zeta.signum() / (zeta.abs() + zeta.hypot(1.0));
             let c = 1.0 / t.hypot(1.0);
             let s = t * c;
-            for row in a.iter_mut().chain(v.iter_mut()) {
+            for row in rows.iter_mut().chain(v.iter_mut()) {
                 let (kp, kq) = (row[p], row[q]);
                 row[p] = c * kp - s * kq;
                 row[q] = s * kp + c * kq;
             }
-            let (row_p, row_q) = (a[p], a[q]);
-            a[p] = [0, 1, 2].map(|k| c * row_p[k] - s * row_q[k]);
-            a[q] = [0, 1, 2].map(|k| s * row_p[k] + c * row_q[k]);
-            a[p][q] = 0.0;
-            a[q][p] = 0.0;
+        }
+        if !rotated {
+            break;
         }
     }
-    let values = [a[0][0], a[1][1], a[2][2]];
+    let values = [0, 1, 2].map(|k| rows.iter().map(|row| row[k] * row[k]).sum::<f64>().sqrt());
     let vectors = [0, 1, 2].map(|k| [v[0][k], v[1][k], v[2][k]]);
     (values, vectors)
 }
 
 /// The least-squares plane through `points`: its centroid, its unit normal, and the
-/// root-mean-square spread along its second principal axis. `None` when any value is not finite.
+/// root-mean-square spread along its second principal axis, all in ångströms. The fit runs on
+/// coordinates centred on the centroid and scaled by their largest extent. `None` when any value
+/// is not finite or the points coincide.
 fn plane_fit(points: &[usize], positions: &[Point]) -> Option<(Point, Point, f64)> {
     if points.len() < 3 {
         return None;
@@ -221,24 +238,30 @@ fn plane_fit(points: &[usize], positions: &[Point]) -> Option<(Point, Point, f64
         }
     }
     let centroid = centroid.map(|sum| sum / count);
-    let mut covariance = [[0.0; 3]; 3];
-    for &i in points {
-        let offset = difference(positions[i], centroid);
-        for (row, a) in covariance.iter_mut().zip(offset) {
-            for (entry, b) in row.iter_mut().zip(offset) {
-                *entry += a * b / count;
-            }
-        }
-    }
-    if covariance.iter().flatten().any(|value| !value.is_finite()) {
+    let offsets: Vec<Point> = points
+        .iter()
+        .map(|&i| difference(positions[i], centroid))
+        .collect();
+    if offsets.iter().flatten().any(|value| !value.is_finite()) {
         return None;
     }
-    let (values, vectors) = symmetric_eigen(covariance);
+    let scale = offsets
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let scaled = offsets
+        .iter()
+        .map(|offset| offset.map(|value| value / scale))
+        .collect();
+    let (values, vectors) = singular_values(scaled);
     let mut order = [0, 1, 2];
     order.sort_unstable_by(|&a, &b| values[a].total_cmp(&values[b]));
     let normal = vectors[order[0]];
-    let length = squared(normal).sqrt();
-    let spread = values[order[1]].max(0.0).sqrt();
+    let length = dot(normal, normal).sqrt();
+    let spread = values[order[1]] * scale / count.sqrt();
     if !length.is_finite() || length == 0.0 || !spread.is_finite() {
         return None;
     }
@@ -246,7 +269,7 @@ fn plane_fit(points: &[usize], positions: &[Point]) -> Option<(Point, Point, f64
 }
 
 impl Stereo {
-    /// A near-planar check over `points`.
+    /// A near-planar check over `points`, the centre first.
     fn plane(points: Vec<usize>) -> Result<Self, &'static str> {
         if points.len() < 3 || points.len() > MAX_PLANE_DEGREE + 1 {
             return Err(AMBIGUOUS_STEREO);
@@ -257,6 +280,9 @@ impl Stereo {
     fn sign(&self, positions: &[Point]) -> Result<Option<bool>, &'static str> {
         let value = match self {
             Self::Plane(points) => {
+                if !within_reach(points, positions) {
+                    return Err(AMBIGUOUS_STEREO);
+                }
                 let (centroid, normal, spread) =
                     plane_fit(points, positions).ok_or(AMBIGUOUS_STEREO)?;
                 if spread < MIN_PLANE_SPREAD {
@@ -359,22 +385,32 @@ fn stereo_checks(
             _ => continue,
         };
         // Preserve every element's drawn handedness, even for an ordinary pyramidal amine.
-        // A planar original with three neighbours has no handedness to preserve. With four or
-        // more, an alternative must remain planar because its configuration is ambiguous.
+        // A planar original with three neighbours has no handedness to preserve. With four, an
+        // alternative must remain planar because its configuration is ambiguous. With five or
+        // more, a centre whose whole neighbourhood fits one plane is judged by that plane alone;
+        // any other must keep the drawn handedness of its first three neighbours.
         let centre = Stereo::Tetrahedron(indices);
         let sign = centre.sign(origin)?;
-        if sign.is_some() || adjacent.len() >= 4 {
-            checks.push((centre, sign));
-        }
-        if sign.is_none() && adjacent.len() >= 5 {
+        if adjacent.len() >= 5 {
             if adjacent.len() > MAX_PLANE_DEGREE {
                 return Err(AMBIGUOUS_STEREO);
             }
-            let mut points = vec![indices[0], indices[1], indices[2], i];
-            points.extend_from_slice(&adjacent[3..]);
+            let mut points = vec![i];
+            points.extend_from_slice(adjacent);
+            if !within_reach(&points, origin) {
+                return Err(AMBIGUOUS_STEREO);
+            }
             let plane = Stereo::plane(points)?;
-            plane.sign(origin)?;
-            checks.push((plane, None));
+            if plane.sign(origin).is_ok() {
+                checks.push((plane, None));
+                continue;
+            }
+            if sign.is_none() {
+                return Err(AMBIGUOUS_STEREO);
+            }
+        }
+        if sign.is_some() || adjacent.len() >= 4 {
+            checks.push((centre, sign));
         }
     }
     let interior = |i: usize| double_degree[i] == 2 && neighbours[i].len() == 2;
@@ -898,6 +934,109 @@ mod tests {
             check(&rotated(SQUARE, 0.7, 0.3), vec![lifted]).unwrap_err(),
             AMBIGUOUS_STEREO
         );
+    }
+
+    // Five ligands on 2 Å arms around an in-plane Fe.
+    const WHEEL: &str = "6\n\nFe 0 0 0\nCl 2 0 0\nCl 0 2 0\nCl -2 0 0\nCl 0 -2 0\nCl 1.4142 1.4142 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+
+    // Moves every atom of `first` by `offset`.
+    fn shifted(first: &str, offset: Point) -> String {
+        let mut lines: Vec<_> = first.split('\n').map(str::to_owned).collect();
+        let count = lines[0].parse::<usize>().unwrap();
+        for line in &mut lines[2..2 + count] {
+            let atom = atom(line).unwrap();
+            let [x, y, z] = atom.position;
+            *line = format!(
+                "{} {} {} {}",
+                atom.element,
+                x + offset[0],
+                y + offset[1],
+                z + offset[2]
+            );
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn near_planar_centre_moved_within_the_tolerance_is_judged_by_its_plane() {
+        // The tetrahedron of the centre and its first three ligands reaches 0.000107 Å³, while
+        // every point stays within 0.0000667 Å of the fitted plane.
+        let moved = WHEEL.replace("Fe 0 0 0", "Fe 0 0 0.00008");
+        assert!(check(WHEEL, vec![moved.clone()]).is_ok());
+        let plane = plane_of(WHEEL, 0).unwrap();
+        assert!(matches!(plane, Stereo::Plane(ref points) if points[0] == 0));
+        assert_eq!(plane.sign(&positions(WHEEL, &moved, 6).unwrap()), Ok(None));
+        for height in ["0.0002", "0.02", "-0.02"] {
+            let lifted = WHEEL.replace("Fe 0 0 0", &format!("Fe 0 0 {height}"));
+            assert_eq!(
+                check(WHEEL, vec![lifted]).unwrap_err(),
+                AMBIGUOUS_STEREO,
+                "{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn collinear_points_far_apart_have_no_second_axis() {
+        let positions: Vec<Point> = (0..6)
+            .map(|k| {
+                let t = f64::from(k) * 10_000.0;
+                [t, 4.0 * t, 9.0 * t]
+            })
+            .collect();
+        let points: Vec<usize> = (0..6).collect();
+        let (_, _, spread) = plane_fit(&points, &positions).unwrap();
+        assert!(spread < 1e-9, "{spread}");
+        assert_eq!(
+            Stereo::plane(points).unwrap().sign(&positions),
+            Err(AMBIGUOUS_STEREO)
+        );
+    }
+
+    #[test]
+    fn translated_and_rotated_planar_sets_are_accepted() {
+        let moved = WHEEL.replace("Fe 0 0 0", "Fe 0 0 0.00008");
+        for offset in [[0.0, 0.0, 0.0], [1000.0, -2500.0, 400.0], [-1e5, 3e4, 7e4]] {
+            for (angle, turn) in [(0.0, 0.0), (0.7, 0.3), (1.2, -2.0)] {
+                let first = shifted(&rotated(WHEEL, angle, turn), offset);
+                let retry = shifted(&rotated(&moved, angle, turn), offset);
+                assert!(
+                    check(&first, vec![translated(&first), retry]).is_ok(),
+                    "{offset:?} {angle}"
+                );
+                let lifted = shifted(
+                    &rotated(&WHEEL.replace("Fe 0 0 0", "Fe 0 0 0.02"), angle, turn),
+                    offset,
+                );
+                assert_eq!(
+                    check(&first, vec![lifted]).unwrap_err(),
+                    AMBIGUOUS_STEREO,
+                    "{offset:?} {angle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_planar_neighbour_beyond_reach_is_declined() {
+        let near = WHEEL.replace("Cl 1.4142 1.4142 0", "Cl 6.7 6.7 0");
+        assert!(check(&near, vec![translated(&near)]).is_ok());
+        let far = WHEEL.replace("Cl 1.4142 1.4142 0", "Cl 7.5 7.5 0");
+        assert_eq!(
+            check(&far, vec![translated(&far)]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+        // A non-planar centre with a distant ligand is declined as well.
+        let tilted = far.replace("Cl 0 -2 0", "Cl 0 -2 1");
+        assert_eq!(
+            check(&tilted, vec![translated(&tilted)]).unwrap_err(),
+            AMBIGUOUS_STEREO
+        );
+        // The bound also holds for a retry that carries a ligand past it.
+        let edge = WHEEL.replace("Cl 1.4142 1.4142 0", "Cl 7.06 7.06 0");
+        assert!(check(&edge, vec![translated(&edge)]).is_ok());
+        let pushed = edge.replace("Cl 7.06 7.06 0", "Cl 7.1 7.1 0");
+        assert_eq!(check(&edge, vec![pushed]).unwrap_err(), AMBIGUOUS_STEREO);
     }
 
     #[test]
