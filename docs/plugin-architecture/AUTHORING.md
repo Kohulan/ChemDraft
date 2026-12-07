@@ -512,10 +512,22 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   position in the first input, and each alternative must move at least one atom from where every
   earlier input has it. Alternatives are refused when the first input has no bond records, or when
   the host detects a changed or near-planar double-bond or allene configuration. It also checks every
-  atom with three or more bonded neighbours, regardless of element, and refuses an alternative that
-  inverts or flattens a centre non-planar in the first input. Three-coordinate centres near-planar in
-  the first input are skipped; centres with four or more neighbours near-planar in the first input
-  must keep every ligand near the plane.
+  atom with three or more bonded neighbours, regardless of element, by a signed volume in Å³ that
+  counts as near-planar at 1e-4 or less; "first three neighbours" means the three with the lowest
+  atom numbers.
+  - **Three neighbours:** the volume of the first three neighbours relative to the centre. A centre
+    near-planar in the first input is skipped; any other must keep the volume's sign.
+  - **Four neighbours:** the signed volume of the four neighbours. Each alternative must keep its
+    sign, and a centre near-planar in the first input must stay near-planar.
+  - **Five or more neighbours:** a centre with more than 24 neighbours, or with a neighbour farther
+    than 10 Å from it in the first input, is declined. When the centre and all its neighbours lie
+    within 1e-4 Å of one least-squares plane fitted to them in the first input, the centre is judged
+    by that plane alone: in each alternative every one of those points must lie within 1e-4 Å of
+    the plane fitted afresh to the alternative's coordinates, and every neighbour within 10 Å of the
+    centre. A neighbourhood whose root-mean-square spread along its second principal axis is under
+    0.001 Å is a line, not a plane. Any other centre is judged like a three-neighbour one by its
+    first three neighbours, and is declined when that volume is near-planar in the first input.
+
   Before anything is shown or run, the host refuses any other request with
   `bad-param`.
 - **Condition.** `when` is data, not code: a declared step ID, a row label of 1–80 plain characters
