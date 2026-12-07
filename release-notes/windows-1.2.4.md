@@ -6,7 +6,7 @@ ChemDraft 1.2.4 fixes floating toolbars at larger Windows Text sizes, keeps ster
 - Pasting a 3D MOL keeps its wedges and E/Z, and refuses what it cannot verify.
 - Move, rotate, Clean Up and similar commands refuse to change an element, charge, bond or stereocenter.
 - Pasted MOL text keeps radicals and stated hydrogen counts.
-- Fusing a benzene onto a bond no longer rewrites the molecule's other rings.
+- Fusing a benzene onto a bond leaves unrelated rings elsewhere in the molecule unchanged.
 - Undo and Redo name the right action on the status line, and wait while a drag is held.
 
 Full release notes: https://github.com/jgassens/ChemDraft/releases/tag/v1.2.4
