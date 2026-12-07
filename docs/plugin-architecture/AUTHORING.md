@@ -516,9 +516,11 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   counts as near-planar at 1e-4 or less; "first three neighbours" means the three with the lowest
   atom numbers.
   - **Three neighbours:** the volume of the first three neighbours relative to the centre. A centre
-    near-planar in the first input is skipped; any other must keep the volume's sign.
-  - **Four neighbours:** the signed volume of the four neighbours. Each alternative must keep its
-    sign, and a centre near-planar in the first input must stay near-planar.
+    near-planar in the first input is skipped. Any other must, in each alternative, keep the sign
+    of that volume and stay above 1e-4 Å³ in absolute value.
+  - **Four neighbours:** the signed volume of the four neighbours. A centre near-planar in the first
+    input must stay near-planar (1e-4 Å³ or less in absolute value). Any other must, in each
+    alternative, keep the sign of that volume and stay above 1e-4 Å³ in absolute value.
   - **Five or more neighbours:** a centre with more than 24 neighbours, or with a neighbour farther
     than 10 Å from it in the first input, is declined. When the centre and all its neighbours lie
     within 1e-4 Å of one least-squares plane fitted to them in the first input, the centre is judged
@@ -526,7 +528,9 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
     the plane fitted afresh to the alternative's coordinates, and every neighbour within 10 Å of the
     centre. A neighbourhood whose root-mean-square spread along its second principal axis is under
     0.001 Å is a line, not a plane. Any other centre is judged like a three-neighbour one by its
-    first three neighbours, and is declined when that volume is near-planar in the first input.
+    first three neighbours: it is declined when that volume is near-planar in the first input, and
+    otherwise must, in each alternative, keep the sign of that volume and stay above 1e-4 Å³ in
+    absolute value.
 
   Before anything is shown or run, the host refuses any other request with
   `bad-param`.

@@ -3381,6 +3381,21 @@ fn every_accepted_retry_label_survives_report_redaction() {
     }
 }
 
+/// A literal match and a decoded match that overlap are replaced as one span, so the decoded
+/// match is not cut short by the literal one; separate matches are replaced separately.
+#[test]
+fn report_redaction_merges_overlapping_literal_and_decoded_matches() {
+    let roots = runner::RunRoots::local(&["/Volumes/Work/%2FUsers", "/Users/alice"]);
+    assert_eq!(
+        roots.redact("/Volumes/Work/%2FUsers/alice/file"),
+        "[local path removed]/file"
+    );
+    assert_eq!(
+        roots.redact("/Volumes/Work/%2FUsers/bob and %2FUsers%2Falice%2Fx"),
+        "[local path removed]/bob and [local path removed]%2Fx"
+    );
+}
+
 /// Known folders inside URLs, after a diagnostic prefix, or in a backslashed file URL are
 /// replaced in values and refused as keys; other URL paths and prose slashes stay whole.
 #[test]

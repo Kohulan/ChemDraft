@@ -1226,54 +1226,77 @@ impl RunRoots {
     /// a character that cannot continue a file name (anything but a letter, digit, `-`, `_`, `.`
     /// or `%`); a drive root such as `D:\` counts only when a separator follows the drive.
     /// Matching ignores case, reads `/` and `\` alike, and lets a run of separators stand for one,
-    /// so `C:\\Users\\x` is still `C:\Users\x`. At one position the longest folder wins. One
-    /// pass: each position of each reading is compared once with each folder.
+    /// so `C:\\Users\\x` is still `C:\Users\x`. At one position the longest folder wins. Each
+    /// reading is scanned once, each position compared once with each folder; the matches of
+    /// both readings, in original byte offsets, are merged where they overlap or touch, and each
+    /// merged span is replaced once.
     pub(super) fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.roots.is_empty() {
             return Cow::Borrowed(text);
         }
         let literal = units(text, false);
         let decoded = units(text, true);
+        let literal_len = literal.len();
+        let literal = self.spans(text, &literal);
         // Without a percent escape the decoded reading is the literal one.
-        let decoded = (decoded.len() != literal.len()).then_some(decoded);
-        let offset =
-            |units: &[Unit], index: usize| units.get(index).map_or(text.len(), |unit| unit.offset);
+        let decoded = if decoded.len() != literal_len {
+            self.spans(text, &decoded)
+        } else {
+            Vec::new()
+        };
+        // Both lists are in order; take the earlier start of the two each time.
+        let (mut literal, mut decoded) = (
+            literal.into_iter().peekable(),
+            decoded.into_iter().peekable(),
+        );
+        let spans = std::iter::from_fn(|| match (literal.peek(), decoded.peek()) {
+            (Some(a), Some(b)) if b < a => decoded.next(),
+            (Some(_), _) => literal.next(),
+            _ => decoded.next(),
+        });
         let mut redacted = String::new();
         let mut copied = 0;
-        let mut index = 0;
-        // The decoded unit at or after `literal[index]`.
-        let mut decoded_index = 0;
-        while index < literal.len() {
-            step();
-            let at = literal[index].offset;
-            let mut end = self.end(&literal, index).map(|end| offset(&literal, end));
-            if let Some(decoded) = &decoded {
-                while decoded_index < decoded.len() && decoded[decoded_index].offset < at {
-                    decoded_index += 1;
+        let mut merged: Option<(usize, usize)> = None;
+        // Spans that overlap or touch are replaced once, as one.
+        for (at, end) in spans {
+            match &mut merged {
+                Some((_, last)) if at <= *last => *last = (*last).max(end),
+                _ => {
+                    if let Some((from, to)) = merged.replace((at, end)) {
+                        redacted.push_str(&text[copied..from]);
+                        redacted.push_str(REDACTED_PATH);
+                        copied = to;
+                    }
                 }
-                if offset(decoded, decoded_index) == at {
-                    let decoded_end = self
-                        .end(decoded, decoded_index)
-                        .map(|end| offset(decoded, end));
-                    end = end.max(decoded_end);
-                }
-            }
-            if let Some(end) = end {
-                redacted.push_str(&text[copied..at]);
-                redacted.push_str(REDACTED_PATH);
-                copied = end;
-                while index < literal.len() && literal[index].offset < end {
-                    index += 1;
-                }
-            } else {
-                index += 1;
             }
         }
-        if copied == 0 {
+        let Some((from, to)) = merged else {
             return Cow::Borrowed(text);
-        }
+        };
+        redacted.push_str(&text[copied..from]);
+        redacted.push_str(REDACTED_PATH);
+        copied = to;
         redacted.push_str(&text[copied..]);
         Cow::Owned(redacted)
+    }
+
+    /// The byte spans of `text` where one reading of it, `units`, spells a private folder, in
+    /// order. After a match the scan resumes at its end, so spans of one reading never overlap.
+    fn spans(&self, text: &str, units: &[Unit]) -> Vec<(usize, usize)> {
+        let offset = |index: usize| units.get(index).map_or(text.len(), |unit| unit.offset);
+        let mut spans = Vec::new();
+        let mut index = 0;
+        while index < units.len() {
+            step();
+            match self.end(units, index) {
+                Some(end) => {
+                    spans.push((units[index].offset, offset(end)));
+                    index = end.max(index + 1);
+                }
+                None => index += 1,
+            }
+        }
+        spans
     }
 
     /// The unit end of the longest folder starting at unit `at` of one reading of the text, or
