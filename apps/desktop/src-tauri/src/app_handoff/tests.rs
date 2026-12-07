@@ -3396,6 +3396,18 @@ fn report_redaction_merges_overlapping_literal_and_decoded_matches() {
     );
 }
 
+/// A match that starts inside an earlier match of the same reading and extends it is still found,
+/// so a chain of three overlapping folders is replaced as one span.
+#[test]
+fn report_redaction_merges_a_chain_of_matches_within_one_reading() {
+    let roots = runner::RunRoots::local(&["/aa/bb", "/bb/cc%20", "/cc%20/dd"]);
+    assert_eq!(
+        roots.redact("%2Faa//bb//cc%20/dd/file"),
+        "[local path removed]/file"
+    );
+    assert_eq!(roots.redact("/bb//cc%20//dd/x"), "[local path removed]/x");
+}
+
 /// Known folders inside URLs, after a diagnostic prefix, or in a backslashed file URL are
 /// replaced in values and refused as keys; other URL paths and prose slashes stay whole.
 #[test]

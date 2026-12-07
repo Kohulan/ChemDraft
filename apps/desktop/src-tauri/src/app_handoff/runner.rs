@@ -1227,9 +1227,9 @@ impl RunRoots {
     /// or `%`); a drive root such as `D:\` counts only when a separator follows the drive.
     /// Matching ignores case, reads `/` and `\` alike, and lets a run of separators stand for one,
     /// so `C:\\Users\\x` is still `C:\Users\x`. At one position the longest folder wins. Each
-    /// reading is scanned once, each position compared once with each folder; the matches of
-    /// both readings, in original byte offsets, are merged where they overlap or touch, and each
-    /// merged span is replaced once.
+    /// reading is scanned once, every position (inside an earlier match too) compared once with
+    /// each folder; the matches of both readings, in original byte offsets, are merged where they
+    /// overlap or touch, and each merged span is replaced once.
     pub(super) fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.roots.is_empty() {
             return Cow::Borrowed(text);
@@ -1281,19 +1281,16 @@ impl RunRoots {
     }
 
     /// The byte spans of `text` where one reading of it, `units`, spells a private folder, in
-    /// order. After a match the scan resumes at its end, so spans of one reading never overlap.
+    /// order of their starts. Every position is tried, inside an earlier match too, so a later
+    /// match that extends an earlier one is found; spans of one reading may overlap, and `redact`
+    /// merges them.
     fn spans(&self, text: &str, units: &[Unit]) -> Vec<(usize, usize)> {
         let offset = |index: usize| units.get(index).map_or(text.len(), |unit| unit.offset);
         let mut spans = Vec::new();
-        let mut index = 0;
-        while index < units.len() {
+        for index in 0..units.len() {
             step();
-            match self.end(units, index) {
-                Some(end) => {
-                    spans.push((units[index].offset, offset(end)));
-                    index = end.max(index + 1);
-                }
-                None => index += 1,
+            if let Some(end) = self.end(units, index) {
+                spans.push((units[index].offset, offset(end)));
             }
         }
         spans
