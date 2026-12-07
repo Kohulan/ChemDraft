@@ -2476,7 +2476,8 @@ mod tests {
     fn host_folder_lookups_fail_closed_unless_the_folder_does_not_exist() {
         let folders = || [PathBuf::from("/home/alice"), PathBuf::from("/tmp")];
         let resolve = |path: &Path| -> io::Result<PathBuf> {
-            Ok(Path::new("/private").join(path.strip_prefix("/").unwrap()))
+            // Concatenate as text: `Path::join` would insert a backslash on Windows.
+            Ok(PathBuf::from(format!("/private{}", path.display())))
         };
         let short = |path: &Path| -> io::Result<Option<String>> {
             Ok((path == Path::new("/home/alice")).then(|| "/HOME~1/ALICE~1".to_owned()))
