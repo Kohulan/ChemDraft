@@ -203,8 +203,10 @@ fn singular_values(mut rows: Vec<Point>) -> ([f64; 3], [Point; 3]) {
             }
             rotated = true;
             let zeta = (beta - alpha) / (2.0 * gamma);
-            // The smaller rotation angle; `hypot` keeps a huge `zeta` from overflowing.
-            let t = zeta.signum() / (zeta.abs() + zeta.hypot(1.0));
+            // The smaller rotation angle, with sign(0) = +1 so equal norms still rotate;
+            // `hypot` keeps a huge `zeta` from overflowing.
+            let sign = if zeta < 0.0 { -1.0 } else { 1.0 };
+            let t = sign / (zeta.abs() + zeta.hypot(1.0));
             let c = 1.0 / t.hypot(1.0);
             let s = t * c;
             for row in rows.iter_mut().chain(v.iter_mut()) {
@@ -984,6 +986,54 @@ mod tests {
                 AMBIGUOUS_STEREO,
                 "{height}"
             );
+        }
+    }
+
+    // Regular hexagon in the plane x + y + z = 0, centred on one of its own vertices.
+    fn hexagon() -> String {
+        let u = [1.0 / 2f64.sqrt(), -1.0 / 2f64.sqrt(), 0.0];
+        let w = [1.0 / 6f64.sqrt(), 1.0 / 6f64.sqrt(), -2.0 / 6f64.sqrt()];
+        let vertex = |k: usize| {
+            let a = k as f64 * std::f64::consts::FRAC_PI_3;
+            [0, 1, 2].map(|i| a.cos() * u[i] + a.sin() * w[i])
+        };
+        let first = vertex(0);
+        let mut text = String::from("6\n\n");
+        for k in 0..6 {
+            let p = vertex(k);
+            let element = if k == 0 { "Fe" } else { "Cl" };
+            text.push_str(&format!(
+                "{element} {} {} {}\n",
+                p[0] - first[0],
+                p[1] - first[1],
+                p[2] - first[2]
+            ));
+        }
+        text.push_str("0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n");
+        text
+    }
+
+    #[test]
+    fn regular_hexagon_in_a_diagonal_plane_is_planar() {
+        let first = hexagon();
+        assert!(plane_of(&first, 0).is_ok());
+        assert!(check(&first, vec![translated(&first)]).is_ok());
+        let turned = rotated(&first, 0.7, 0.3);
+        let result = check(&turned, vec![shifted(&turned, [0.03, -0.02, 0.05])]);
+        assert!(result.is_ok(), "{result:?} {turned}");
+    }
+
+    #[test]
+    fn jacobi_converges_for_equal_norm_non_orthogonal_columns() {
+        let rows = vec![[1.0, 0.6, 0.0], [0.0, 0.8, 0.0]];
+        let (values, vectors) = singular_values(rows);
+        let mut sorted = values;
+        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        assert!((sorted[0] - 1.6f64.sqrt()).abs() < 1e-12, "{values:?}");
+        assert!((sorted[1] - 0.4f64.sqrt()).abs() < 1e-12, "{values:?}");
+        assert!(sorted[2].abs() < 1e-12, "{values:?}");
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            assert!(dot(vectors[a], vectors[b]).abs() < 1e-12);
         }
     }
 
