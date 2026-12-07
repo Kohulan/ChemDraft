@@ -18,7 +18,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, LazyLock, Mutex, Weak,
+        Arc, Mutex, PoisonError, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -389,14 +389,8 @@ fn execute_steps(
                         .any(|tested| tested == version)
                 })
         {
-            return Err(Failure::new(
-                RunCode::VersionUntested,
-                format!(
-                    "The installed companion did not report a tested version. Tested versions: {}.",
-                    pipeline.tested_versions.join(", ")
-                ),
-            )
-            .step(
+            let message = version_untested_message(json.get("version"), &pipeline.tested_versions);
+            return Err(Failure::new(RunCode::VersionUntested, message).step(
                 &step.id,
                 (captured.status.code(), Some(json)),
                 &captured.stderr,
@@ -980,6 +974,29 @@ pub(super) fn sdk_json_bytes(value: &Value) -> usize {
                     .sum::<usize>()
         }
     }
+}
+
+/// What the preflight refusal says the companion reported.
+fn version_untested_message(reported: Option<&Value>, tested: &[String]) -> String {
+    let tested = tested.join(", ");
+    match reported.and_then(Value::as_str) {
+        Some(version) => format!(
+            "The installed companion reported version \"{}\", which is not a tested version. Tested versions: {tested}.",
+            bounded_version(version)
+        ),
+        None => format!(
+            "The installed companion did not report its version. Tested versions: {tested}."
+        ),
+    }
+}
+
+/// A reported version for display: control characters removed, at most 40 characters.
+fn bounded_version(version: &str) -> String {
+    version
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(40)
+        .collect()
 }
 
 fn json_string_bytes(text: &str) -> usize {
@@ -1758,15 +1775,34 @@ fn host_groups(
 
 /// The home and temporary folders, as named by the host, plus their canonical and (Windows) short
 /// spellings.
-static HOST_ROOTS: LazyLock<Result<Vec<Vec<String>>, RouteError>> = LazyLock::new(|| {
-    host_groups(
-        std::env::home_dir()
-            .into_iter()
-            .chain(Some(std::env::temp_dir())),
-        Path::canonicalize,
-        short_name,
-    )
-});
+static HOST_ROOTS: Mutex<Option<Vec<Vec<String>>>> = Mutex::new(None);
+
+/// The cached folders, or the result of `discover`, cached only when it succeeds: a failed lookup
+/// refuses this run and is tried again on the next.
+fn cached_host_roots(
+    cache: &Mutex<Option<Vec<Vec<String>>>>,
+    discover: impl FnOnce() -> Result<Vec<Vec<String>>, RouteError>,
+) -> Result<Vec<Vec<String>>, RouteError> {
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(roots) = cache.as_ref() {
+        return Ok(roots.clone());
+    }
+    let roots = discover()?;
+    *cache = Some(roots.clone());
+    Ok(roots)
+}
+
+fn discover_host_roots() -> Result<Vec<Vec<String>>, RouteError> {
+    cached_host_roots(&HOST_ROOTS, || {
+        host_groups(
+            std::env::home_dir()
+                .into_iter()
+                .chain(Some(std::env::temp_dir())),
+            Path::canonicalize,
+            short_name,
+        )
+    })
+}
 
 #[cfg(test)]
 fn test_groups(folders: &[&[&str]]) -> Vec<Vec<String>> {
@@ -1824,9 +1860,9 @@ fn host_roots() -> Result<Vec<Vec<String>>, Failure> {
     #[cfg(test)]
     let roots = TEST_HOST_ROOTS
         .with(|current| current.borrow().clone())
-        .unwrap_or_else(|| HOST_ROOTS.clone());
+        .unwrap_or_else(discover_host_roots);
     #[cfg(not(test))]
-    let roots = HOST_ROOTS.clone();
+    let roots = discover_host_roots();
     roots.map_err(|error| {
         Failure::new(
             RunCode::BadOutput,
@@ -2497,6 +2533,46 @@ mod tests {
             folder_groups(path, Missing::Refuse, resolve, not_found),
             Err(RouteError::Short)
         );
+    }
+
+    #[test]
+    fn the_version_refusal_says_what_the_companion_reported() {
+        let tested = ["1.1.1".to_owned()];
+        let message =
+            |reported: Option<Value>| version_untested_message(reported.as_ref(), &tested);
+        assert_eq!(
+            message(Some(Value::from("1.1.0"))),
+            "The installed companion reported version \"1.1.0\", which is not a tested version. Tested versions: 1.1.1."
+        );
+        let missing = "The installed companion did not report its version. Tested versions: 1.1.1.";
+        assert_eq!(message(None), missing);
+        assert_eq!(message(Some(Value::from(7))), missing);
+        assert_eq!(message(Some(Value::Null)), missing);
+        let long = format!("1.\u{7}{}", "9".repeat(60));
+        let shown = message(Some(Value::from(long)));
+        assert!(
+            shown.contains(&format!("\"1.{}\"", "9".repeat(38))),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_failed_host_folder_discovery_is_not_cached_but_a_success_is() {
+        let cache = Mutex::new(None);
+        let calls = std::cell::Cell::new(0);
+        let discover = |result: Result<Vec<Vec<String>>, RouteError>| {
+            cached_host_roots(&cache, || {
+                calls.set(calls.get() + 1);
+                result
+            })
+        };
+        assert_eq!(discover(Err(RouteError::Resolve)), Err(RouteError::Resolve));
+        let roots = test_groups(&[&["/home/a"]]);
+        assert_eq!(discover(Ok(roots.clone())), Ok(roots.clone()));
+        assert_eq!(calls.get(), 2);
+        // Cached now: a later failing lookup is never consulted.
+        assert_eq!(discover(Err(RouteError::Short)), Ok(roots));
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
