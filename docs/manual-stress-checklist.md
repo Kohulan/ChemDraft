@@ -56,6 +56,10 @@ Run on macOS Apple silicon, macOS Intel, and Windows. Linux: not in this build.
   Continue/Cancel box and check both choices. Send an unrepresentable stereo case: it is refused
   with a reason and the drawing is unchanged. Status says the open request was sent, not that the
   file opened.
+- Sending or building with a MOF linker needs connection points first. Draw benzene, select its
+  two para carbons and run **Plugins > Mark Connection Points**; this is one labelled Undo entry,
+  and Undo removes both X. Then use **Send as MOF Linker**. Carboxylic-acid carbons are refused
+  (no free valence), and refusals show in the status bar.
 - Build MOF from the menu using MOF-5, and from the Assistant with “build UiO-66”. Check the
   result and reported warnings. Press **Stop** during a build; start another and quit during the
   build. Check that no Crystal Builder build process remains after either action.
