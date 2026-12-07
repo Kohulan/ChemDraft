@@ -45,6 +45,9 @@ Speed runs on both platforms: follow the [timing probe protocol](architecture/pe
 
 Run on macOS Apple silicon, macOS Intel, and Windows. Linux: not in this build.
 
+- Run these checks with `CHEMDRAFT_TRACE_APP_HANDOFF=1` set (see "Diagnosing a handoff" in
+  `docs/plugin-architecture/AUTHORING.md`) and attach the `[app handoff ...]` stderr lines to any
+  failure you report.
 - Install the Crystal Builder plugin. In setup choose Crystal Builder in the native app chooser.
   Repeat with a cancelled chooser, then use **Set Up** in Plugin Manager and choose the app.
 - Select a molecule and Send it to Crystal Builder. Check the native consent box: **Remember this

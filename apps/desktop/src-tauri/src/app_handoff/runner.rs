@@ -252,6 +252,8 @@ fn execute_steps(
     let mut final_output = None;
     let mut selected_output = None;
     let deadline = deadline.min(Instant::now() + PIPELINE_LIMIT);
+    // Refuse before any launch when the home and temporary folders cannot all be named.
+    let host = RunRoots::host()?;
     // The handoff folder was pinned at creation. Pin the attempt workspace for this segment.
     let workspace_pin = files
         .workspace
@@ -339,7 +341,7 @@ fn execute_steps(
                     &step.id,
                     (None, None),
                     &[],
-                    &RunRoots::default(),
+                    &host,
                 )
             })?;
         let roots = RunRoots::read(&folders)?;
@@ -932,7 +934,7 @@ pub(super) fn parse_output(
     bytes: &[u8],
     path_field: Option<&str>,
 ) -> Option<(Value, Option<String>)> {
-    parse_output_in(bytes, path_field, &RunRoots::default())
+    parse_output_in(bytes, path_field, &RunRoots::host().unwrap())
 }
 
 /// Parses one step report, takes the declared output path out of it, replaces private folders in
@@ -1143,14 +1145,13 @@ pub(super) struct RunRoots {
     roots: Vec<Root>,
 }
 
-impl Default for RunRoots {
-    /// The home and temporary folders alone, for text produced before the run folders are read.
-    fn default() -> Self {
-        Self::with_roots(Vec::new(), host_roots())
-    }
-}
-
 impl RunRoots {
+    /// The home and temporary folders alone, for text produced before the run folders are read.
+    /// Refused when the host could not read every spelling of those folders.
+    pub(super) fn host() -> Result<Self, Failure> {
+        Ok(Self::with_roots(Vec::new(), host_roots()?))
+    }
+
     fn read(pinned: &[(&Path, &PinnedFolder)]) -> Result<Self, Failure> {
         let verified = pinned
             .iter()
@@ -1162,14 +1163,20 @@ impl RunRoots {
                     "The companion run folder changed before its report could be checked.",
                 )
             })?;
-        let mut roots = host_roots();
+        let mut roots = host_roots()?;
         for &(path, _) in pinned {
-            let groups = route_groups(&folder_routes(path), short_name).map_err(|_| {
-                Failure::new(
-                    RunCode::BadOutput,
-                    "Could not verify the companion run folder's short path.",
-                )
-            })?;
+            let groups = folder_groups(path, Missing::Refuse, Path::canonicalize, short_name)
+                .map_err(|error| {
+                    Failure::new(
+                        RunCode::BadOutput,
+                        match error {
+                            RouteError::Resolve => "Could not resolve the companion run folder.",
+                            RouteError::Short => {
+                                "Could not verify the companion run folder's short path."
+                            }
+                        },
+                    )
+                })?;
             roots.extend(groups);
         }
         Ok(Self::with_roots(verified, roots))
@@ -1223,8 +1230,10 @@ impl RunRoots {
     /// whose names are compared as written. The original, still encoded, text is replaced. An
     /// occurrence counts when, read the same way as its match, it starts the text or follows a
     /// character other than a letter or digit, and ends the text or is followed by a separator or
-    /// a character that cannot continue a file name (anything but a letter, digit, `-`, `_`, `.`
-    /// or `%`); a drive root such as `D:\` counts only when a separator follows the drive.
+    /// a delimiter (`ends_name`: whitespace, a quote, a control character or one of
+    /// `,;:=<>|)]}?#&`), so a folder name followed by any other character, such as `+`, `@` or
+    /// `~`, names a different folder; a drive root such as `D:\` counts only when a separator
+    /// follows the drive.
     /// Matching ignores case, reads `/` and `\` alike, and lets a run of separators stand for one,
     /// so `C:\\Users\\x` is still `C:\Users\x`. At one position the longest folder wins. Each
     /// reading is scanned once, every position (inside an earlier match too) compared once with
@@ -1592,12 +1601,12 @@ fn name_end(spelling: &[char], units: &[Unit], at: usize) -> Option<usize> {
     Some(at + spelling.len())
 }
 
-/// Whether a folder may end before unit `at`: the text ends, or a separator or a character that
-/// cannot continue a file name follows.
+/// Whether a folder may end before unit `at`: the text ends, or a separator or a delimiter
+/// (`ends_name`) follows. Any other character continues the folder name.
 fn folder_ends(units: &[Unit], at: usize) -> bool {
     units
         .get(at)
-        .is_none_or(|unit| is_separator(unit.character) || !is_file_name_character(unit.character))
+        .is_none_or(|unit| is_separator(unit.character) || ends_name(unit.character))
 }
 
 #[cfg(test)]
@@ -1645,10 +1654,12 @@ fn short_path(path: &Path) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&buf[..len as usize]).into())
 }
 
-/// The folder's short (8.3) path on Windows.
+/// The folder's short (8.3) path on Windows, or `None` when it has none: a volume without 8.3
+/// names gives back the path as given.
 #[cfg(windows)]
 fn short_name(path: &Path) -> io::Result<Option<String>> {
-    short_path(path).map(|short| Some(short.to_string_lossy().into_owned()))
+    let short = short_path(path)?;
+    Ok((short.as_os_str() != path.as_os_str()).then(|| short.to_string_lossy().into_owned()))
 }
 
 /// Other systems have no short paths.
@@ -1657,43 +1668,104 @@ fn short_name(_path: &Path) -> io::Result<Option<String>> {
     Ok(None)
 }
 
-/// The routes to a folder: as given and canonicalized.
-fn folder_routes(path: &Path) -> Vec<PathBuf> {
+/// What a folder lookup does with a folder that does not exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Missing {
+    /// Leave out the spelling the lookup would have given; the others still count.
+    Skip,
+    /// Fail as for any other error.
+    Refuse,
+}
+
+impl Missing {
+    fn skips(self, error: &io::Error) -> bool {
+        self == Self::Skip && error.kind() == io::ErrorKind::NotFound
+    }
+}
+
+/// Which lookup of a folder's spellings failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteError {
+    /// Resolving the folder's canonical route.
+    Resolve,
+    /// Reading a route's short (8.3) spelling.
+    Short,
+}
+
+/// The routes to a folder: as given and as `resolve` (canonicalize) gives it.
+fn folder_routes(
+    path: &Path,
+    missing: Missing,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
     let mut routes = vec![path.to_path_buf()];
-    routes.extend(path.canonicalize().ok());
-    routes
+    match resolve(path) {
+        Ok(route) => routes.push(route),
+        Err(error) if missing.skips(&error) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(routes)
 }
 
 /// One spelling group (`with_roots`) per route: the route and its short spelling, if `short`
 /// gives one (Windows), so each folder name on a route may take its long or short name. Routes
-/// stay apart: names from different routes are never combined.
+/// stay apart: names from different routes are never combined. `Ok(None)` from `short` means the
+/// route has no short spelling; an error fails the folder.
 fn route_groups(
     routes: &[PathBuf],
+    missing: Missing,
     short: impl Fn(&Path) -> io::Result<Option<String>>,
 ) -> io::Result<Vec<Vec<String>>> {
     routes
         .iter()
         .map(|route| {
             let mut group = vec![route.to_string_lossy().into_owned()];
-            group.extend(short(route)?);
+            match short(route) {
+                Ok(spelling) => group.extend(spelling),
+                Err(error) if missing.skips(&error) => {}
+                Err(error) => return Err(error),
+            }
             Ok(group)
         })
         .collect()
 }
 
+/// Every spelling group of the folder `path`: its routes (`folder_routes`) and their short
+/// spellings (`route_groups`).
+fn folder_groups(
+    path: &Path,
+    missing: Missing,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+    short: impl Fn(&Path) -> io::Result<Option<String>>,
+) -> Result<Vec<Vec<String>>, RouteError> {
+    let routes = folder_routes(path, missing, resolve).map_err(|_| RouteError::Resolve)?;
+    route_groups(&routes, missing, short).map_err(|_| RouteError::Short)
+}
+
+/// The spelling groups of the home and temporary folders. A folder that does not exist keeps its
+/// spelling as given; any other failed lookup fails them all.
+fn host_groups(
+    folders: impl IntoIterator<Item = PathBuf>,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+    short: impl Fn(&Path) -> io::Result<Option<String>>,
+) -> Result<Vec<Vec<String>>, RouteError> {
+    let mut groups = Vec::new();
+    for folder in folders {
+        groups.extend(folder_groups(&folder, Missing::Skip, &resolve, &short)?);
+    }
+    Ok(groups)
+}
+
 /// The home and temporary folders, as named by the host, plus their canonical and (Windows) short
 /// spellings.
-static HOST_ROOTS: LazyLock<Vec<Vec<String>>> = LazyLock::new(|| {
-    std::env::home_dir()
-        .into_iter()
-        .chain(Some(std::env::temp_dir()))
-        .flat_map(|folder| {
-            route_groups(&folder_routes(&folder), |route| {
-                Ok(short_name(route).ok().flatten())
-            })
-            .unwrap_or_default()
-        })
-        .collect()
+static HOST_ROOTS: LazyLock<Result<Vec<Vec<String>>, RouteError>> = LazyLock::new(|| {
+    host_groups(
+        std::env::home_dir()
+            .into_iter()
+            .chain(Some(std::env::temp_dir())),
+        Path::canonicalize,
+        short_name,
+    )
 });
 
 #[cfg(test)]
@@ -1705,14 +1777,17 @@ fn test_groups(folders: &[&[&str]]) -> Vec<Vec<String>> {
 }
 
 #[cfg(test)]
+type HostRoots = Result<Vec<Vec<String>>, RouteError>;
+
+#[cfg(test)]
 thread_local! {
-    static TEST_HOST_ROOTS: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+    static TEST_HOST_ROOTS: std::cell::RefCell<Option<HostRoots>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Stands in for the home and temporary folders on this thread until dropped.
 #[cfg(test)]
-pub(super) struct TestHostRoots(Option<Vec<Vec<String>>>);
+pub(super) struct TestHostRoots(Option<HostRoots>);
 
 #[cfg(test)]
 impl TestHostRoots {
@@ -1723,7 +1798,15 @@ impl TestHostRoots {
 
     /// Each folder given as the spellings of its names (long and short).
     pub(super) fn aliased(folders: &[&[&str]]) -> Self {
-        let roots = test_groups(folders);
+        Self::replace(Ok(test_groups(folders)))
+    }
+
+    /// The host's lookup of those folders failing as `error` does.
+    fn failing(error: RouteError) -> Self {
+        Self::replace(Err(error))
+    }
+
+    fn replace(roots: HostRoots) -> Self {
         Self(TEST_HOST_ROOTS.with(|current| current.replace(Some(roots))))
     }
 }
@@ -1735,12 +1818,24 @@ impl Drop for TestHostRoots {
     }
 }
 
-fn host_roots() -> Vec<Vec<String>> {
+/// The home and temporary folders' spelling groups, or the failure refusing the run when the host
+/// could not read them all.
+fn host_roots() -> Result<Vec<Vec<String>>, Failure> {
     #[cfg(test)]
-    if let Some(roots) = TEST_HOST_ROOTS.with(|current| current.borrow().clone()) {
-        return roots;
-    }
-    HOST_ROOTS.clone()
+    let roots = TEST_HOST_ROOTS
+        .with(|current| current.borrow().clone())
+        .unwrap_or_else(|| HOST_ROOTS.clone());
+    #[cfg(not(test))]
+    let roots = HOST_ROOTS.clone();
+    roots.map_err(|error| {
+        Failure::new(
+            RunCode::BadOutput,
+            match error {
+                RouteError::Resolve => "Could not resolve the home or temporary folder.",
+                RouteError::Short => "Could not verify the home or temporary folder's short path.",
+            },
+        )
+    })
 }
 
 /// One character as folder matching compares it: lower case, with `\` read as `/`.
@@ -1759,8 +1854,31 @@ fn is_separator(character: char) -> bool {
     matches!(character, '/' | '\\')
 }
 
-fn is_file_name_character(character: char) -> bool {
-    character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | '%')
+/// Whether `character` delimits a folder name in text: whitespace, a quote, a control character
+/// or `,` `;` `:` `=` `<` `>` `|` `)` `]` `}` `?` `#` `&`. Every other character (letters,
+/// digits, `-` `_` `.` `+` `@` `~` `%` `(` `!` `$` `[` `{` and the rest) can continue a folder
+/// name, so `/Users/alice+backup` is not inside `/Users/alice`.
+fn ends_name(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_control()
+        || matches!(
+            character,
+            '"' | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | '='
+                | '<'
+                | '>'
+                | '|'
+                | ')'
+                | ']'
+                | '}'
+                | '?'
+                | '#'
+                | '&'
+        )
 }
 
 /// The SDK's request-time restriction on declared retry labels (API 0.1.29), the same rule as
@@ -2144,7 +2262,7 @@ mod tests {
     #[test]
     fn drive_and_share_roots_replace_the_paths_under_them() {
         let _host = TestHostRoots::set(&["D:\\", r"\\server\profiles"]);
-        let roots = RunRoots::default();
+        let roots = RunRoots::host().unwrap();
         for (text, expected) in [
             (r"D:\x\y.cif", r"[local path removed]\x\y.cif"),
             ("wrote d:/x", "wrote [local path removed]/x"),
@@ -2265,7 +2383,7 @@ mod tests {
                     .replace("Cache", "CACHE~1"),
             ))
         };
-        let groups = route_groups(&routes, short).unwrap();
+        let groups = route_groups(&routes, Missing::Refuse, short).unwrap();
         assert_eq!(
             groups,
             [
@@ -2296,9 +2414,9 @@ mod tests {
         }
         // A route that fails to give its short spelling fails the whole folder.
         let failing = |_: &Path| -> io::Result<Option<String>> { Err(io::ErrorKind::Other.into()) };
-        assert!(route_groups(&routes, failing).is_err());
+        assert!(route_groups(&routes, Missing::Refuse, failing).is_err());
         // Without short spellings each route is a group of one.
-        let plain = route_groups(&routes, |_| Ok(None)).unwrap();
+        let plain = route_groups(&routes, Missing::Refuse, |_| Ok(None)).unwrap();
         assert_eq!(
             plain,
             [
@@ -2306,6 +2424,216 @@ mod tests {
                 vec![r"D:\Private\Cache".to_owned()]
             ]
         );
+    }
+
+    fn not_found<T>(_: &Path) -> io::Result<T> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn denied<T>(_: &Path) -> io::Result<T> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+
+    #[test]
+    fn host_folder_lookups_fail_closed_unless_the_folder_does_not_exist() {
+        let folders = || [PathBuf::from("/home/alice"), PathBuf::from("/tmp")];
+        let resolve = |path: &Path| -> io::Result<PathBuf> {
+            Ok(Path::new("/private").join(path.strip_prefix("/").unwrap()))
+        };
+        let short = |path: &Path| -> io::Result<Option<String>> {
+            Ok((path == Path::new("/home/alice")).then(|| "/HOME~1/ALICE~1".to_owned()))
+        };
+        assert_eq!(
+            host_groups(folders(), resolve, short).unwrap(),
+            [
+                vec!["/home/alice".to_owned(), "/HOME~1/ALICE~1".to_owned()],
+                vec!["/private/home/alice".to_owned()],
+                vec!["/tmp".to_owned()],
+                vec!["/private/tmp".to_owned()],
+            ]
+        );
+        // A folder with no short spelling is a group of one; a missing folder keeps its spelling
+        // as given and loses only the lookups that found nothing.
+        assert_eq!(
+            host_groups(folders(), not_found, |_| Ok(None)).unwrap(),
+            [vec!["/home/alice".to_owned()], vec!["/tmp".to_owned()]]
+        );
+        assert_eq!(
+            host_groups(folders(), resolve, not_found).unwrap(),
+            [
+                vec!["/home/alice".to_owned()],
+                vec!["/private/home/alice".to_owned()],
+                vec!["/tmp".to_owned()],
+                vec!["/private/tmp".to_owned()],
+            ]
+        );
+        // Any other failure refuses every folder.
+        assert_eq!(
+            host_groups(folders(), denied, short),
+            Err(RouteError::Resolve)
+        );
+        assert_eq!(
+            host_groups(folders(), resolve, denied),
+            Err(RouteError::Short)
+        );
+        let short_fails_once = |path: &Path| -> io::Result<Option<String>> {
+            if path == Path::new("/private/tmp") {
+                Err(io::ErrorKind::Other.into())
+            } else {
+                Ok(None)
+            }
+        };
+        assert_eq!(
+            host_groups(folders(), resolve, short_fails_once),
+            Err(RouteError::Short)
+        );
+        // The run's own folders exist, so even a missing one is refused.
+        let path = Path::new("/tmp/run");
+        assert_eq!(
+            folder_groups(path, Missing::Refuse, not_found, |_| Ok(None)),
+            Err(RouteError::Resolve)
+        );
+        assert_eq!(
+            folder_groups(path, Missing::Refuse, resolve, not_found),
+            Err(RouteError::Short)
+        );
+    }
+
+    #[test]
+    fn a_failed_host_folder_lookup_refuses_the_run_before_any_launch() {
+        let pipeline: Pipeline = serde_json::from_value(
+            fixture(include_str!(
+                "../../../../../packages/plugin-api/src/__fixtures__/companion-pipelines.json"
+            ))["base"]
+                .clone(),
+        )
+        .unwrap();
+        for (error, message) in [
+            (
+                RouteError::Resolve,
+                "Could not resolve the home or temporary folder.",
+            ),
+            (
+                RouteError::Short,
+                "Could not verify the home or temporary folder's short path.",
+            ),
+        ] {
+            let _host = TestHostRoots::failing(error);
+            let failure = RunRoots::host().err().unwrap();
+            assert_eq!(
+                (failure.code, failure.message.as_str()),
+                (RunCode::BadOutput, message)
+            );
+            let dir = TestDirectory::new();
+            let temp = TempFiles::new(&dir.0, "org.test.runner").unwrap();
+            let failure = RunRoots::read(&[(temp.root.as_path(), &temp.pin)])
+                .err()
+                .unwrap();
+            assert_eq!(failure.message, message);
+            let (completed, failure) = run_range(
+                &pipeline,
+                Values {
+                    combination: "default",
+                    parameters: None,
+                },
+                RunFiles {
+                    temp: &temp,
+                    workspace: None,
+                },
+                |_, _, _, _| panic!("launched without the home and temporary folders"),
+                &AtomicBool::new(false),
+                Instant::now() + PIPELINE_LIMIT,
+                (0..1, &mut ReportBudget::default()),
+            )
+            .err()
+            .unwrap();
+            assert!(completed.is_empty());
+            assert_eq!(
+                (failure.code, failure.message.as_str()),
+                (RunCode::BadOutput, message)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_folder_has_no_short_spelling_to_read() {
+        let dir = TestDirectory::new();
+        let missing = dir.0.join("missing");
+        let error = short_name(&missing).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        // A folder that exists gives its short spelling or none, never its own path back.
+        if let Some(short) = short_name(&dir.0).unwrap() {
+            assert_ne!(Path::new(&short), dir.0.as_path());
+        }
+    }
+
+    #[test]
+    fn a_folder_ends_only_at_a_separator_a_delimiter_or_the_end() {
+        let roots = RunRoots::local(&["/Users/alice"]);
+        for text in [
+            "/Users/alice+backup/x",
+            "/Users/alice@x/y",
+            "/Users/alice~1/y",
+            "/Users/alice%x/y",
+            "/Users/alice(1)/y",
+            "/Users/alice!/y",
+            "/Users/alice$/y",
+            "/Users/alice[1]/y",
+            "/Users/alice{1}/y",
+            "/Users/alice*/y",
+            "/Users/alice^/y",
+            "/Users/aliceé/y",
+            "/Users/alice\u{4e00}/y",
+        ] {
+            assert_kept(text, &roots);
+        }
+        for (text, expected) in [
+            ("/Users/alice/x", "[local path removed]/x"),
+            ("/Users/alice\\x", "[local path removed]\\x"),
+            ("/Users/alice)", "[local path removed])"),
+            ("/Users/alice,", "[local path removed],"),
+            ("/Users/alice", "[local path removed]"),
+            ("\"/Users/alice\"", "\"[local path removed]\""),
+            ("'/Users/alice'", "'[local path removed]'"),
+            ("`/Users/alice`", "`[local path removed]`"),
+            ("/Users/alice;x", "[local path removed];x"),
+            ("/Users/alice:x", "[local path removed]:x"),
+            ("x=/Users/alice=y", "x=[local path removed]=y"),
+            ("</Users/alice>", "<[local path removed]>"),
+            ("/Users/alice|x", "[local path removed]|x"),
+            ("[/Users/alice]", "[[local path removed]]"),
+            ("{/Users/alice}", "{[local path removed]}"),
+            ("/Users/alice?x=1", "[local path removed]?x=1"),
+            ("/Users/alice#x", "[local path removed]#x"),
+            ("/Users/alice&x", "[local path removed]&x"),
+            ("/Users/alice x", "[local path removed] x"),
+            ("/Users/alice\tx", "[local path removed]\tx"),
+            ("/Users/alice\nx", "[local path removed]\nx"),
+            ("/Users/alice\u{7f}x", "[local path removed]\u{7f}x"),
+            ("%2FUsers%2Falice%2B", "%2FUsers%2Falice%2B"),
+            ("%2FUsers%2Falice%29", "[local path removed]%29"),
+        ] {
+            assert_report_text(text, &roots, expected);
+        }
+        // A registered short name still matches, and continues the same way as a long one.
+        let aliased = RunRoots::aliased(&[&[r"C:\Users\Alice Smith", r"C:\Users\ALICES~1"]]);
+        for (text, expected) in [
+            (r"C:\Users\ALICES~1\x", r"[local path removed]\x"),
+            (r"C:\Users\alices~1", "[local path removed]"),
+            ("C:/Users/ALICES~1)", "[local path removed])"),
+            (r"C:\Users\Alice Smith\x", r"[local path removed]\x"),
+        ] {
+            assert_report_text(text, &aliased, expected);
+        }
+        for text in [
+            r"C:\Users\ALICES~1+old\x",
+            r"C:\Users\ALICES~12\x",
+            r"C:\Users\ALICES~2\x",
+            r"C:\Users\Alice Smith~1\x",
+        ] {
+            assert_kept(text, &aliased);
+        }
     }
 
     #[test]

@@ -329,6 +329,16 @@ changed apps, launch or write failures, and companion version, timeout, exit, or
 Invalid requests and unauthorized calls can also reject. Do not treat a declined or failed operation
 as success.
 
+**Diagnosing a handoff.** Start ChemDraft with the environment variable
+`CHEMDRAFT_TRACE_APP_HANDOFF=1` and it writes one line to stderr for each handoff event, in the
+form `[app handoff +<ms>ms] <event> (<file>:<line>)`: the milliseconds since the first traced
+event, a fixed event name, and the place in ChemDraft's source that recorded it. The lines hold no
+paths, file contents or document data, so they can be attached to a bug report as they are. Any
+other value, or none, leaves the trace off. On macOS, run the app's binary from Terminal, for
+example `CHEMDRAFT_TRACE_APP_HANDOFF=1 /Applications/ChemDraft.app/Contents/MacOS/chemdraft`. On
+Windows the app has no console, so redirect stderr to a file from PowerShell:
+`$env:CHEMDRAFT_TRACE_APP_HANDOFF = "1"; Start-Process -FilePath <ChemDraft executable> -RedirectStandardError handoff-trace.txt`.
+
 ### Companion workspaces
 
 Declare `apiVersion: "^0.1.29"` and both handoff permissions. Use `{workspaceDir}` as a whole
