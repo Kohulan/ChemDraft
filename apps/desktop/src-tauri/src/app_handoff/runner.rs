@@ -979,24 +979,26 @@ pub(super) fn sdk_json_bytes(value: &Value) -> usize {
 /// What the preflight refusal says the companion reported.
 fn version_untested_message(reported: Option<&Value>, tested: &[String]) -> String {
     let tested = tested.join(", ");
-    match reported.and_then(Value::as_str) {
-        Some(version) => format!(
-            "The installed companion reported version \"{}\", which is not a tested version. Tested versions: {tested}.",
-            bounded_version(version)
-        ),
+    match reported {
         None => format!(
             "The installed companion did not report its version. Tested versions: {tested}."
+        ),
+        Some(Value::String(version)) if version_grammar(version) => format!(
+            "The installed companion reported version \"{version}\", which is not a tested version. Tested versions: {tested}."
+        ),
+        Some(_) => format!(
+            "The installed companion reported a version ChemDraft cannot read. Tested versions: {tested}."
         ),
     }
 }
 
-/// A reported version for display: control characters removed, at most 40 characters.
-fn bounded_version(version: &str) -> String {
-    version
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(40)
-        .collect()
+/// The grammar the manifest requires of a `testedVersions` entry.
+fn version_grammar(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 80
+        && version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+' | b'_'))
 }
 
 fn json_string_bytes(text: &str) -> usize {
@@ -2546,14 +2548,26 @@ mod tests {
         );
         let missing = "The installed companion did not report its version. Tested versions: 1.1.1.";
         assert_eq!(message(None), missing);
-        assert_eq!(message(Some(Value::from(7))), missing);
-        assert_eq!(message(Some(Value::Null)), missing);
-        let long = format!("1.\u{7}{}", "9".repeat(60));
-        let shown = message(Some(Value::from(long)));
-        assert!(
-            shown.contains(&format!("\"1.{}\"", "9".repeat(38))),
-            "{shown}"
-        );
+        let unreadable =
+            "The installed companion reported a version ChemDraft cannot read. Tested versions: 1.1.1.";
+        for bad in [Value::from(7), Value::Null] {
+            assert_eq!(message(Some(bad)), unreadable);
+        }
+        for bad in [
+            format!("1.{}", "9".repeat(80)),
+            "1.\u{7}2".to_owned(),
+            "1 2".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(message(Some(Value::from(bad))), unreadable);
+        }
+        for full in [
+            format!("1.{}", "9".repeat(60)),
+            format!("1.1.1{}", "0".repeat(50)),
+        ] {
+            let shown = message(Some(Value::from(full.clone())));
+            assert!(shown.contains(&format!("\"{full}\"")), "{shown}");
+        }
     }
 
     #[test]

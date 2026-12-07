@@ -330,9 +330,11 @@ Invalid requests and unauthorized calls can also reject. Do not treat a declined
 as success.
 
 **Diagnosing a handoff.** Start ChemDraft with the environment variable
-`CHEMDRAFT_TRACE_APP_HANDOFF=1` and it writes one line to stderr for each handoff event, in the
-form `[app handoff +<ms>ms] <event> (<file>:<line>)`: the milliseconds since the first traced
-event, a fixed event name, and the place in ChemDraft's source that recorded it. The lines hold no
+`CHEMDRAFT_TRACE_APP_HANDOFF=1` and it writes one line to stderr for each traced event, in the
+form `[app handoff +<ms>ms] <event> (<file>:<line>:<column>)`: the milliseconds since the first
+traced event, a fixed event name, and the place in ChemDraft's source that recorded it. The trace
+follows the menu arming lifecycle of a handoff (arming, dispatch, submission claim, presentation
+and retirement, plus the reasons an arming is refused), not every step of a handoff. The lines hold no
 paths, file contents or document data, so they can be attached to a bug report as they are. Any
 other value, or none, leaves the trace off. On macOS, run the app's binary from Terminal, for
 example `CHEMDRAFT_TRACE_APP_HANDOFF=1 /Applications/ChemDraft.app/Contents/MacOS/chemdraft`. On
