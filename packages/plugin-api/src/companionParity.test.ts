@@ -25,6 +25,12 @@ describe("companion path detection shared with the native host", () => {
     expect(parsed.success).toBe(!pathLike);
     if (!parsed.success) expect(parsed.error.issues.map(issue => issue.message)).toEqual(["A retry label cannot look like a file path."]);
   });
+
+  // The host replaces its known folders in these texts (runner.rs, shared_root_fixture_replaces_known_folders_and_keeps_the_rest).
+  it.each(pathFixture.hostRoots.cases)("host redaction leaves $text unchanged when it is an accepted label", ({ text, redacted }) => {
+    const accepted = PluginCompanionRetryConditionSchema.safeParse({ step: "build", label: text, notEqual: 0 }).success;
+    if (accepted) expect(redacted).toBe(text);
+  });
 });
 
 // The native host runs the same fixture (runner.rs, shared_report_size_fixture_counts_bytes_as_the_sdk_does).

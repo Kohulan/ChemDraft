@@ -1,5 +1,5 @@
 {
-  "description": "Path detection shared by the SDK and the native host. labels: the SDK refuses a retry label exactly when pathLike is true (appHandoff.ts companionPathLike), and the host's path_like (runner.rs) gives the same answer, so its retry check refuses the same labels and its redaction rewrites those texts in reports and diagnostics. Each text is a plain label of up to 80 characters.",
+  "description": "Path detection shared by the SDK and the native host. labels: the SDK refuses a retry label exactly when pathLike is true (appHandoff.ts companionPathLike), and the host's path_like (runner.rs) gives the same answer, so its retry check refuses the same labels. Each text is a plain label of up to 80 characters.",
   "labels": [
     {
       "text": "Saved:/Users/name/x.cif",
@@ -165,107 +165,217 @@
     {
       "text": "run/output.cif",
       "pathLike": false,
-      "note": "relative; only the host's run-root redaction knows it is a path"
+      "note": "relative"
     },
     {
       "text": "a/b",
       "pathLike": false
     },
     {
+      "text": "a/Users/alice/x.cif",
+      "pathLike": false,
+      "note": "a hostRoots folder after a letter: accepted here and left unchanged by host redaction"
+    },
+    {
+      "text": "Lab2/private/var/folders/xy/T",
+      "pathLike": false,
+      "note": "a hostRoots folder after a digit"
+    },
+    {
       "text": "Total energy",
       "pathLike": false
     }
   ],
-  "runRoots": {
-    "description": "Host only (runner.rs). The test creates these entries in a run root (the handoff folder or the attempt workspace), then checks that diagnostics and reports naming them, relative or absolute, are redacted, while crystallographic notation passes. {root} stands for the run root's absolute path as the host writes it, with forward slashes.",
-    "entries": [
-      "run",
-      "Output.CIF",
-      "work dir"
+  "hostRoots": {
+    "description": "Host only (runner.rs). The host replaces a known folder (the user's home folder, the system temporary folder, or one of the run's own folders) with [local path removed] in report values and in stderr returned to the plugin, keeping the text around it, and refuses a report key naming one. A folder counts where it starts the text or follows a character other than a letter or digit, and ends the text or is followed by a separator or a character other than a letter, digit, '-', '_' or '.'. Case and slash direction are ignored. The tests use these roots in place of the real ones; redacted is the text the plugin receives. Any text the SDK accepts as a retry label passes unchanged.",
+    "roots": [
+      "/Users/alice",
+      "C:\\Users\\alice",
+      "C:\\Users\\Alice B",
+      "/var/folders/xy/T",
+      "/private/var/folders/xy/T",
+      "/private/var/folders/xy/T/chemdraft-handoff-7f3a"
     ],
     "cases": [
       {
-        "text": "run/output.cif",
-        "redacted": true,
-        "note": "Sol probe"
+        "text": "/Users/alice/x.cif",
+        "redacted": "[local path removed]/x.cif"
       },
       {
-        "text": "Wrote run/output.cif.",
-        "redacted": true
+        "text": "/Users/alice",
+        "redacted": "[local path removed]"
       },
       {
-        "text": "RUN/x",
-        "redacted": true,
-        "note": "case-insensitive, as on Windows and default macOS volumes"
+        "text": "wrote /Users/alice/Lab (old)/result.cif",
+        "redacted": "wrote [local path removed]/Lab (old)/result.cif"
       },
       {
-        "text": "output.cif/x",
-        "redacted": true
+        "text": "Saved:/Users/alice/x",
+        "redacted": "Saved:[local path removed]/x"
       },
       {
-        "text": "run\\output.cif",
-        "redacted": true
+        "text": "Saved://Users/alice/x",
+        "redacted": "Saved:/[local path removed]/x"
       },
       {
-        "text": "saved to 'run/a.cif'",
-        "redacted": true
+        "text": "file:///Users/alice/x.cif",
+        "redacted": "file://[local path removed]/x.cif"
       },
       {
-        "text": "x{root}/run/output.cif",
-        "redacted": true,
-        "note": "an absolute run-root path glued to a word"
+        "text": "FILE:///USERS/ALICE/X.CIF",
+        "redacted": "FILE://[local path removed]/X.CIF"
       },
       {
-        "text": "x{root}",
-        "redacted": true
+        "text": "file:\\C:\\Users\\alice\\x.cif",
+        "redacted": "file:\\[local path removed]\\x.cif"
       },
       {
-        "text": "run",
-        "redacted": false,
-        "note": "a bare word, not a path"
+        "text": "file:\\\\C:\\\\Users\\\\alice\\\\x.cif",
+        "redacted": "file:\\\\[local path removed]\\\\x.cif"
       },
       {
-        "text": "running/x",
-        "redacted": false
+        "text": "file:///C:/Users/Alice%20B/x.cif",
+        "redacted": "file:///[local path removed]/x.cif"
       },
       {
-        "text": "rerun/x",
-        "redacted": false
+        "text": "file:///c:/users/alice%20b/x.cif",
+        "redacted": "file:///[local path removed]/x.cif"
       },
       {
-        "text": "work/x",
-        "redacted": false,
-        "note": "the entry is 'work dir'; this token is 'work'"
+        "text": "C:\\Users\\Alice B\\x.cif",
+        "redacted": "[local path removed]\\x.cif"
       },
       {
-        "text": "in work dir/x.cif",
-        "redacted": true,
-        "note": "an entry name with a space"
+        "text": "https://example.org/?input=C:/Users/alice/result.cif",
+        "redacted": "https://example.org/?input=[local path removed]/result.cif"
       },
       {
-        "text": "x/{leaf}/out.cif",
-        "redacted": true,
-        "note": "the run root's own folder name, as in a path under a symlinked parent such as /var on macOS"
+        "text": "c:\\users\\ALICE\\x",
+        "redacted": "[local path removed]\\x"
+      },
+      {
+        "text": "\\\\?\\C:\\Users\\alice\\x",
+        "redacted": "[local path removed]\\x"
+      },
+      {
+        "text": "(/Users/alice)",
+        "redacted": "([local path removed])"
+      },
+      {
+        "text": "'/Users/alice/x'",
+        "redacted": "'[local path removed]/x'"
+      },
+      {
+        "text": "error,/Users/alice/x",
+        "redacted": "error,[local path removed]/x"
+      },
+      {
+        "text": "see /Users/alice/x and /Users/alice/y",
+        "redacted": "see [local path removed]/x and [local path removed]/y"
+      },
+      {
+        "text": "/Users//alice/x",
+        "redacted": "[local path removed]/x"
+      },
+      {
+        "text": "/var/folders/xy/T/chemdraft-1/x",
+        "redacted": "[local path removed]/chemdraft-1/x"
+      },
+      {
+        "text": "/private/var/folders/xy/T/x",
+        "redacted": "[local path removed]/x"
+      },
+      {
+        "text": "/private/var/folders/xy/T/chemdraft-handoff-7f3a/run/out.cif",
+        "redacted": "[local path removed]/run/out.cif"
+      },
+      {
+        "text": "https://example.org/?next=/dashboard",
+        "redacted": "https://example.org/?next=/dashboard"
+      },
+      {
+        "text": "https://example.org/profile:/dashboard",
+        "redacted": "https://example.org/profile:/dashboard"
+      },
+      {
+        "text": "Angle \\theta",
+        "redacted": "Angle \\theta"
+      },
+      {
+        "text": "cache/Users/alice-quality",
+        "redacted": "cache/Users/alice-quality"
+      },
+      {
+        "text": "/Users/alice-old/x",
+        "redacted": "/Users/alice-old/x"
+      },
+      {
+        "text": "/Users/alice.bak/x",
+        "redacted": "/Users/alice.bak/x"
+      },
+      {
+        "text": "/Users/alicex",
+        "redacted": "/Users/alicex"
+      },
+      {
+        "text": "x/Users/alice/y",
+        "redacted": "x/Users/alice/y"
+      },
+      {
+        "text": "/Users/bob/x",
+        "redacted": "/Users/bob/x"
+      },
+      {
+        "text": "/var/folders/xy/Tmp/x",
+        "redacted": "/var/folders/xy/Tmp/x"
+      },
+      {
+        "text": "/private/var/folders/xy/T2/x",
+        "redacted": "/private/var/folders/xy/T2/x"
       },
       {
         "text": "P2(1)/c",
-        "redacted": false
+        "redacted": "P2(1)/c"
       },
       {
-        "text": "P21/c",
-        "redacted": false
+        "text": "Signal/noise-ratio",
+        "redacted": "Signal/noise-ratio"
       },
       {
-        "text": "C2/c",
-        "redacted": false
+        "text": "Width (/ right)",
+        "redacted": "Width (/ right)"
+      },
+      {
+        "text": "run/output.cif",
+        "redacted": "run/output.cif"
+      },
+      {
+        "text": "./run/x.cif",
+        "redacted": "./run/x.cif"
+      },
+      {
+        "text": "../x",
+        "redacted": "../x"
+      },
+      {
+        "text": "/tmp/x",
+        "redacted": "/tmp/x"
+      },
+      {
+        "text": "C:/x.cif",
+        "redacted": "C:/x.cif"
+      },
+      {
+        "text": "~/x.cif",
+        "redacted": "~/x.cif"
       },
       {
         "text": "1/2",
-        "redacted": false
+        "redacted": "1/2"
       },
       {
-        "text": "-x,y+1/2,-z+1/2",
-        "redacted": false
+        "text": "a / b",
+        "redacted": "a / b"
       }
     ]
   }

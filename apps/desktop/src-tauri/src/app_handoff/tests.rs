@@ -1312,7 +1312,11 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
     fs::write(files.root.join("untested"), "").unwrap();
     assert_eq!(run("small").err().unwrap().code, RunCode::VersionUntested);
     fs::remove_file(files.root.join("untested")).unwrap();
-    let failed = run("exit").err().unwrap();
+    let failed = {
+        // The stub reports a file under /tmp, here the temporary folder.
+        let _roots = runner::TestHostRoots::set(&["/tmp"]);
+        run("exit").err().unwrap()
+    };
     let diagnostic = failed.diagnostic.unwrap();
     assert_eq!(failed.code, RunCode::ExitNonzero);
     assert_eq!(diagnostic.exit_code, Some(2));
@@ -1320,7 +1324,10 @@ fn companion_runs_ordered_steps_and_reports_preflight_and_step_failures() {
         diagnostic.json.unwrap()["summary"],
         "Build failed because a joint could not bond."
     );
-    assert!(!diagnostic.stderr_tail.unwrap().contains("/tmp/"));
+    assert_eq!(
+        diagnostic.stderr_tail.as_deref(),
+        Some("Invalid bonding at [local path removed]/private-app-folder")
+    );
     assert_eq!(run("bad-json").err().unwrap().code, RunCode::BadOutput);
     assert_eq!(run("no-file").err().unwrap().code, RunCode::BadOutput);
     let success = run("small").ok().unwrap();
@@ -3311,11 +3318,13 @@ fn retry_request_limits_and_validation_apply_before_any_box() {
     assert!(parse(json!({"inputs": [xyz_with("a")], "when": {"step": "build", "label": "🧪".repeat(80), "notEqual": -2.5e-3}})).is_ok());
 }
 
-/// The condition is read from the report the plugin receives, after path redaction. Every label
-/// `check_request` accepts passes redaction unchanged, so a row it names is found exactly when the
-/// companion wrote it; and no accepted label matches a row whose own label redaction rewrote.
+/// The condition is read from the report the plugin receives, after the host replaces the home,
+/// temporary and run folders. Every label `check_request` accepts passes redaction unchanged, so a
+/// row it names is found exactly when the companion wrote it: a folder inside an accepted label
+/// follows a letter or digit, where redaction leaves it alone.
 #[test]
 fn every_accepted_retry_label_survives_report_redaction() {
+    let roots = runner::RunRoots::local(&["/Users/alice", r"C:\Users\alice", "/tmp/run-7f3a"]);
     let accepted = |label: &str| {
         let retry = Retry {
             inputs: vec![xyz_with("a")],
@@ -3327,6 +3336,15 @@ fn every_accepted_retry_label_survives_report_redaction() {
         };
         retry::check_request(&retry, build("small").input.as_ref()).is_ok()
     };
+    let redacted_label = |label: &str| {
+        let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
+        let (redacted, _) =
+            runner::parse_output_in(report.to_string().as_bytes(), None, &roots).unwrap();
+        redacted["tables"][0]["rows"][0]["label"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     for label in [
         TWIST,
         "P2(1)/c twist",
@@ -3335,63 +3353,128 @@ fn every_accepted_retry_label_survives_report_redaction() {
         "Angle/deg",
         "a:b",
         "🧪 twist",
+        "a/Users/alice/x.cif",
+        "Lab2/tmp/run-7f3a",
+        "cache/Users/alice-quality",
+        "Users alice",
     ] {
         assert!(accepted(label), "{label}");
-        let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
-        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
-        assert_eq!(redacted, report, "{label}");
+        assert_eq!(redacted_label(label), label);
+    }
+    for (label, returned) in [
+        ("/Users/alice/x", "[local path removed]/x"),
+        ("C:/Users/alice", "[local path removed]"),
+        (r"C:\Users\alice\x", r"[local path removed]\x"),
+        ("in /tmp/run-7f3a/x", "in [local path removed]/x"),
+    ] {
+        assert!(!accepted(label), "{label}");
+        assert_eq!(redacted_label(label), returned);
     }
     for label in ["Width (/ right)", "/x", "x\\y", "file:x", "C:/x"] {
         assert!(!accepted(label), "{label}");
-        let report = json!({"tables": [{"rows": [{"label": label, "value": "6"}]}]});
-        let (redacted, _) = runner::parse_output(report.to_string().as_bytes(), None).unwrap();
-        let returned_label = redacted["tables"][0]["rows"][0]["label"].as_str().unwrap();
-        match label {
-            "/x" | "C:/x" => {
-                assert_ne!(returned_label, label);
-                assert!(!accepted(returned_label), "{returned_label}");
-            }
-            _ => assert_eq!(returned_label, label),
-        }
+        assert_eq!(redacted_label(label), label);
     }
 }
 
-/// Absolute paths glued to a diagnostic prefix, after a spaced root, or as a backslashed file URL
-/// are redacted as values and refused as keys; a network URL's query stays whole either way.
+/// Known folders inside URLs, after a diagnostic prefix, or in a backslashed file URL are
+/// replaced in values and refused as keys; other URL paths and prose slashes stay whole.
 #[test]
-fn report_redaction_reads_urls_as_whole_tokens() {
+fn report_redaction_replaces_known_folders_wherever_they_stand_alone() {
+    let roots = runner::RunRoots::local(&["/Users/alice", r"C:\Users\alice", "/var/tmp/T"]);
     let value = |text: &str| {
         let report = json!({"message": text});
-        runner::parse_output(report.to_string().as_bytes(), None)
+        runner::parse_output_in(report.to_string().as_bytes(), None, &roots)
             .unwrap()
             .0["message"]
-            .clone()
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     let key = |text: &str| {
         let report = json!({"nested": {(text): 1}});
-        runner::parse_output(report.to_string().as_bytes(), None)
+        runner::parse_output_in(report.to_string().as_bytes(), None, &roots)
     };
-    for text in [
-        "wrote / Lab Files/result.cif",
-        "Saved://server/share/x.cif",
-        r"file:\C:\Lab%20Files\x.cif",
+    let stderr = |text: &str| runner::stderr_tail(text.as_bytes(), &roots);
+    for (text, expected) in [
+        ("/Users/alice/x.cif", "[local path removed]/x.cif"),
+        (
+            "wrote /Users/alice/Lab (old)/result.cif",
+            "wrote [local path removed]/Lab (old)/result.cif",
+        ),
+        ("Saved:/Users/alice/x", "Saved:[local path removed]/x"),
+        ("Saved://Users/alice/x", "Saved:/[local path removed]/x"),
+        (
+            "file:///Users/alice/x.cif",
+            "file://[local path removed]/x.cif",
+        ),
+        (
+            r"file:\\C:\\Users\\alice\\x.cif",
+            r"file:\\[local path removed]\\x.cif",
+        ),
+        (
+            "https://example.org/?input=C:/Users/alice/result.cif",
+            "https://example.org/?input=[local path removed]/result.cif",
+        ),
+        ("/USERS/Alice/x", "[local path removed]/x"),
+        ("/var/tmp/T/run/x", "[local path removed]/run/x"),
     ] {
-        assert_eq!(value(text), runner::REDACTED_PATH, "{text}");
+        assert_eq!(value(text), expected, "{text}");
         assert!(key(text).is_none(), "{text}");
-        assert!(runner::path_like(text), "{text}");
+        assert_eq!(stderr(text).as_deref(), Some(expected), "{text}");
     }
-    let url = "https://example.org/?next=/dashboard";
-    assert_eq!(value(url), url);
-    assert_eq!(key(url).unwrap().0["nested"][url], 1);
     for text in [
+        "https://example.org/?next=/dashboard",
+        "https://example.org/profile:/dashboard",
+        r"Angle \theta",
+        "cache/Users/alice-quality",
+        "/Users/alice-old/x",
         "P2(1)/c",
         "Signal/noise-ratio",
         "Width (/ right)",
         "results/missing",
+        "../results/missing",
     ] {
         assert_eq!(value(text), text);
         assert_eq!(key(text).unwrap().0["nested"][text], 1);
+        assert_eq!(stderr(text).as_deref(), Some(text));
     }
+}
+
+/// Redaction is one pass: about 1 MiB of slash-and-space-heavy prose, full of near misses of the
+/// folders, finishes quickly, and twice the text takes about twice the time.
+#[test]
+fn report_redaction_work_grows_linearly_with_the_text() {
+    let roots = runner::RunRoots::local(&[
+        "/Users/alice",
+        r"C:\Users\alice",
+        "/private/var/folders/xy/T",
+        "/var/folders/xy/T",
+    ]);
+    let unit = "a / b // c \\ /Users/alic /Users/alice-old C:/Users/alicia /var/folders/xy/ ";
+    let prose = |bytes: usize| unit.repeat(bytes / unit.len());
+    let time = |text: &str| {
+        let started = Instant::now();
+        let redacted = roots.redact(text);
+        let elapsed = started.elapsed();
+        assert_eq!(redacted, text);
+        elapsed
+    };
+    let one = prose(1 << 20);
+    let two = prose(2 << 20);
+    time(&one);
+    let single = time(&one);
+    let double = time(&two);
+    assert!(single < Duration::from_secs(1), "{single:?}");
+    assert!(
+        double < single * 4 + Duration::from_millis(20),
+        "{single:?} then {double:?}"
+    );
+    // With the folders present, the replaced text is no slower.
+    let present = "see /Users/alice/x and C:\\Users\\alice\\y / ".repeat((1 << 20) / 40);
+    let started = Instant::now();
+    let redacted = roots.redact(&present);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!redacted.contains("alice"));
 }
 
 #[test]

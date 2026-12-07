@@ -344,8 +344,11 @@ stdout limit. Its `jsonField` is a top-level key containing an absolute file pat
 that the file exists, resolves inside this attempt or candidate's workspace, matches the declared `extension`
 from the handoff allowlist, and was written during that run or candidate. Paths through symlinks or
 Windows junctions are refused. ChemDraft records the file's identity, modification time, and size
-when the named step ends, and checks them again before opening. Absolute local paths are redacted
-in reports returned to the plugin.
+when the named step ends, and checks them again before opening. Paths inside the user's home
+folder, the system temporary folder and the run's own folders have that folder replaced with
+`[local path removed]` in reports and messages returned to the plugin; the rest of the path is
+kept, so `/Users/name/Lab/x.cif` arrives as `[local path removed]/Lab/x.cif`. A report key naming
+such a folder makes the report invalid.
 
 ```json
 {

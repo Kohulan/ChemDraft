@@ -264,7 +264,10 @@ export const PluginHandoffSendFileResultSchema = z.discriminatedUnion("status", 
   z.object({ status: z.literal("failed"), code: PluginHandoffSendFileFailureCodeSchema, message: nonempty }).strict()
 ]);
 
-/** The host removes path-like strings from companion reports before returning them; this is what they become. */
+/**
+ * What the host puts in place of the user's home folder, the system temporary folder or one of the
+ * run's own folders in companion reports and messages, keeping the rest of the path.
+ */
 const redactedPath = "[local path removed]";
 
 const alphanumeric = /^[\p{Alphabetic}\p{N}]$/u;
@@ -307,9 +310,10 @@ function screwAxis(before: string): boolean {
  * after path redaction, so a label that looks like a path is refused: it could never match. That is
  * a backslash, `file:`, or a `/` at the start or after a character other than a letter or digit
  * (`/tmp/x`, `Saved:/Users/x`, `C:/x`, `./x`), except after a screw axis such as `P2(1)/c`; the host
- * refuses exactly the same labels. The host also redacts any text naming an entry of the run's own
- * folders, such as `run/out.cif` when the companion created `run`, so a row labelled that way never
- * matches either.
+ * refuses exactly the same labels. Redaction replaces the home, temporary and run folders with
+ * `[local path removed]` only where such a folder starts the text or follows a character other than
+ * a letter or digit, and ends it or is followed by a separator or a character that cannot continue a
+ * file name.
  */
 export const PluginCompanionRetryConditionSchema = z.object({
   step: companionId,

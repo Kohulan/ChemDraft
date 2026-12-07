@@ -9,6 +9,7 @@ use super::{
 use crate::local_engine::platform;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     ffi::OsString,
     fs::File,
     io::{self, Read},
@@ -46,28 +47,28 @@ impl Failure {
         stderr: &[u8],
         roots: &RunRoots,
     ) -> Self {
-        let start = stderr.len().saturating_sub(STDERR_TAIL_BYTES);
-        let tail = String::from_utf8_lossy(&stderr[start..]);
-        let tail = tail.trim();
-        let stderr_tail = if tail.is_empty() {
-            None
-        } else if roots.redacts(&String::from_utf8_lossy(stderr)) {
-            Some("[Companion diagnostic contains a local path.]".into())
-        } else {
-            let mut end = tail.len().min(STDERR_TAIL_BYTES);
-            while !tail.is_char_boundary(end) {
-                end -= 1;
-            }
-            Some(tail[..end].into())
-        };
         self.diagnostic = Some(Box::new(Diagnostic {
             step: id.into(),
             exit_code: exit,
             json,
-            stderr_tail,
+            stderr_tail: stderr_tail(stderr, roots),
         }));
         self
     }
+}
+
+/// The end of a step's stderr as the plugin receives it: at most `STDERR_TAIL_BYTES`, trimmed,
+/// with private folders replaced (`RunRoots::redact`) across the whole stream before the cut, so a
+/// folder is never split by it.
+pub(super) fn stderr_tail(stderr: &[u8], roots: &RunRoots) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let text = roots.redact(&text);
+    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = text[start..].trim();
+    (!tail.is_empty()).then(|| tail.to_owned())
 }
 
 pub(super) struct Completed {
@@ -925,7 +926,7 @@ fn drain(
     Ok(output)
 }
 
-/// `parse_output_in` without run-folder names.
+/// `parse_output_in` with the home and temporary folders alone.
 #[cfg(test)]
 pub(super) fn parse_output(
     bytes: &[u8],
@@ -934,8 +935,9 @@ pub(super) fn parse_output(
     parse_output_in(bytes, path_field, &RunRoots::default())
 }
 
-/// Parses one step report, takes the declared output path out of it, redacts every other path
-/// (`RunRoots::redacts`), and checks the result against the SDK's step report limit.
+/// Parses one step report, takes the declared output path out of it, replaces private folders in
+/// every other string (`RunRoots::redact`), refuses a key naming one, and checks the result
+/// against the SDK's step report limit.
 pub(super) fn parse_output_in(
     bytes: &[u8],
     path_field: Option<&str>,
@@ -1024,15 +1026,17 @@ fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) 
         return false;
     }
     match value {
-        Value::String(text) if roots.redacts(text) => {
-            *text = REDACTED_PATH.into();
+        Value::String(text) => {
+            if let Cow::Owned(redacted) = roots.redact(text) {
+                *text = redacted;
+            }
             true
         }
         Value::Object(entries) => {
             entries.len() <= 1024
                 && entries.iter_mut().all(|(key, value)| {
                     !matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
-                        && !roots.redacts(key)
+                        && !roots.names_root(key)
                         && redact(value, depth + 1, nodes, roots)
                 })
         }
@@ -1043,7 +1047,8 @@ fn redact(value: &mut Value, depth: usize, nodes: &mut usize, roots: &RunRoots) 
     }
 }
 
-/// What a path-like string in a companion report becomes before ChemDraft returns the report.
+/// What a private folder in companion report text, and the declared output path, become before
+/// ChemDraft returns the report.
 pub(super) const REDACTED_PATH: &str = "[local path removed]";
 
 /// Keep the original handle live so a removed folder's identity cannot be recycled mid-run.
@@ -1129,11 +1134,21 @@ fn open_directory(path: &Path, verifying: bool) -> io::Result<File> {
     Ok(file)
 }
 
-#[derive(Default)]
+/// The folders whose location the plugin never receives: the user's home folder, the system
+/// temporary folder, and this run's own folders. Report text keeps whatever follows such a folder
+/// and has the folder itself replaced with `REDACTED_PATH` (`RunRoots::redact`).
 pub(super) struct RunRoots {
     // Retain the verified handles through report and output processing for this step.
     _verified: Vec<File>,
-    private_names: Vec<String>,
+    /// Every spelling of every folder, folded (`fold`), longest first.
+    spellings: Vec<Vec<char>>,
+}
+
+impl Default for RunRoots {
+    /// The home and temporary folders alone, for text produced before the run folders are read.
+    fn default() -> Self {
+        Self::with_roots(Vec::new(), host_roots())
+    }
 }
 
 impl RunRoots {
@@ -1148,48 +1163,111 @@ impl RunRoots {
                     "The companion run folder changed before its report could be checked.",
                 )
             })?;
-        let mut private_names = Vec::new();
+        let mut roots = host_roots();
         for &(path, _) in pinned {
-            // Each folder ends in a host-generated nonce, including its canonical path.
-            let nonce = path.file_name().expect("generated run directory");
-            private_names.push(nonce.to_string_lossy().to_ascii_lowercase());
+            roots.extend(path_names(path));
             #[cfg(windows)]
-            {
-                // The 8.3 spelling can omit the nonce entirely. Match the whole alias even
-                // when it is embedded in another word, in either slash style.
-                let short = short_path(path).map_err(|_| {
-                    Failure::new(
-                        RunCode::BadOutput,
-                        "Could not verify the companion run folder's short path.",
-                    )
-                })?;
-                let short = short.to_string_lossy().replace('\\', "/").to_lowercase();
-                if let Some(unc) = short.strip_prefix("//?/unc/") {
-                    private_names.push(format!("//{unc}"));
-                } else if let Some(drive) = short.strip_prefix("//?/") {
-                    private_names.push(drive.to_owned());
-                }
-                private_names.push(short);
-            }
+            roots.push(
+                short_path(path)
+                    .map_err(|_| {
+                        Failure::new(
+                            RunCode::BadOutput,
+                            "Could not verify the companion run folder's short path.",
+                        )
+                    })?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
-        Ok(Self {
-            _verified: verified,
-            private_names,
-        })
+        Ok(Self::with_roots(verified, roots))
     }
 
-    fn redacts(&self, text: &str) -> bool {
-        if contains_absolute_path(text) {
-            return true;
+    fn with_roots(verified: Vec<File>, roots: impl IntoIterator<Item = String>) -> Self {
+        let mut spellings: Vec<Vec<char>> = Vec::new();
+        for root in roots {
+            for spelling in root_spellings(&root) {
+                let spelling: Vec<char> = spelling.chars().map(fold).collect();
+                if !spellings.contains(&spelling) {
+                    spellings.push(spelling);
+                }
+            }
         }
-        if self.private_names.is_empty() {
-            return false;
+        // At one position, the most specific folder wins: a run folder inside the temporary
+        // folder is removed whole.
+        spellings.sort_by_key(|spelling| std::cmp::Reverse(spelling.len()));
+        Self {
+            _verified: verified,
+            spellings,
         }
-        #[cfg(windows)]
-        let text = text.replace('\\', "/").to_lowercase();
-        #[cfg(not(windows))]
-        let text = text.to_ascii_lowercase();
-        self.private_names.iter().any(|name| text.contains(name))
+    }
+
+    /// Exactly the given folders, without the host's home and temporary folders.
+    #[cfg(test)]
+    pub(super) fn local(roots: &[&str]) -> Self {
+        Self::with_roots(Vec::new(), roots.iter().map(|root| (*root).to_owned()))
+    }
+
+    /// `text` with each occurrence of a private folder replaced by `REDACTED_PATH`. An occurrence
+    /// counts when it starts the text or follows a character other than a letter or digit, and
+    /// ends the text or is followed by a separator or a character that cannot continue a file
+    /// name (anything but a letter, digit, `-`, `_` or `.`). Matching ignores case, reads `/` and
+    /// `\` alike, and lets a separator inside a folder match a run of them, so `C:\\Users\\x`
+    /// is still `C:\Users\x`. One pass: each position is compared once with each spelling.
+    pub(super) fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.spellings.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let mut redacted = String::new();
+        let mut copied = 0;
+        let mut at = 0;
+        let mut previous = None;
+        while let Some(character) = text[at..].chars().next() {
+            if let Some(end) = self.root_end(text, at, character, previous) {
+                redacted.push_str(&text[copied..at]);
+                redacted.push_str(REDACTED_PATH);
+                copied = end;
+                previous = text[..end].chars().next_back();
+                at = end;
+            } else {
+                previous = Some(character);
+                at += character.len_utf8();
+            }
+        }
+        if copied == 0 {
+            return Cow::Borrowed(text);
+        }
+        redacted.push_str(&text[copied..]);
+        Cow::Owned(redacted)
+    }
+
+    /// Whether `text` names a private folder anywhere (`redact` would change it).
+    fn names_root(&self, text: &str) -> bool {
+        matches!(self.redact(text), Cow::Owned(_))
+    }
+
+    /// The byte end of the longest folder spelling that stands alone at byte `at`.
+    fn root_end(
+        &self,
+        text: &str,
+        at: usize,
+        character: char,
+        previous: Option<char>,
+    ) -> Option<usize> {
+        if previous.is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+        let first = fold(character);
+        self.spellings.iter().find_map(|spelling| {
+            if spelling.first() != Some(&first) {
+                return None;
+            }
+            let end = spelling_end(spelling, text, at)?;
+            text[end..]
+                .chars()
+                .next()
+                .is_none_or(|next| is_separator(next) || !is_file_name_character(next))
+                .then_some(end)
+        })
     }
 }
 
@@ -1215,225 +1293,185 @@ fn short_path(path: &Path) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&buf[..len as usize]).into())
 }
 
-/// Whether `text` names an absolute local path anywhere: a drive, UNC (including verbatim and
-/// forward-slash forms), home (`~`) or root path at the start of a token, a `file:` URL in any
-/// form, or the user's home folder anywhere. Network URLs are read as whole tokens, so the
-/// slashes in their path, query and fragment are not paths.
-fn contains_absolute_path(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let mut index = 0;
-    let mut after_url = false;
-    while index < chars.len() {
-        if let Some(end) = network_url_end(&chars, index) {
-            if embeds_file_url(&chars[index..end]) {
-                return true;
-            }
-            index = end;
-            after_url = true;
+/// The home and temporary folders, as named by the host, plus their canonical and (Windows) short
+/// spellings.
+static HOST_ROOTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut roots = Vec::new();
+    for folder in std::env::home_dir()
+        .into_iter()
+        .chain(Some(std::env::temp_dir()))
+    {
+        roots.extend(path_names(&folder));
+        #[cfg(windows)]
+        roots.extend(
+            short_path(&folder)
+                .ok()
+                .map(|short| short.to_string_lossy().into_owned()),
+        );
+    }
+    roots
+});
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_ROOTS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Stands in for the home and temporary folders on this thread until dropped.
+#[cfg(test)]
+pub(super) struct TestHostRoots(Option<Vec<String>>);
+
+#[cfg(test)]
+impl TestHostRoots {
+    pub(super) fn set(roots: &[&str]) -> Self {
+        let roots = roots.iter().map(|root| (*root).to_owned()).collect();
+        Self(TEST_HOST_ROOTS.with(|current| current.replace(Some(roots))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHostRoots {
+    fn drop(&mut self) {
+        TEST_HOST_ROOTS.with(|current| current.replace(self.0.take()));
+    }
+}
+
+fn host_roots() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(roots) = TEST_HOST_ROOTS.with(|current| current.borrow().clone()) {
+        return roots;
+    }
+    HOST_ROOTS.clone()
+}
+
+/// A folder as given and canonicalized.
+fn path_names(path: &Path) -> Vec<String> {
+    let mut names = vec![path.to_string_lossy().into_owned()];
+    names.extend(
+        path.canonicalize()
+            .ok()
+            .map(|canonical| canonical.to_string_lossy().into_owned()),
+    );
+    names
+}
+
+/// Every way report text may spell the absolute folder `root`, with `/` separators: as given,
+/// with and without a Windows verbatim prefix (`\\?\`, `\\?\UNC\`), and percent-encoded as in a
+/// file URL (both the minimal and the strict encoding). A relative folder, a drive or share root
+/// and `/` have no spellings.
+fn root_spellings(root: &str) -> Vec<String> {
+    let mut path = String::with_capacity(root.len());
+    for character in root.chars() {
+        let character = if character == '\\' { '/' } else { character };
+        // Keep a leading `//` (a share or verbatim prefix); collapse every other run.
+        if character == '/' && path.len() > 1 && path.ends_with('/') {
             continue;
         }
-        let character = chars[index];
-        let may_start = is_separator(character)
-            || character == '~'
-            || character.is_ascii_alphabetic() && chars.get(index + 1) == Some(&':');
-        let boundary = if !may_start {
-            None
-        } else if after_url {
-            Some(Boundary::Weak)
-        } else {
-            index
-                .checked_sub(1)
-                .map_or(Some(Boundary::Strong), |previous| {
-                    boundary_after(chars[previous])
-                })
-        };
-        if boundary.is_some_and(|boundary| path_starts(&chars[index..], boundary)) {
-            return true;
-        }
-        index += 1;
-        after_url = false;
+        path.push(character);
     }
-    contains_home(text)
-}
-
-/// Network URL schemes. A URL with one of these is one token and is left intact. Any other word
-/// before a colon, `file` included, is ordinary text, so `Saved://server/share` and `file:///x`
-/// both read as a prefix followed by an absolute path.
-const NETWORK_SCHEMES: [&str; 7] = ["http", "https", "ftp", "ftps", "sftp", "ws", "wss"];
-
-/// What may precede a root separator for it to start a path.
-#[derive(Clone, Copy, PartialEq)]
-enum Boundary {
-    /// Start of text, a quote or `=`: any separator starts a path.
-    Strong,
-    /// Whitespace, an opening bracket, or punctuation such as the colon ending a diagnostic
-    /// prefix: a separator followed by a space starts a path only when the path goes on.
-    Weak,
-}
-
-fn in_class(class: &regex::Regex, character: char) -> bool {
-    class.is_match(character.encode_utf8(&mut [0; 4]))
-}
-
-fn boundary_after(previous: char) -> Option<Boundary> {
-    if previous.is_alphanumeric() {
-        return None;
-    }
-    static STRONG: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"^["'\x60=\p{Pi}]$"#).expect("strong path boundaries")
-    });
-    static WEAK: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^[\s\p{Ps}\p{Pf}:;,|<>!?—–]$").expect("weak path boundaries")
-    });
-    if in_class(&STRONG, previous) {
-        Some(Boundary::Strong)
-    } else if in_class(&WEAK, previous) {
-        Some(Boundary::Weak)
+    let path = path.trim_end_matches('/');
+    let bare = if path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/unc/"))
+    {
+        format!("//{}", &path[8..])
     } else {
-        None
+        path.strip_prefix("//?/").unwrap_or(path).to_owned()
+    };
+    let drive = bare.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && bare.get(1..3) == Some(":/");
+    let (prefix, verbatim, folders) = if let Some(share) = bare.strip_prefix("//") {
+        // The server and share name a drive; a folder must follow them.
+        (2, format!("//?/UNC/{share}"), 3)
+    } else if drive {
+        (3, format!("//?/{bare}"), 1)
+    } else if bare.starts_with('/') {
+        (1, String::new(), 1)
+    } else {
+        return Vec::new();
+    };
+    if bare[prefix..]
+        .split('/')
+        .filter(|name| !name.is_empty())
+        .count()
+        < folders
+    {
+        return Vec::new();
+    }
+    let mut spellings = vec![
+        percent_encoded(&bare, |byte| {
+            byte > b' '
+                && byte < 0x7f
+                && !matches!(byte, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
+        }),
+        percent_encoded(&bare, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':')
+        }),
+        bare,
+    ];
+    if !verbatim.is_empty() {
+        spellings.push(verbatim);
+    }
+    spellings
+}
+
+fn percent_encoded(path: &str, keep: fn(u8) -> bool) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for &byte in path.as_bytes() {
+        if keep(byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// The byte end of `spelling` in `text` at byte `at`, or `None` when it does not occur there. The
+/// spelling's leading separators match one each, so in `file:///x` the folder `/x` starts at the
+/// last slash; any later separator takes in a run of separators in the text.
+fn spelling_end(spelling: &[char], text: &str, at: usize) -> Option<usize> {
+    let leading = spelling.iter().take_while(|&&c| c == '/').count();
+    let mut rest = text[at..].char_indices().peekable();
+    for (index, &expected) in spelling.iter().enumerate() {
+        let (_, character) = rest.next()?;
+        if fold(character) != expected {
+            return None;
+        }
+        if expected == '/' && index >= leading {
+            while rest.next_if(|&(_, next)| is_separator(next)).is_some() {}
+        }
+    }
+    Some(at + rest.peek().map_or(text.len() - at, |&(offset, _)| offset))
+}
+
+/// One character as folder matching compares it: lower case, with `\` read as `/`.
+fn fold(character: char) -> char {
+    if character == '\\' {
+        return '/';
+    }
+    let mut lower = character.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(lower), None) => lower,
+        _ => character,
     }
 }
 
-/// Backslashes count as slashes for detection only; the text itself is never rewritten.
 fn is_separator(character: char) -> bool {
     matches!(character, '/' | '\\')
 }
 
-/// Whether an absolute path begins at the start of `rest`, which follows `boundary`.
-fn path_starts(rest: &[char], boundary: Boundary) -> bool {
-    let at = |index: usize| rest.get(index).copied();
-    match rest[0] {
-        drive if drive.is_ascii_alphabetic() => {
-            at(1) == Some(':') && at(2).is_some_and(is_separator)
-        }
-        '~' => at(1).is_some_and(is_separator),
-        root if is_separator(root) => match at(1) {
-            _ if boundary == Boundary::Strong => true,
-            Some(next) if next.is_whitespace() => path_continues(&rest[1..]),
-            _ => true,
-        },
-        _ => false,
-    }
+fn is_file_name_character(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '-' | '_' | '.')
 }
 
-/// After a root separator and a space, as in `/ Lab Files/x.cif`: whether another separator
-/// joined to a name follows before the line, clause or enclosing bracket ends. `Width (/ right)`
-/// and `a / b` stay prose.
-fn path_continues(rest: &[char]) -> bool {
-    static END: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"^[\n\r\p{Pe}\p{Pf}"'\x60|;,<>]$"#).expect("path run ends")
-    });
-    let mut previous = ' ';
-    for &character in rest {
-        if in_class(&END, character) {
-            return false;
-        }
-        if is_separator(character) && !previous.is_whitespace() {
-            return true;
-        }
-        previous = character;
-    }
-    false
-}
-
-/// The end of a network URL (`scheme://authority/path?query#fragment`) starting at `start`.
-fn network_url_end(chars: &[char], start: usize) -> Option<usize> {
-    let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
-    if !chars[start].is_ascii_alphabetic()
-        || start
-            .checked_sub(1)
-            .is_some_and(|previous| scheme_char(chars[previous]))
-    {
-        return None;
-    }
-    let colon = start
-        + chars[start..]
-            .iter()
-            .position(|&c| !scheme_char(c))
-            .unwrap_or(chars.len() - start);
-    let scheme: String = chars[start..colon].iter().collect();
-    if chars.get(colon..colon + 3) != Some(&[':', '/', '/'])
-        || chars
-            .get(colon + 3)
-            .is_none_or(|&c| is_separator(c) || c.is_whitespace())
-        || !NETWORK_SCHEMES
-            .iter()
-            .any(|network| network.eq_ignore_ascii_case(&scheme))
-    {
-        return None;
-    }
-    static END: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"^[\s\\"'\x60<>|\p{Pi}\p{Pf}]$"#).expect("URL ends"));
-    Some(
-        colon
-            + chars[colon..]
-                .iter()
-                .position(|&c| in_class(&END, c))
-                .unwrap_or(chars.len() - colon),
-    )
-}
-
-/// A `file:` URL carried inside a network URL, such as in its query.
-fn embeds_file_url(url: &[char]) -> bool {
-    url.windows(6).any(|window| {
-        window[..5]
-            .iter()
-            .zip("file:".chars())
-            .all(|(&c, expected)| c.eq_ignore_ascii_case(&expected))
-            && is_separator(window[5])
-    })
-}
-
-/// The user's home folder, in every spelling the host can name, compared case-insensitively
-/// with forward slashes.
-static HOME: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let Some(home) = std::env::home_dir() else {
-        return Vec::new();
-    };
-    let mut paths = vec![home.clone()];
-    paths.extend(home.canonicalize().ok());
-    // Windows can also name the folder by its 8.3 short path.
-    #[cfg(windows)]
-    paths.extend(short_path(&home).ok());
-    let mut spellings = Vec::new();
-    for path in paths {
-        if !path
-            .components()
-            .any(|component| matches!(component, std::path::Component::Normal(_)))
-        {
-            continue;
-        }
-        let text = comparable(&path.to_string_lossy());
-        let text = text.trim_end_matches('/');
-        let text = if let Some(unc) = text.strip_prefix("//?/unc/") {
-            format!("//{unc}")
-        } else {
-            text.strip_prefix("//?/").unwrap_or(text).to_owned()
-        };
-        if !spellings.contains(&text) {
-            spellings.push(text);
-        }
-    }
-    spellings
-});
-
-fn comparable(text: &str) -> String {
-    text.replace('\\', "/").to_lowercase()
-}
-
-fn contains_home(text: &str) -> bool {
-    !HOME.is_empty() && {
-        let text = comparable(text);
-        HOME.iter().any(|home| text.contains(home.as_str()))
-    }
-}
-
-/// The SDK's request-time restriction on declared retry labels (API 0.1.29).
+/// The SDK's request-time restriction on declared retry labels (API 0.1.29), the same rule as
+/// plugin-api `companionPathLike`.
 pub(super) fn path_like(text: &str) -> bool {
     // Keep crystallography strings such as P2(1)/c and ordinary numeric fractions.
     text.contains('\\')
         || text.contains("file:")
-        || contains_home(text)
         || text.char_indices().any(|(index, ch)| {
             ch == '/'
                 && text[..index].chars().next_back().is_none_or(|previous| {
@@ -1461,10 +1499,26 @@ mod tests {
     };
     use serde_json::json;
 
-    const STDERR_REDACTED: &str = "[Companion diagnostic contains a local path.]";
-
     fn fixture(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
+    }
+
+    fn path_fixture() -> Value {
+        fixture(include_str!(
+            "../../../../../packages/plugin-api/src/__fixtures__/companion-path-like.json"
+        ))
+    }
+
+    /// The fixture's stand-in home, temporary and run folders.
+    fn fixture_roots() -> RunRoots {
+        let fixture = path_fixture();
+        let roots: Vec<&str> = fixture["hostRoots"]["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|root| root.as_str().unwrap())
+            .collect();
+        RunRoots::local(&roots)
     }
 
     fn report_roots(handoff: &Path, workspace: &Path) -> RunRoots {
@@ -1488,21 +1542,19 @@ mod tests {
         report_roots(handoff, workspace)
     }
 
-    fn assert_report_text(text: &str, roots: &RunRoots, redacted: bool) {
+    /// `text` as a report value, a report key and stderr: the value and stderr become `expected`,
+    /// and the key is refused when `expected` differs from `text`.
+    fn assert_report_text(text: &str, roots: &RunRoots, expected: &str) {
         let bytes = serde_json::to_vec(&json!({ "message": [text] })).unwrap();
         let (value, _) = parse_output_in(&bytes, None, roots).unwrap();
-        assert_eq!(
-            value["message"][0],
-            if redacted { REDACTED_PATH } else { text },
-            "{text}"
-        );
+        assert_eq!(value["message"][0], expected, "{text}");
 
         let bytes = serde_json::to_vec(&json!({ "nested": { (text): 42 } })).unwrap();
         let report = parse_output_in(&bytes, None, roots);
-        if redacted {
-            assert!(report.is_none(), "accepted key {text}");
-        } else {
+        if text == expected {
             assert_eq!(report.unwrap().0["nested"][text], 42, "{text}");
+        } else {
+            assert!(report.is_none(), "accepted key {text}");
         }
 
         let failure = Failure::new(RunCode::ExitNonzero, "failed").step(
@@ -1513,9 +1565,13 @@ mod tests {
         );
         assert_eq!(
             failure.diagnostic.unwrap().stderr_tail.as_deref(),
-            Some(if redacted { STDERR_REDACTED } else { text }),
+            Some(expected),
             "{text}"
         );
+    }
+
+    fn assert_kept(text: &str, roots: &RunRoots) {
+        assert_report_text(text, roots, text);
     }
 
     fn assert_replaced_folder_refused(workspace: bool, replace: impl Fn(&Path, &Path)) {
@@ -1648,78 +1704,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn absolute_paths_in_values_keys_and_stderr() {
-        for text in [
-            "/",
-            "Saved:/Users/name/x.cif",
-            "output:/Users/My Files/x.cif",
-            "error,/private/tmp/file",
-            "details—/Users/name/x.cif",
-            "failed reading '/outside/any/run'",
-            "/ leading space",
-            "failed reading '/ leading space'",
-            "missing [~/Lab Files/x.cif]",
-            r"output:C:\Users\name\x.cif",
-            "Saved:C:/Users/name/file.cif",
-            r"Saved:\\server\share\x.cif",
-            "output=//server/share/x.cif",
-            r"opening \\?\C:\Lab Files\x.cif",
-            r"opening \\?\UNC\server\share\x.cif",
-            r"saved to C:\PROGRA~1\CHEMDR~1\OUT.CIF",
-            "missing file:///some/output",
-            "missing FILE://server/share/x.cif",
-            "wrote / Lab Files/result.cif",
-            "Saved://server/share/x.cif",
-            r"file:\C:\Lab%20Files\x.cif",
-            r"File:\C:\Lab%20Files\x.cif",
-            "File:/C:/Lab%20Files/x.cif",
-            "see https://example.org/?u=file:///private/x.cif",
-            "Saved:https://example.org/x /private/x.cif",
-        ] {
-            assert_report_text(text, &RunRoots::default(), true);
-        }
-    }
-
-    #[test]
-    fn network_urls_and_prose_slashes_stay_whole() {
-        for text in [
-            "https://example.org/?next=/dashboard",
-            "see https://example.org/?next=/dashboard#/x, then retry",
-            "HTTPS://Example.org/a?b=//c",
-            "Width (/ right)",
-            "a / b",
-            "a / b, c/d",
-            "x\\y",
-            "file:relative",
-            "1/2",
-        ] {
-            assert_report_text(text, &RunRoots::default(), false);
-        }
-    }
-
-    #[test]
-    fn the_home_folder_is_private_anywhere_in_report_text() {
-        let Some(home) = std::env::home_dir() else {
-            return;
-        };
-        let home = home.to_str().unwrap();
-        for text in [
-            format!("x{home}y"),
-            format!("x{}y", home.to_uppercase()),
-            format!("x{}y", home.replace('\\', "/")),
-        ] {
-            assert_report_text(&text, &RunRoots::default(), true);
-            assert!(path_like(&text), "{text}");
-        }
-    }
-
     // The SDK and the host use the same request validation for declared labels.
     #[test]
     fn shared_path_fixture_refuses_the_same_labels_as_the_sdk() {
-        let fixture = fixture(include_str!(
-            "../../../../../packages/plugin-api/src/__fixtures__/companion-path-like.json"
-        ));
+        let fixture = path_fixture();
+        let roots = fixture_roots();
         let input = Input {
             extension: Extension::Xyz,
             text: "1\n\nC 0 0 0\n".into(),
@@ -1741,7 +1730,118 @@ mod tests {
                 expected,
                 "label {text}"
             );
+            // A label the SDK accepts reaches the report unchanged, so it can match its row.
+            if !expected {
+                assert_kept(text, &roots);
+            }
         }
+    }
+
+    // The same cases, with the same stand-in folders, document the host rule in the shared fixture.
+    #[test]
+    fn shared_root_fixture_replaces_known_folders_and_keeps_the_rest() {
+        let fixture = path_fixture();
+        let roots = fixture_roots();
+        for case in fixture["hostRoots"]["cases"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let expected = case["redacted"].as_str().unwrap();
+            assert_report_text(text, &roots, expected);
+            // Whatever redaction rewrites, the SDK refuses as a retry label.
+            assert!(text == expected || path_like(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn report_values_keys_and_stderr_lose_the_home_folder_only() {
+        let roots = RunRoots::local(&["/Users/alice", r"C:\Users\Alice B"]);
+        for (text, expected) in [
+            ("/Users/alice/x.cif", "[local path removed]/x.cif"),
+            (
+                "wrote /Users/alice/Lab (old)/result.cif",
+                "wrote [local path removed]/Lab (old)/result.cif",
+            ),
+            ("Saved://Users/alice/x", "Saved:/[local path removed]/x"),
+            (
+                "file:///Users/alice/x.cif",
+                "file://[local path removed]/x.cif",
+            ),
+            (
+                "file:///C:/Users/Alice%20B/x.cif",
+                "file:///[local path removed]/x.cif",
+            ),
+            (
+                "see https://example.org/?input=C:/Users/Alice B/result.cif",
+                "see https://example.org/?input=[local path removed]/result.cif",
+            ),
+            (r"C:\Users\Alice B", "[local path removed]"),
+            ("/USERS/ALICE/X", "[local path removed]/X"),
+        ] {
+            assert_report_text(text, &roots, expected);
+        }
+        for text in [
+            "https://example.org/?next=/dashboard",
+            "https://example.org/profile:/dashboard",
+            r"Angle \theta",
+            "cache/Users/alice-quality",
+            "/Users/alice-old/x",
+            "P2(1)/c",
+            "Signal/noise-ratio",
+            "Width (/ right)",
+            "results/missing.cif",
+            "/",
+        ] {
+            assert_kept(text, &roots);
+        }
+    }
+
+    #[test]
+    fn drive_roots_relative_folders_and_slash_have_no_spellings() {
+        for root in [
+            "/",
+            "",
+            "C:\\",
+            "C:/",
+            "C:",
+            r"\\?\C:\",
+            r"\\server\share",
+            "tmp",
+            "./x",
+        ] {
+            assert!(root_spellings(root).is_empty(), "{root}");
+        }
+        let roots = RunRoots::local(&["/", "C:\\", r"\\server\share"]);
+        assert!(roots.spellings.is_empty());
+        assert_kept("/x C:\\y \\\\server\\share\\z", &roots);
+        assert_eq!(
+            root_spellings(r"\\server\share\Lab Data\"),
+            [
+                "//server/share/Lab%20Data",
+                "//server/share/Lab%20Data",
+                "//server/share/Lab Data",
+                "//?/UNC/server/share/Lab Data",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_home_and_temporary_folders_come_from_the_host() {
+        {
+            let _roots = TestHostRoots::set(&["/Users/alice"]);
+            let report = json!({"message": "/Users/alice/x.cif"}).to_string();
+            let (value, _) = parse_output(report.as_bytes(), None).unwrap();
+            assert_eq!(value["message"], "[local path removed]/x.cif");
+        }
+        let temp = std::env::temp_dir().join("x.cif");
+        let text = format!("wrote {}", temp.display());
+        let report = json!({ "message": text }).to_string();
+        let (value, _) = parse_output(report.as_bytes(), None).unwrap();
+        assert_eq!(
+            value["message"],
+            format!(
+                "wrote [local path removed]{}x.cif",
+                std::path::MAIN_SEPARATOR
+            )
+        );
     }
 
     #[test]
@@ -1768,43 +1868,82 @@ mod tests {
             "Energy (eV)/atom",
             "a / b",
         ] {
-            assert_report_text(text, &roots, false);
+            assert_kept(text, &roots);
         }
     }
 
     #[test]
-    fn run_names_and_absolute_roots_are_private_anywhere_in_report_text() {
+    fn run_folders_are_replaced_and_what_follows_them_is_kept() {
         let handoff = TestDirectory::new();
         let workspace = TestDirectory::new();
+        let parent = handoff.0.parent().unwrap().to_str().unwrap().to_owned();
+        // The run folders sit inside the stand-in temporary folder; each is removed whole.
+        let _host = TestHostRoots::set(&[&parent]);
         let roots = report_roots(&handoff.0, &workspace.0);
         for root in [&handoff.0, &workspace.0] {
             let name = root.file_name().unwrap().to_str().unwrap();
-            for text in [
-                name.to_owned(),
-                format!("prefix{name}suffix"),
-                format!("prefix{}suffix", root.display()),
-                format!("prefix{}suffix", root.canonicalize().unwrap().display()),
+            for spelling in [
+                root.display().to_string(),
+                root.canonicalize().unwrap().display().to_string(),
+                root.display().to_string().to_uppercase(),
             ] {
-                assert_report_text(&text, &roots, true);
+                for separator in ["/", "\\"] {
+                    let spelling = spelling.replace(['/', '\\'], separator);
+                    assert_report_text(
+                        &format!("wrote {spelling}{separator}out.cif"),
+                        &roots,
+                        &format!("wrote [local path removed]{separator}out.cif"),
+                    );
+                }
             }
+            // Glued to a word, the folder is part of that word.
+            assert_kept(&format!("prefix{}", root.display()), &roots);
+            assert_kept(name, &roots);
+            assert_kept(&format!("{name}/out.cif"), &roots);
         }
+        assert_report_text(
+            &format!("{parent}/other/x"),
+            &roots,
+            "[local path removed]/other/x",
+        );
     }
 
     #[cfg(windows)]
     #[test]
-    fn short_absolute_run_paths_are_private_anywhere_in_report_text() {
+    fn short_run_folder_paths_are_replaced() {
         let handoff = TestDirectory::new();
         let workspace = TestDirectory::new();
+        let _host = TestHostRoots::set(&[]);
         let roots = report_roots(&handoff.0, &workspace.0);
         for root in [&handoff.0, &workspace.0] {
             let short = short_path(root).unwrap();
             let short = short.to_str().unwrap();
-            for path in [short.to_owned(), short.replace('\\', "/")] {
-                assert_report_text(&format!("prefix{path}suffix"), &roots, true);
+            for (path, separator) in [(short.to_owned(), "\\"), (short.replace('\\', "/"), "/")] {
+                assert_report_text(
+                    &format!("saved {path}{separator}out.cif"),
+                    &roots,
+                    &format!("saved [local path removed]{separator}out.cif"),
+                );
             }
         }
     }
 
+    #[test]
+    fn stderr_tail_is_cut_after_redaction() {
+        let roots = RunRoots::local(&["/Users/alice"]);
+        let mut stderr = "x".repeat(STDERR_TAIL_BYTES);
+        stderr.push_str("\nsaved /Users/alice/x.cif\n");
+        let tail = stderr_tail(stderr.as_bytes(), &roots).unwrap();
+        assert!(tail.len() <= STDERR_TAIL_BYTES);
+        assert!(tail.ends_with("saved [local path removed]/x.cif"), "{tail}");
+        // A folder straddling the cut is still removed whole.
+        let mut stderr = "y".repeat(10);
+        stderr.push_str(" /Users/alice/");
+        stderr.push_str(&"z".repeat(STDERR_TAIL_BYTES - 8));
+        let tail = stderr_tail(stderr.as_bytes(), &roots).unwrap();
+        assert!(!tail.contains("alice"), "{tail}");
+        assert_eq!(stderr_tail(b"  \n", &roots), None);
+    }
     #[test]
     fn each_declared_label_can_start_the_next_attempt_despite_folder_name_collisions() {
         let handoff = TestDirectory::new();
