@@ -8,7 +8,7 @@ function errorMessage(error: unknown): string {
 /** Display-only: strips the Windows verbatim prefix, as the native dialogs do. */
 export function shownAppPath(path: string): string {
   if (path.startsWith("\\\\?\\UNC\\")) return `\\\\${path.slice(8)}`;
-  if (/^\\\\\?\\[A-Za-z]:/.test(path)) return path.slice(4);
+  if (path.startsWith("\\\\?\\")) return path.slice(4);
   return path;
 }
 
