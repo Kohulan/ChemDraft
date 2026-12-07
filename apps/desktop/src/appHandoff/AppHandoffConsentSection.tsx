@@ -5,6 +5,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Display-only: strips the Windows verbatim prefix, as the native dialogs do. */
+export function shownAppPath(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return `\\\\${path.slice(8)}`;
+  if (/^\\\\\?\\[A-Za-z]:/.test(path)) return path.slice(4);
+  return path;
+}
+
 export function AppHandoffConsentSection({ consents, pluginNames, catalogKey, disabled }: {
   consents: AppHandoffConsents;
   pluginNames: ReadonlyMap<string, string>;
@@ -77,7 +84,7 @@ export function AppHandoffConsentSection({ consents, pluginNames, catalogKey, di
             <p>{pluginName ? `${pluginName} (${row.pluginId})` : row.pluginId} · {conflict ? "All operations" : operation} · {
               { allowed: "Allowed for menu and assistant runs", refused: "Refused for menu and assistant runs", inactive: "Inactive", revoked: "Revoked", conflict: "Conflicting consents" }[row.status]
             }</p>
-            <p className="plugin-manager-id">{row.appPath}</p>
+            <p className="plugin-manager-id">{shownAppPath(row.appPath)}</p>
           </div>
           {row.status !== "revoked" && <button type="button" className="plugin-manager-button" disabled={disabled || revoking !== undefined}
             aria-label={`Revoke app handoff from ${pluginName ?? row.pluginId} to ${row.appName} (${conflict ? "all operations" : operation})`} onClick={event => void revoke(row, event.currentTarget)}>
