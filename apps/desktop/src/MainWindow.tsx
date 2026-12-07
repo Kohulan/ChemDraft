@@ -1,3 +1,4 @@
+import type { ListenForAppHandoff } from "./appHandoff/nativeMenu";
 import "@tauri-apps/api/path";
 import { interactive3dWorkspaceStatusText, Interactive3dWorkspaceStatus } from "./Interactive3dWorkspaceStatus";
 import { CanvasContextMenu, NATIVE_CANVAS_MENU_CLOSED_EVENT } from "./CanvasContextMenu";
@@ -296,10 +297,11 @@ import {
 import { isAnalysisWindowActionAuthorized, resolvePluginPanelAction } from "./plugins/pluginPanelActions";
 import { canvasOverlayDockSlots, PluginCanvasOverlay } from "./plugins/PluginCanvasOverlay";
 import { pluginPanelOpenCommand } from "./plugins/pluginPanelOpenCommand";
-import { canvasOverlayPrompt, OVERLAY_BUSY_MESSAGE, pluginCanvasOverlayOpenCommand } from "./plugins/pluginCanvasOverlayControls";
+import { assistantOverlayStopCommand, canvasOverlayPrompt, OVERLAY_BUSY_MESSAGE, OVERLAY_PROMPT_DISABLED_MESSAGE, pluginCanvasOverlayOpenCommand } from "./plugins/pluginCanvasOverlayControls";
 import type { PluginPanelActionRequest, PluginPanelActionResult } from "./plugins/pluginPanelActionTypes";
 import { handleSpectrumWindowAction, saveBinaryFileHere, saveTextFileHere, spectrumToPdf } from "./plugins/spectrumExport";
-import type { QueuedProposedPatch } from "@chemdraft/plugin-host";
+import type { QueuedProposedPatch, RequestDocument } from "@chemdraft/plugin-host";
+import type { AssistantDocumentBinding } from "./assistant/AssistantToolsController";
 import { hoverKeyFromEvent, isBlockedByModalDialog, resolveHoverKey, shouldIgnoreShortcutTarget, subscribeToModalDialogChanges, type ShortcutPlatform } from "@chemdraft/shortcut-engine";
 import {
   atomLabelAnchorOffset,
@@ -959,7 +961,8 @@ import { usePluginRuntime, pluginCommandFailure } from "./plugins/usePluginRunti
 import { isTauriHost } from "./plugins/pluginStagingFs";
 import { PluginPanelSurface } from "./plugins/PluginPanelSurface";
 import { PLUGIN_DIAGNOSTICS_COMMAND_ID } from "./plugins/pluginMenuModel";
-import { buildPluginSelectionSnapshot, computeObjectFingerprint } from "./plugins/selectionSnapshot";
+import { buildPluginSelectionSnapshot, computeObjectFingerprint, pluginSelectionObjectIds } from "./plugins/selectionSnapshot";
+import { assertConnectionPointSource, assertVerifiedConnectionPointEdit, verifyConnectionPointEdit } from "./plugins/connectionPointEdit";
 import { buildMainWindowNativeMenuItems, syncPluginNativeMenuItems } from "./plugins/nativePluginMenu";
 import {
   arrowNudgeOffset,
@@ -1422,6 +1425,35 @@ const OBJECT_DRAG_THRESHOLD = 4;
 const GRAPHIC_HANDLE_DRAG_THRESHOLD = 1;
 const LASSO_POINT_SPACING_PX = 3;
 
+const OVERLAY_REQUEST_TIMEOUT_MS = 35 * 60_000;
+const OVERLAY_STOP_GRACE_MS = 5_000;
+
+/** A connection-point mark's history entry and the native part selections on either side of it. */
+interface ConnectionPointMarkHistory {
+  before: ChemDraftDocument;
+  after: ChemDraftDocument;
+  selectionBefore: NativeMoleculeSelectionPart[];
+  markers: NativeMoleculeSelectionPart[];
+}
+
+interface ConnectionPointMarks {
+  byBefore: WeakMap<ChemDraftDocument, ConnectionPointMarkHistory>;
+  byAfter: WeakMap<ChemDraftDocument, ConnectionPointMarkHistory>;
+}
+
+/**
+ * The mark whose own history step `direction` would take from `history`, if any: undo when the
+ * entry below the present is the mark's before-document and the present has the mark's content;
+ * redo when the next entry is its after-document and the present has the content from before it.
+ */
+function connectionPointMarkStep(marks: ConnectionPointMarks, history: DocumentHistory,
+  direction: "undo" | "redo"): ConnectionPointMarkHistory | undefined {
+  const neighbour = direction === "undo" ? history.past.at(-1) : history.future[0];
+  const mark = neighbour && (direction === "undo" ? marks.byBefore : marks.byAfter).get(neighbour);
+  if (!mark) return undefined;
+  const expected = direction === "undo" ? mark.after : mark.before;
+  return assistantDocumentContentUnchanged(expected, history.present, { checkBracketIdentity: true }) ? mark : undefined;
+}
 
 const NUMERIC_ENTRY_DURING_DRAG_STATUS = "Finish the current drag, then enter a value";
 
@@ -1531,6 +1563,7 @@ export function flattenWarningMessages(warnings: readonly FlattenWarning[]): str
 const ARROW_STYLE_DEFAULTS_STORAGE_KEY = "chemdraft.arrowStyleDefaults.v1";
 
 export interface MainWindowProps {
+  listenForAppHandoff?: ListenForAppHandoff;
   initialPaletteMode?: PaletteMode;
   initialRulersVisible?: boolean;
   initialCrosshairsVisible?: boolean;
@@ -1591,6 +1624,7 @@ function molecularInspectorSubject(molecule: MoleculeObject, document: ChemDraft
 }
 
 export function MainWindow({
+  listenForAppHandoff,
   initialPaletteMode = "floating",
   initialRulersVisible = true,
   initialCrosshairsVisible = true,
@@ -2470,6 +2504,9 @@ export function MainWindow({
     height: 0
   }));
   const [status, setStatus] = useState("Blank native document");
+  const lastAppHandoffStatus = useRef<{ message: string; feedback?: object }>(undefined);
+  const handoffStatusLines = lastAppHandoffStatus.current?.message === status && status.includes("\n")
+    ? status.split("\n") : undefined;
   const tableDraftStatusRef = useRef<{ announced: string; original: string } | undefined>(undefined);
   // Keep import findings and the latest save findings independent for this tab.
   // Replacing the document drops both (resetDocumentHistory).
@@ -2513,7 +2550,7 @@ export function MainWindow({
   moleculeStyleOverridePromptRef.current = moleculeStyleOverridePrompt;
   const [interactive3dWorkspace, setInteractive3dWorkspace] = useState<Interactive3dWorkspaceState | undefined>();
   const [, setLastAnalysis] = useState<StructureAnalysisResult | null>(null);
-  const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput }) => void | Promise<void>>(() => undefined);
+  const invokeCommandRef = useRef<(commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => void | Promise<void>>(() => undefined);
   const documentRef = useRef(document);
   // Identifies the working document for a plugin's `documents.applyPatch` (see
   // `DesktopPluginRuntimeOptions.getActiveDocumentKey`). Bumped only in `resetDocumentHistory` — the
@@ -2563,6 +2600,9 @@ export function MainWindow({
     inheritedUndoLabelDocumentsRef.current.delete(document);
   }, []);
   const repeatUnitHistorySelectionsRef = useRef(new WeakMap<ChemDraftDocument, NativeMoleculeSelectionPart[]>());
+  // Each connection-point mark's history entry, keyed by its before- and after-document (see
+  // restoreDocumentHistory). One document can be both one mark's result and the next mark's start.
+  const connectionPointMarksRef = useRef<ConnectionPointMarks>({ byBefore: new WeakMap(), byAfter: new WeakMap() });
   const fileStateRef = useRef<NativeFileState>(fileState);
   // Successful explicit saves, per tab, including a save completed while its label editor is open.
   const documentSaveRevisionsRef = useRef(new Map<string, number>());
@@ -9996,10 +10036,17 @@ export function MainWindow({
     finishActiveNativeTextEdit();
     let nextHistory: DocumentHistory | undefined;
     let undoLabel: string | undefined;
+    let markSelection: NativeMoleculeSelectionPart[] | undefined;
     installDocumentHistory((history) => {
+      // Only the step of a connection-point mark itself, found by its recorded documents (a
+      // selection-only change since still counts), moves between exactly those documents and restores
+      // the selection from before the mark (undo) or its new markers (redo). Every other step is untouched.
+      const mark = connectionPointMarkStep(connectionPointMarksRef.current, history, direction);
+      markSelection = mark && (direction === "undo" ? mark.selectionBefore : mark.markers);
       const recordedAfter = assistantRecordedAfterRef.current.get(history.present);
       const currentHistory = { ...history,
-        present: direction === "undo" && recordedAfter ? recordedAfter : atomLabelHistorySnapshot(history.present) };
+        present: mark ? (direction === "undo" ? mark.after : mark.before)
+          : direction === "undo" && recordedAfter ? recordedAfter : atomLabelHistorySnapshot(history.present) };
       const restored = direction === "undo" ? undoDocumentHistory(currentHistory) : redoDocumentHistory(currentHistory);
       if (restored === currentHistory) return history;
       undoLabel = direction === "undo"
@@ -10014,7 +10061,8 @@ export function MainWindow({
     }
 
     const repeatUnitSelection = repeatUnitHistorySelectionsRef.current.get(nextHistory.present);
-    if (repeatUnitSelection) setSelectedNativeMoleculeParts(repeatUnitSelection);
+    if (markSelection) setSelectedNativeMoleculeParts(markSelection);
+    else if (repeatUnitSelection) setSelectedNativeMoleculeParts(repeatUnitSelection);
 
     historyNavigationCountRef.current += 1;
     // Redoing the supplied practice structure returns to the clean starting drawing.
@@ -13553,19 +13601,22 @@ export function MainWindow({
   const pluginPanelStalenessSentRef = useRef(new Map<string, { revision: number; stale: boolean }>());
   const openedPluginPanelWindowsRef = useRef(new Set<string>());
   // Serialize repeated analyzer requests per owning plugin. Reports do not expose an invocation id,
-  // so overlapping runs cannot otherwise prove which late result is older. A monotonic generation
-  // suppresses obsolete status updates while the queue guarantees the newest requested run settles
-  // last; ordinary commands remain serialized only with repeats of that same command.
-  const pluginCommandQueuesRef = useRef(new Map<string, Promise<void>>());
-  const [pendingPluginCommands, setPendingPluginCommands] = useState<ReadonlySet<string>>(() => new Set());
-  const pluginCommandGenerationsRef = useRef(new Map<string, number>());
+  // so overlapping runs cannot otherwise prove which late result is older. Only the last pending
+  // run publishes status. Ordinary commands serialize only with repeats of that same command.
+  const pluginCommandQueuesRef = useRef(new Map<string, {
+    completion: Promise<void>;
+    pending: Set<Promise<void>>;
+    writeWarningStatuses: string[];
+    started: boolean;
+    stop?: AbortController;
+    stopping?: boolean;
+  }>());
+  const [, refreshPluginCommandQueues] = useState(0);
+  // Per overlay command: the plugin Stop invocation bound to its current or last stopped request.
+  const overlayStopInvocationsRef = useRef(new Map<string, AbortController>());
   // Per menu-invoked plugin command: the status of each write it made that carried a warning (a lone-H
   // cache kept as stored), so the command's final status, which reports its selection warnings, keeps it.
   const pluginWriteWarningStatusesRef = useRef(new Map<string, string[]>());
-  // Per plugin command queue: the write-warning statuses of its newest requested run. A run a newer
-  // one supersedes publishes no status, so it hands its committed writes' warnings to that run, which
-  // settles after it and publishes them: a committed write's warning is never lost.
-  const pluginCommandLatestWriteWarningsRef = useRef(new Map<string, string[]>());
   // A refused analyzer run opens no report window; this notice says why (see AnalyzerNotice).
   const [analyzerNotice, setAnalyzerNotice] = useState<AnalyzerNotice | undefined>(undefined);
   const analyzerNoticeIdRef = useRef(0);
@@ -13606,7 +13657,14 @@ export function MainWindow({
   // reach the host through refs, so it is never rebuilt when they change (see usePluginRuntime).
   const nameResolutionStatusRef = useRef<string | undefined>(undefined);
   const pluginRuntime = usePluginRuntime({
+    listenForAppHandoff,
     onPluginUpdateStatus: setStatus,
+    onAppHandoffStatus: (message, feedback, replaceOwnStatus) => {
+      const previous = lastAppHandoffStatus.current;
+      if (replaceOwnStatus && (!previous || previous.feedback !== feedback)) return;
+      lastAppHandoffStatus.current = { message, feedback };
+      setStatus(current => !replaceOwnStatus || current === previous?.message ? message : current);
+    },
     onNameResolutionStatus: text => {
       nameResolutionStatusRef.current = text;
       if (text) setStatus(text);
@@ -13618,11 +13676,14 @@ export function MainWindow({
     captureRequestDocument: () => {
       const tabId = activeDocumentTabIdRef.current;
       const key = requestDocumentKey(tabId);
-      return {
+      // The tab lets a legacy assistant request begun later by the Worker stay on this Send's tab.
+      const document: RequestDocument & AssistantDocumentBinding = {
         key,
+        tabId,
         read: () => requestDocumentKeysRef.current.get(tabId) === key ? assistantHistoryPort.read(tabId) : undefined,
         viewport: () => assistantHistoryPort.getViewportRect?.(tabId)
       };
+      return document;
     },
     requestPageSpace: {
       plan: planRequestPageFit,
@@ -13660,10 +13721,17 @@ export function MainWindow({
     // `warnings` is the collector of the command invocation that is reading (see the plugin command
     // dispatch below); a read outside one gets none and stays silent.
     getSelection: (warnings) => buildPluginSelectionSnapshot(documentRef.current, warnings),
+    captureSelection: document => {
+      const parts = selectedNativeMoleculePartsRef.current;
+      const selection = document.selection;
+      return { objectIds: pluginSelectionObjectIds(document, parts), read: (live, pages, warnings) =>
+        buildPluginSelectionSnapshot({ ...live, selection }, warnings, undefined, parts, pages) };
+    },
     commandRegistry: registry,
     createStorage: createPersistentPluginStorage,
     onProposedPatchesChanged: () => setPatchQueueVersion((version) => version + 1),
-    applyDocumentPatch: async ({ plugin, command, patch, undoLabel, signal, writeScopeObjectIds, writeScopePages, repeatUnitCleanup, onCommitted }) => {
+    applyDocumentPatch: async ({ plugin, command, patch, undoLabel, signal, writeScopeObjectIds, writeScopePages, repeatUnitCleanup, connectionPointEdit,
+      onCommitted }) => {
       if (quitInteractionRef.current) throw new Error("Quit is waiting for a choice; nothing was inserted.");
       const gate = pluginWriteGateRef.current;
       if (!gate) throw new Error("The document window is closing; nothing was inserted.");
@@ -13680,6 +13748,7 @@ export function MainWindow({
           throw new Error("The document changed while the plugin was running; nothing was inserted.");
         }
         const before = documentRef.current;
+        if (connectionPointEdit) assertConnectionPointSource(before, connectionPointEdit);
         assertPluginPatchWriteScope(before, patch, writeScopeObjectIds, undefined, undefined, writeScopePages);
         const previousIds = new Set(before.pages.flatMap(page => page.objects.map(object => object.id)));
         const applied = applyPluginDocumentPatch(before, patch, {
@@ -13688,6 +13757,7 @@ export function MainWindow({
             bounds: assistantHistoryPort.getViewportRect?.(activeDocumentTabIdRef.current) }
         });
         const assistantTxId = assistantTransactions.activeTransactionForPlugin(plugin.id, activeDocumentTabIdRef.current);
+        if (connectionPointEdit && assistantTxId) throw new Error("Finish the active assistant request before marking connection points.");
         if (!assistantTxId && assistantTransactions.activeTransactionForPlugin(plugin.id)) {
           throw new Error("The assistant request belongs to another document tab; write refused.");
         }
@@ -13708,7 +13778,8 @@ export function MainWindow({
         }
         const authored = rebasePluginPatch(before, patch);
         const normalized = normalizeCommittedDocument(placed);
-        const refreshed = refreshPluginPatchChemistry(before, normalized, authored, writeScopeObjectIds, signal, writeScopePages);
+        const refreshed = connectionPointEdit ? verifyConnectionPointEdit(before, normalized, connectionPointEdit, signal)
+          : refreshPluginPatchChemistry(before, normalized, authored, writeScopeObjectIds, signal, writeScopePages);
         const isCurrent = () => mountedRef.current && !quitInteractionRef.current && documentIdentityRef.current === documentIdentity &&
           assistantDocumentContentUnchanged(before, documentRef.current, { checkBracketIdentity: true });
         let prepared = normalized;
@@ -13721,22 +13792,40 @@ export function MainWindow({
           }
         }
         let committed = prepared;
+        const markedAtoms = connectionPointEdit && fromSelectionItems(connectionPointEdit.atomIds.map(atomId => ({
+          kind: "atom", objectId: connectionPointEdit.source.id, atomId
+        }))).nativeMoleculeParts;
         const pending = commitWithPageFit(before, prepared, (document, fitBaseline) => {
           // Compare the fitted commit against the original pages plus their consented deltas.
           const baseline = fitBaseline(before);
           let cleanup: ReturnType<typeof finishScopedRepeatUnitCleanup>;
           const assertFinalDocument = (document: ChemDraftDocument) => {
             assertPluginDocumentWriteScope(baseline, document, patch, writeScopeObjectIds, writeScopePages);
+            if (connectionPointEdit) assertConnectionPointSource(documentRef.current, connectionPointEdit);
             signal?.throwIfAborted();
             pluginRuntimeRef.current!.host.requirePermission(plugin.id, "document.write");
             cleanup = finishScopedRepeatUnitCleanup(repeatUnitCleanup, before, document, authored.patch);
             committed = cleanup?.document ?? document;
+            if (connectionPointEdit) assertVerifiedConnectionPointEdit(prepared, committed, connectionPointEdit);
             return committed;
           };
           // Both history paths normalize again; check their actual final state, after page fit too.
           let installed = true;
           if (assistantTxId) assistantTransactions.writeAssistantTransaction(assistantTxId, document, applied.receipt.objectIds, prepared, assertFinalDocument);
-          else installed = commitDocumentChange(document, undoLabel, false, assertFinalDocument, PLUGIN_WRITE);
+          else {
+            const selectionBefore = selectedNativeMoleculePartsRef.current;
+            installed = commitDocumentChange(document, undoLabel, false, assertFinalDocument, PLUGIN_WRITE);
+            if (markedAtoms) {
+              if (!installed) throw new Error("The verified connection points could not be committed.");
+              const { past, present } = documentHistoryRef.current;
+              const previous = past.at(-1);
+              if (previous) {
+                const mark = { before: previous, after: present, selectionBefore, markers: markedAtoms };
+                connectionPointMarksRef.current.byBefore.set(previous, mark);
+                connectionPointMarksRef.current.byAfter.set(present, mark);
+              }
+            }
+          }
           cleanup?.record();
           // The host grants this write's insertions by the identity of the objects committed here.
           if (installed) onCommitted?.(committed);
@@ -13747,7 +13836,8 @@ export function MainWindow({
           pageFitPendingRef.current += 1;
           try { await pending; } finally { pageFitPendingRef.current -= 1; }
         }
-        setSelectedNativeMoleculePart(undefined);
+        if (markedAtoms) setSelectedNativeMoleculeParts(markedAtoms);
+        else setSelectedNativeMoleculePart(undefined);
         const insertedObject = patch.patch.op === "addObject" ? patch.patch.object : undefined;
         const insertedDescription = insertedObject?.type === "molecule"
           ? "structure"
@@ -14379,7 +14469,7 @@ export function MainWindow({
     []
   );
 
-  const invokeUnmeasured = useCallback(async (commandId: string, options?: { input?: PluginCommandInput }) => {
+  const invokeUnmeasured = useCallback(async (commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => {
     if (!isSelectionNudgeCommand(commandId)) arrowNudgeBurstRef.current = undefined;
     if (commandId === "arrow.conditions" && !isDesktopRuntime()) { arrowCommandTargetRef.current = undefined; return; }
     const featureDisabled = compoundLayoutCommandDisabledReason(commandId, compoundLayoutSettingsRef.current);
@@ -14526,45 +14616,62 @@ export function MainWindow({
     // For plugin-owned commands, ADR-0010 applies: a command may fail by throwing OR by resolving
     // { ok: false } — surface both on the status line, attributed to the plugin.
     if (pluginCommandExists(commandId)) {
-      const owner = pluginRuntime.plugins.find((manifest) =>
-        manifest.contributes.commands.some((command) => command.id === commandId)
-      );
+      const pluginId = registry.get(commandId)?.pluginId;
+      const owner = pluginId ? pluginRuntime.runtime.host.getPlugin(pluginId)?.manifest : undefined;
       if (perfProbe && owner?.contributes.panels.some(panel => pluginPanelOpenCommand(owner, panel.id) === commandId)) {
         perfHook(() => perfProbe?.expectSignal("window-shown", commandId));
       }
-      const analyzerOwned = owner?.contributes.analyzers.some((analyzer) => analyzer.commandId === commandId) ?? false;
-      const queueKey = analyzerOwned && owner ? `analyzer:${owner.id}` : `command:${commandId}`;
-      const generation = (pluginCommandGenerationsRef.current.get(queueKey) ?? 0) + 1;
-      pluginCommandGenerationsRef.current.set(queueKey, generation);
-      const previous = pluginCommandQueuesRef.current.get(queueKey) ?? Promise.resolve();
-      setPendingPluginCommands(current => new Set(current).add(queueKey));
-      // Collected per invocation: the status of each write this run commits with a warning. Kept on
-      // failure too, since a committed write stays on the canvas whatever the command does next.
-      const writeWarningStatuses: string[] = [];
-      pluginCommandLatestWriteWarningsRef.current.set(queueKey, writeWarningStatuses);
-      const superseded = () => {
-        if (!mountedRef.current) return true;
-        if (pluginCommandGenerationsRef.current.get(queueKey) === generation) return false;
-        const latest = pluginCommandLatestWriteWarningsRef.current.get(queueKey);
-        if (latest && latest !== writeWarningStatuses) latest.push(...writeWarningStatuses);
-        return true;
-      };
+      const overlayOwned = owner?.contributes.canvasOverlays?.some(overlay => overlay.commandId === commandId) ?? false;
+      const analyzerOwned = owner?.contributes.analyzers.some(analyzer => analyzer.commandId === commandId) ?? false;
+      // Every analyzer of one plugin shares a queue, an overlay command that is also an analyzer
+      // included, so a later run never overlaps an earlier one or loses its report to it. The
+      // command's own entry carries its completion and, for an overlay, its pending state and Stop.
+      const commandKey = `command:${commandId}`;
+      const queueKey = analyzerOwned && owner ? `analyzer:${owner.id}` : commandKey;
+      // Keep the original overlay invocation reachable by Stop, including when reentered
+      // through a menu or an action button instead of Send.
+      if (overlayOwned && pluginCommandQueuesRef.current.has(commandKey)) {
+        setStatus(OVERLAY_BUSY_MESSAGE);
+        return;
+      }
+      const queued = pluginCommandQueuesRef.current.get(queueKey);
+      const pending = queued?.pending ?? new Set<Promise<void>>();
+      const previous = queued?.completion ?? Promise.resolve();
+      const stop = overlayOwned ? new AbortController() : undefined;
+      if (stop) {
+        // A Stop still running for this overlay's previous request is bound to that request: once a
+        // new request starts, it may no longer update the overlay or hold up this request's Stop.
+        overlayStopInvocationsRef.current.get(commandId)?.abort(new Error("Request stopped."));
+        overlayStopInvocationsRef.current.delete(commandId);
+      }
+      // The caller's own signal (the overlay Stop command's), or this overlay request's.
+      const signal = stop?.signal ?? options?.signal;
+      // The last pending run reports warnings from all committed writes in this queue.
+      const writeWarningStatuses = queued?.writeWarningStatuses ?? [];
+      const superseded = () => !mountedRef.current || pending.size > 1;
       const failedStatus = (message: string) => [...writeWarningStatuses, `Plugin command failed: ${message}`].join(" ");
       const run = previous
         .catch(() => undefined)
         .then(async () => {
+          if (stop?.signal.aborted) return;
+          entry.started = true;
           // Collected per invocation: only this command's own selection reads can add to it.
           const selectionWarnings: string[] = [];
           pluginWriteWarningStatusesRef.current.set(commandId, writeWarningStatuses);
           let result: unknown;
           try {
-            result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input });
+            const deadline = stop && setTimeout(() => stop.abort(new Error("The request timed out.")), OVERLAY_REQUEST_TIMEOUT_MS);
+            try {
+              result = await invokePluginCommand(commandId, { selectionWarnings, input: options?.input, signal });
+            } finally {
+              clearTimeout(deadline);
+            }
           } finally {
             if (pluginWriteWarningStatusesRef.current.get(commandId) === writeWarningStatuses) {
               pluginWriteWarningStatusesRef.current.delete(commandId);
             }
           }
-          if (superseded()) return;
+          if (superseded() || signal?.aborted) return;
           const failure = pluginCommandFailure(result);
           if (failure) {
             setStatus(failedStatus(failure));
@@ -14580,25 +14687,30 @@ export function MainWindow({
           }
         })
         .catch((error: unknown) => {
-          if (superseded()) return;
+          if (superseded() || signal?.aborted) return;
           const message = error instanceof Error ? error.message : String(error);
           setStatus(failedStatus(message));
           if (analyzerOwned && owner) showAnalyzerNotice(owner.id, owner.name, message);
         });
       let tracked: Promise<void>;
       tracked = run.finally(() => {
-        if (pluginCommandQueuesRef.current.get(queueKey) === tracked) {
+        pending.delete(tracked);
+        const commandSettled = pluginCommandQueuesRef.current.get(commandKey)?.completion === tracked;
+        if (pluginCommandQueuesRef.current.get(queueKey)?.completion === tracked) {
           pluginCommandQueuesRef.current.delete(queueKey);
-          pluginCommandGenerationsRef.current.delete(queueKey);
-          pluginCommandLatestWriteWarningsRef.current.delete(queueKey);
-          if (mountedRef.current) {
-            setPendingPluginCommands(current => {
-              const next = new Set(current); next.delete(queueKey); return next;
-            });
+        }
+        if (commandSettled) {
+          pluginCommandQueuesRef.current.delete(commandKey);
+          if (mountedRef.current && stop) {
+            refreshPluginCommandQueues(current => current + 1);
           }
         }
       });
-      pluginCommandQueuesRef.current.set(queueKey, tracked);
+      pending.add(tracked);
+      const entry = { completion: tracked, pending, writeWarningStatuses, started: false, stop };
+      if (queueKey !== commandKey) pluginCommandQueuesRef.current.set(queueKey, entry);
+      pluginCommandQueuesRef.current.set(commandKey, entry);
+      if (stop) refreshPluginCommandQueues(current => current + 1);
       void tracked;
       return;
     }
@@ -14619,6 +14731,7 @@ export function MainWindow({
     pluginCommandExists,
     pluginRuntime.diagnostics,
     pluginRuntime.plugins,
+    pluginRuntime.runtime,
     publishAnalysisWindow,
     restoreDocumentHistory,
     showAnalyzerNotice
@@ -14626,7 +14739,7 @@ export function MainWindow({
 
   // Preserve the action's promise itself. Diagnostics never add an await or alter its outcome.
   const invoke = useMemo(() => {
-    return (commandId: string, options?: { input?: PluginCommandInput }) => {
+    return (commandId: string, options?: { input?: PluginCommandInput; signal?: AbortSignal }) => {
       if (!perfProbe) return invokeUnmeasured(commandId, options);
       const span = perfHook(() => perfProbe?.command(isForcedDocumentHistoryCommandId(commandId) ? stripForcedDocumentHistorySuffix(commandId) : commandId));
       if (pluginCommandExists(commandId)) perfHook(() => perfProbe?.registryExpected(span));
@@ -14651,6 +14764,44 @@ export function MainWindow({
       return { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
   };
+  const stopOverlayRequest = (pluginId: string, commandId: string) => {
+    const commandKey = `command:${commandId}`;
+    const queued = pluginCommandQueuesRef.current.get(commandKey);
+    if (!queued?.stop || queued.stopping) return;
+    queued.stopping = true;
+    const request = queued.stop;
+    if (!queued.started) {
+      // No plugin handler has run. Release Send now, leaving the analyzer promise chain in order.
+      request.abort(new Error("Request stopped."));
+      queued.pending.delete(queued.completion);
+      pluginCommandQueuesRef.current.delete(commandKey);
+      refreshPluginCommandQueues(current => current + 1);
+      return;
+    }
+    // The plugin's Stop command runs bound to the request it stops (this one), never to whichever
+    // request is current when it settles: its signal expires with the fallback, and when the next
+    // request for this overlay starts, so a late Stop can neither update that request's overlay nor
+    // hold up its Stop behind this one in the Stop command's queue.
+    const stopInvocation = new AbortController();
+    const abort = () => {
+      request.abort(new Error("Request stopped."));
+      stopInvocation.abort(new Error("Request stopped."));
+      if (overlayStopInvocationsRef.current.get(commandId) === stopInvocation) overlayStopInvocationsRef.current.delete(commandId);
+    };
+    const stopCommand = assistantOverlayStopCommand(pluginRuntime.runtime.host.getPlugin(pluginId)?.manifest);
+    if (!stopCommand || !registry.get(stopCommand)?.enabled) {
+      abort();
+      return;
+    }
+    // The Assistant's command can also clear its own worker state. The host owns the deadline
+    // and can still cancel the request if that command stalls or no run handle was published.
+    const timer = setTimeout(abort, OVERLAY_STOP_GRACE_MS);
+    void queued.completion.then(() => clearTimeout(timer));
+    overlayStopInvocationsRef.current.set(commandId, stopInvocation);
+    void Promise.resolve(invokeCommandRef.current(stopCommand, { signal: stopInvocation.signal })).catch(() => {
+      if (!stopInvocation.signal.aborted) abort();
+    });
+  };
   const dispatchOverlayAction = async (pluginId: string, overlayId: string,
     request: PluginPanelActionRequest): Promise<PluginPanelActionResult> => {
     const runtime = pluginRuntime.runtime;
@@ -14659,8 +14810,11 @@ export function MainWindow({
     const overlay = declaration.overlay;
     const content = runtime.getCanvasOverlayContents().get(overlayId) ?? [];
     const prompt = canvasOverlayPrompt(overlay, content);
-    if (request.control === "prompt" && request.sectionId === prompt.id && prompt.disabled) {
-      return { ok: false, message: OVERLAY_BUSY_MESSAGE };
+    if (request.control === "prompt" && request.sectionId === prompt.id) {
+      if (pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop) {
+        return { ok: false, message: OVERLAY_BUSY_MESSAGE };
+      }
+      if (prompt.disabled) return { ok: false, message: OVERLAY_PROMPT_DISABLED_MESSAGE };
     }
     // Reuse the panel validator for live limits, controls and ownership. The overlay's top-level
     // command owns Send; its prompt.commandId is never trusted as an alternate submit route.
@@ -14676,15 +14830,16 @@ export function MainWindow({
     const { panelId: _panelId, ...input } = resolved.input;
     const parsed = PluginCommandInputSchema.safeParse({ ...input, source: "overlay", overlayId });
     if (!parsed.success) return { ok: false, message: "The overlay action is invalid." };
-    const queueKey = `command:${resolved.commandId}`;
-    if (request.control === "prompt" && pluginCommandQueuesRef.current.has(queueKey)) {
+    if (resolved.commandId === overlay.commandId && pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop) {
+      setStatus(OVERLAY_BUSY_MESSAGE);
       return { ok: false, message: OVERLAY_BUSY_MESSAGE };
     }
+    const queueKey = `command:${resolved.commandId}`;
     // Send acknowledges acceptance immediately so the next draft stays editable. Action buttons
     // instead settle with their command: focus recovery must cover its final content replacement,
     // including Stop. Different commands still run independently, so Stop never waits for Send.
     const accepted = await acceptPluginInput(resolved.commandId, parsed.data);
-    if (accepted.ok && request.control === "button") await pluginCommandQueuesRef.current.get(queueKey);
+    if (accepted.ok && request.control === "button") await pluginCommandQueuesRef.current.get(queueKey)?.completion;
     return accepted;
   };
 
@@ -24592,13 +24747,15 @@ export function MainWindow({
               transcriptSource={pluginRuntime.runtime}
               contentSource={pluginRuntime.runtime}
               openSource={pluginRuntime.runtime}
-              requestPending={pendingPluginCommands.has(`command:${overlay.commandId}`)}
+              onStop={pluginCommandQueuesRef.current.get(`command:${overlay.commandId}`)?.stop
+                ? () => stopOverlayRequest(pluginId, overlay.commandId) : undefined}
+              stopCommandId={assistantOverlayStopCommand(manifest)}
               documentState={document}
               onAction={request => dispatchOverlayAction(pluginId, overlay.id, request)}
               onInitialize={openCommandId ? async () => {
                 const queueKey = `command:${openCommandId}`;
                 if (!pluginCommandQueuesRef.current.has(queueKey)) await invokeCommandRef.current(openCommandId);
-                await pluginCommandQueuesRef.current.get(queueKey);
+                await pluginCommandQueuesRef.current.get(queueKey)?.completion;
               } : undefined}
               onFocusDrawing={() => canvasRegionRef.current?.focus({ preventScroll: true })}
               panelTitle={panel?.title}
@@ -24697,11 +24854,13 @@ export function MainWindow({
               title={spin3dErrorMessage ?? (interactive3dWorkspace ? interactive3dWorkspaceStatusText({
                 status: interactive3dWorkspace.status, energyLabel: interactive3dWorkspace.energyLabel,
                 warnings: interactive3dWorkspace.session?.warnings ?? []
-              }) : statusMessageTitle(hoveredNativeWarning ?? status, fileWarningsTooltip(warningReports)))}>
+              }) : !hoveredNativeWarning && handoffStatusLines
+                ? status : statusMessageTitle(hoveredNativeWarning ?? status, fileWarningsTooltip(warningReports)))}>
               {spin3dErrorMessage ?? (interactive3dWorkspace
                 ? <Interactive3dWorkspaceStatus status={interactive3dWorkspace.status}
                     energyLabel={interactive3dWorkspace.energyLabel} warnings={interactive3dWorkspace.session?.warnings ?? []} />
-                : hoveredNativeWarning ?? status)}
+                : hoveredNativeWarning ?? (handoffStatusLines ? handoffStatusLines.map((line, index) =>
+                  <span key={index} className="status-message-line">{line}</span>) : status))}
             </span>
             {openWarnings ? (
               <button
