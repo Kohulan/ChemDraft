@@ -729,7 +729,7 @@ impl NativePrompt {
         let name = display_text(app_name, 40);
         let plugin_name = display_text(plugin_name, 40);
         // Keep the summary bounded even for a deeply nested install. Show the full path in Details.
-        let path = app_path.to_string_lossy();
+        let path = shown_path(app_path);
         let path_chars = path.chars().count();
         let path = if path_chars <= 60
             && path_chars + name.chars().count() + plugin_name.chars().count() <= 110
@@ -780,7 +780,7 @@ impl NativePrompt {
         let separator = if extra.is_empty() { "" } else { "\n\n" };
         self.details = format!(
             "App: {}\nPlugin ID: {plugin_id}\n\n{operation}{developer_note}{separator}{extra}\n\n{REMEMBER_DETAILS}",
-            display_text(&app_path.to_string_lossy(), usize::MAX),
+            display_text(&shown_path(app_path), usize::MAX),
         );
     }
 }
@@ -847,6 +847,18 @@ pub(super) async fn native_choice(
     }
 }
 
+/// Display-only: drops the Windows verbatim prefix. Never use for launching or storing.
+fn shown_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.into_owned()
+    }
+}
+
 pub(super) fn explain_location(
     window: &WebviewWindow,
     title: &str,
@@ -860,10 +872,24 @@ pub(super) fn explain_location(
     {
         window
             .dialog()
-            .message(format!("{message}\n\n{}", path.display()))
+            .message(format!("{message}\n\n{}", shown_path(path)))
             .parent(window)
             .title(title)
             .kind(MessageDialogKind::Error)
             .show(|_| {});
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shown_path_strips_the_verbatim_prefix_for_display() {
+    use std::path::Path;
+    for (input, shown) in [
+        (r"\\?\C:\a b\x.exe", r"C:\a b\x.exe"),
+        (r"\\?\UNC\srv\share\x.exe", r"\\srv\share\x.exe"),
+        (r"C:\x.exe", r"C:\x.exe"),
+        ("/Applications/X.app", "/Applications/X.app"),
+    ] {
+        assert_eq!(shown_path(Path::new(input)), shown);
     }
 }
