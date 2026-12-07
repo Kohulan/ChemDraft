@@ -34,6 +34,11 @@ test('authoring guide states companion isolation and retry safety rules', () => 
     /cannot supervise detached helpers/,
     /first input has no bond records/,
     /every atom with three or more bonded neighbours, regardless of element/,
-    /centres near-planar in the first input are skipped/,
+    /Three neighbours:\*\* the volume of the first three neighbours relative to the centre\. A centre near-planar in the first input is skipped/,
+    /Four neighbours:\*\* the signed volume of the four neighbours\. A centre near-planar in the first input must stay near-planar \(1e-4 Å³ or less in absolute value\)/,
+    /keep the sign of that volume and stay above 1e-4 Å³ in absolute value/,
+    /more than 24 neighbours, or with a neighbour farther than 10 Å from it in the first input, is declined/,
+    /the centre is judged by that plane alone/,
+    /one least-squares plane fitted to them in the first input/,
   ]) assert.match(text, rule);
 });
