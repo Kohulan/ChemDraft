@@ -222,7 +222,7 @@ fn singular_values(mut rows: Vec<Point>) -> ([f64; 3], [Point; 3]) {
     (values, vectors)
 }
 
-/// The least-squares plane through `points`: its centroid, its unit normal, and the
+/// The least-squares plane through `points`: its centroid (relative to the first point), its unit normal, and the
 /// root-mean-square spread along its second principal axis, all in ångströms. The fit runs on
 /// coordinates centred on the centroid and scaled by their largest extent. `None` when any value
 /// is not finite or the points coincide.
@@ -231,16 +231,25 @@ fn plane_fit(points: &[usize], positions: &[Point]) -> Option<(Point, Point, f64
         return None;
     }
     let count = points.len() as f64;
+    // Work in the frame of the centre atom so a distant origin cannot swamp the geometry.
+    let origin = positions[points[0]];
+    let local: Vec<Point> = points
+        .iter()
+        .map(|&i| difference(positions[i], origin))
+        .collect();
+    if local.iter().flatten().any(|value| !value.is_finite()) {
+        return None;
+    }
     let mut centroid = [0.0; 3];
-    for &i in points {
-        for (sum, value) in centroid.iter_mut().zip(positions[i]) {
+    for point in &local {
+        for (sum, value) in centroid.iter_mut().zip(point) {
             *sum += value;
         }
     }
     let centroid = centroid.map(|sum| sum / count);
-    let offsets: Vec<Point> = points
+    let offsets: Vec<Point> = local
         .iter()
-        .map(|&i| difference(positions[i], centroid))
+        .map(|&point| difference(point, centroid))
         .collect();
     if offsets.iter().flatten().any(|value| !value.is_finite()) {
         return None;
@@ -289,7 +298,9 @@ impl Stereo {
                     return Err(AMBIGUOUS_STEREO);
                 }
                 for &i in points {
-                    let height = dot(difference(positions[i], centroid), normal);
+                    let local =
+                        difference(difference(positions[i], positions[points[0]]), centroid);
+                    let height = dot(local, normal);
                     if !height.is_finite() || height.abs() > PLANE_TOLERANCE {
                         return Err(AMBIGUOUS_STEREO);
                     }
@@ -991,6 +1002,29 @@ mod tests {
             Stereo::plane(points).unwrap().sign(&positions),
             Err(AMBIGUOUS_STEREO)
         );
+    }
+
+    #[test]
+    fn distant_translation_keeps_collinear_ligands_collinear() {
+        let line = "6\n\nFe 0 0 0\nCl 2 0 0\nCl 1 0 0\nCl -1 0 0\nCl -2 0 0\nCl 0.5 0 0\n0 1 S\n0 2 S\n0 3 S\n0 4 S\n0 5 S\n";
+        let moved = line.replace("Cl 1 0 0", "Cl 1.058 0 0");
+        for offset in [[0.0; 3], [1e14, 1e14, 1e14]] {
+            let first = shifted(line, offset);
+            let retry = shifted(&moved, offset);
+            assert_eq!(
+                check(&first, vec![retry]).unwrap_err(),
+                AMBIGUOUS_STEREO,
+                "{offset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn planar_set_translated_by_a_million_is_accepted() {
+        let moved = WHEEL.replace("Fe 0 0 0", "Fe 0 0 0.00008");
+        let offset = [1e6, -1e6, 1e6];
+        let first = shifted(WHEEL, offset);
+        assert!(check(&first, vec![shifted(&moved, offset)]).is_ok());
     }
 
     #[test]
