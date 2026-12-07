@@ -274,17 +274,18 @@ const alphanumeric = /^[\p{Alphabetic}\p{N}]$/u;
 
 /**
  * The host's path test (`runner.rs`, `path_like`), character for character: a backslash,
- * `file:`, or a `/` at the start or after any character that is not a letter or digit (so
- * `Saved:/Users/x`, `C:/x` and `./x`), except after a parenthesized screw axis such as `P2(1)/c`.
- * Space groups such as `P21/c` and fractions such as `1/2` pass. The shared fixture
+ * `file:`, a percent-encoded separator (`%2F` or `%5C`, in either case), or a `/` at the start,
+ * right after a percent escape such as `%3A`, or after any character that is not a letter or digit
+ * (so `Saved:/Users/x`, `C:/x` and `./x`), except after a parenthesized screw axis such as
+ * `P2(1)/c`. Space groups such as `P21/c` and fractions such as `1/2` pass. The shared fixture
  * `__fixtures__/companion-path-like.json` runs in both test suites.
  */
 function companionPathLike(text: string): boolean {
-  if (text.includes("\\") || text.includes("file:")) return true;
+  if (text.includes("\\") || text.includes("file:") || /%(?:2f|5c)/iu.test(text)) return true;
   let previous: string | undefined;
   let offset = 0;
   for (const character of text) {
-    if (character === "/" && (previous === undefined ||
+    if (character === "/" && (previous === undefined || /%[0-9a-f]{2}$/iu.test(text.slice(0, offset)) ||
         (!alphanumeric.test(previous) && !(previous === ")" && screwAxis(text.slice(0, offset - 1)))))) {
       return true;
     }
@@ -308,12 +309,14 @@ function screwAxis(before: string): boolean {
  * value does not hold. Labels are plain text: no control or invisible format characters, no line
  * breaks, and no leading or trailing spaces. The condition reads the report the plugin receives,
  * after path redaction, so a label that looks like a path is refused: it could never match. That is
- * a backslash, `file:`, or a `/` at the start or after a character other than a letter or digit
- * (`/tmp/x`, `Saved:/Users/x`, `C:/x`, `./x`), except after a screw axis such as `P2(1)/c`; the host
+ * a backslash, `file:`, a percent-encoded separator (`%2F`, `%5C`, either case), or a `/` at the
+ * start, right after a percent escape, or after a character other than a letter or digit (`/tmp/x`,
+ * `Saved:/Users/x`, `C:/x`, `./x`, `C%3A/x`), except after a screw axis such as `P2(1)/c`; the host
  * refuses exactly the same labels. Redaction replaces the home, temporary and run folders with
- * `[local path removed]` only where such a folder starts the text or follows a character other than
- * a letter or digit, and ends it or is followed by a separator or a character that cannot continue a
- * file name.
+ * `[local path removed]` at folder boundaries only: where such a folder starts the text or follows a
+ * character other than a letter or digit, and ends it or is followed by a separator or a character
+ * that cannot continue a file name. It reads percent-encoded text as decoded and keeps the rest of
+ * the path, so every label it could rewrite is refused here.
  */
 export const PluginCompanionRetryConditionSchema = z.object({
   step: companionId,

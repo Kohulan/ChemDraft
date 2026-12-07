@@ -26,6 +26,13 @@ describe("companion path detection shared with the native host", () => {
     if (!parsed.success) expect(parsed.error.issues.map(issue => issue.message)).toEqual(["A retry label cannot look like a file path."]);
   });
 
+  // Host redaction reads percent-encoded text as decoded (runner.rs, percent_encoded_separators_make_a_label_path_like).
+  it.each(["%2F", "%2f", "%5C", "%5c"])("refuses a label holding the encoded separator %s", separator => {
+    for (const label of [`${separator}Users`, `Saved:${separator}x`, `a${separator}b`]) {
+      expect(PluginCompanionRetryConditionSchema.safeParse({ step: "build", label, notEqual: 0 }).success).toBe(false);
+    }
+  });
+
   // The host replaces its known folders in these texts (runner.rs, shared_root_fixture_replaces_known_folders_and_keeps_the_rest).
   it.each(pathFixture.hostRoots.cases)("host redaction leaves $text unchanged when it is an accepted label", ({ text, redacted }) => {
     const accepted = PluginCompanionRetryConditionSchema.safeParse({ step: "build", label: text, notEqual: 0 }).success;

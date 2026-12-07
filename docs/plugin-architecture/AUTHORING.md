@@ -344,11 +344,16 @@ stdout limit. Its `jsonField` is a top-level key containing an absolute file pat
 that the file exists, resolves inside this attempt or candidate's workspace, matches the declared `extension`
 from the handoff allowlist, and was written during that run or candidate. Paths through symlinks or
 Windows junctions are refused. ChemDraft records the file's identity, modification time, and size
-when the named step ends, and checks them again before opening. Paths inside the user's home
-folder, the system temporary folder and the run's own folders have that folder replaced with
-`[local path removed]` in reports and messages returned to the plugin; the rest of the path is
-kept, so `/Users/name/Lab/x.cif` arrives as `[local path removed]/Lab/x.cif`. A report key naming
-such a folder makes the report invalid.
+when the named step ends, and checks them again before opening. In reports and messages returned
+to the plugin, a known folder prefix (the user's home folder, the system temporary folder, a drive
+or share root used as one of those, and the run's own folders) is replaced with
+`[local path removed]` at folder boundaries, and the rest of the path is kept, so
+`/Users/name/Lab/x.cif` arrives as `[local path removed]/Lab/x.cif` and `/Users/name-old/x.cif`
+is left alone. Matching ignores case and slash direction, accepts any long or short (8.3) spelling of
+each Windows folder name, and reads percent-encoded text, such as a file URL or a query string, as
+decoded: `file:///Users/name%2FLab` arrives as `file://[local path removed]%2FLab`. The declared
+`jsonField` value is replaced in full with `[local path removed]`, not only its prefix. A report
+key naming such a folder makes the report invalid.
 
 ```json
 {
@@ -515,11 +520,14 @@ if (result.status === "done" && result.attempts && result.attempts > 1) {
   `bad-param`.
 - **Condition.** `when` is data, not code: a declared step ID, a row label of 1–80 plain characters
   (no control or invisible format characters, no line breaks, no leading or trailing spaces), and one
-  finite number. The host reads the condition from the report the plugin receives, after it removes
-  local paths, so a label that looks like a path is refused with `bad-param`: one containing a
-  backslash or `file:`, or `/` at the start or after a non-letter, non-digit character, except after
-  a parenthesized screw axis such as `P2(1)/c`. The replacement label `[local path removed]` is also
-  refused. The step must belong to the pipeline. After an attempt **completes**, the host looks
+  finite number. The host reads the condition from the report the plugin receives, after it has
+  substituted known folder prefixes (see `open` above), so labels are matched against the
+  substituted text, and a label that substitution could rewrite is refused with `bad-param`: one
+  containing a backslash, `file:` or a percent-encoded separator (`%2F` or `%5C`, either case), a
+  `/` right after a percent escape such as `%3A`, or
+  `/` at the start or after a non-letter, non-digit character, except after
+  a parenthesized screw axis such as `P2(1)/c`. The replacement label `[local path removed]` is
+  also refused. The step must belong to the pipeline. After an attempt **completes**, the host looks
   in that step's JSON report only at `tables[i].rows[j]`: the report must be an object whose `tables`
   is an array. A table that is not an object with a `rows` array, and a row that is not an object,
   contributes nothing. A row matches when its `label` string equals the declared label exactly.

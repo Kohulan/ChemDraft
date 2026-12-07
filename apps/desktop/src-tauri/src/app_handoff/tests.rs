@@ -3308,6 +3308,9 @@ fn retry_request_limits_and_validation_apply_before_any_box() {
         "file:twist".into(),
         "C:/twist".into(),
         "Twist 'D:/x'".into(),
+        "%2Ftwist".into(),
+        "Twist%5cleft".into(),
+        "C%3A/twist".into(),
         "[local path removed]".into(),
     ] {
         refused.push(json!({"inputs": [xyz_with("a")], "when": {"step": "build", "label": label, "notEqual": 0}}));
@@ -3366,6 +3369,8 @@ fn every_accepted_retry_label_survives_report_redaction() {
         ("C:/Users/alice", "[local path removed]"),
         (r"C:\Users\alice\x", r"[local path removed]\x"),
         ("in /tmp/run-7f3a/x", "in [local path removed]/x"),
+        ("%2FUsers%2Falice%2Fx", "[local path removed]%2Fx"),
+        ("C%3A/Users/alice", "[local path removed]"),
     ] {
         assert!(!accepted(label), "{label}");
         assert_eq!(redacted_label(label), returned);
@@ -3440,41 +3445,53 @@ fn report_redaction_replaces_known_folders_wherever_they_stand_alone() {
     }
 }
 
-/// Redaction is one pass: about 1 MiB of slash-and-space-heavy prose, full of near misses of the
-/// folders, finishes quickly, and twice the text takes about twice the time.
+/// Redaction is one pass: on slash-heavy prose full of near misses of the folders, in plain and
+/// percent-encoded spellings, the comparisons it makes are bounded per character by the folders
+/// alone, so twice the text takes twice the comparisons.
 #[test]
 fn report_redaction_work_grows_linearly_with_the_text() {
-    let roots = runner::RunRoots::local(&[
-        "/Users/alice",
-        r"C:\Users\alice",
-        "/private/var/folders/xy/T",
-        "/var/folders/xy/T",
+    let roots = runner::RunRoots::aliased(&[
+        &["/Users/alice"],
+        &[r"C:\Users\alice", r"C:\USERS\ALICE~1"],
+        &["/private/var/folders/xy/T"],
+        &["/var/folders/xy/T"],
+        &[r"\\server\profiles"],
+        &["D:\\"],
     ]);
-    let unit = "a / b // c \\ /Users/alic /Users/alice-old C:/Users/alicia /var/folders/xy/ ";
-    let prose = |bytes: usize| unit.repeat(bytes / unit.len());
-    let time = |text: &str| {
-        let started = Instant::now();
-        let redacted = roots.redact(text);
-        let elapsed = started.elapsed();
-        assert_eq!(redacted, text);
-        elapsed
+    // The folders' spelled length, with verbatim prefixes, bounds the work at each character.
+    const PER_CHARACTER: u64 = 160;
+    let steps = |text: &str| {
+        let mut redacted = None;
+        let steps = runner::redaction_steps(|| redacted = Some(roots.redact(text).into_owned()));
+        assert_eq!(redacted.as_deref(), Some(text));
+        assert!(
+            steps <= PER_CHARACTER * text.chars().count() as u64,
+            "{steps} steps for {} characters",
+            text.chars().count()
+        );
+        steps
     };
-    let one = prose(1 << 20);
-    let two = prose(2 << 20);
-    time(&one);
-    let single = time(&one);
-    let double = time(&two);
-    assert!(single < Duration::from_secs(1), "{single:?}");
-    assert!(
-        double < single * 4 + Duration::from_millis(20),
-        "{single:?} then {double:?}"
-    );
-    // With the folders present, the replaced text is no slower.
-    let present = "see /Users/alice/x and C:\\Users\\alice\\y / ".repeat((1 << 20) / 40);
-    let started = Instant::now();
-    let redacted = roots.redact(&present);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(!redacted.contains("alice"));
+    for unit in [
+        "a / b // c \\ /Users/alic /Users/alice-old C:/Users/alicia /var/folders/xy/ ",
+        "%2FUsers%2Falic %2fvar%2Ffolders%2Fxy%2FTmp C%3A%5CUsers%5CALICIA~2 file:///Users/alice%2Dold ",
+        "\\\\server\\profile //?/UNC/server/x D:x D: C:\\\\\\\\Users\\\\\\\\alic ",
+        "////////////////////////////////////////////////////////////////////////////////// ",
+        "%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F ",
+    ] {
+        let one = unit.repeat((1 << 16) / unit.len());
+        let two = unit.repeat(2 * ((1 << 16) / unit.len()));
+        let single = steps(&one);
+        assert_eq!(steps(&two), 2 * single, "{unit}");
+    }
+    // A separator run after a matching prefix is taken in once.
+    let run = |count: usize| format!("C:{}Users{}alicia", "\\".repeat(count), "/".repeat(count));
+    assert!(steps(&run(2 << 16)) <= 2 * steps(&run(1 << 16)) + PER_CHARACTER);
+    // With the folders present, the replaced text costs no more.
+    let present = "see /Users/alice/x and C:\\Users\\ALICE~1\\y / ".repeat((1 << 16) / 40);
+    let mut redacted = String::new();
+    let steps = runner::redaction_steps(|| redacted = roots.redact(&present).into_owned());
+    assert!(steps <= PER_CHARACTER * present.len() as u64);
+    assert!(!redacted.to_lowercase().contains("alice"));
 }
 
 #[test]

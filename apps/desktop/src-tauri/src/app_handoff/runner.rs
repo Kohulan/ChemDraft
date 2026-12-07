@@ -1140,8 +1140,7 @@ fn open_directory(path: &Path, verifying: bool) -> io::Result<File> {
 pub(super) struct RunRoots {
     // Retain the verified handles through report and output processing for this step.
     _verified: Vec<File>,
-    /// Every spelling of every folder, folded (`fold`), longest first.
-    spellings: Vec<Vec<char>>,
+    roots: Vec<Root>,
 }
 
 impl Default for RunRoots {
@@ -1165,72 +1164,97 @@ impl RunRoots {
             })?;
         let mut roots = host_roots();
         for &(path, _) in pinned {
-            roots.extend(path_names(path));
-            #[cfg(windows)]
-            roots.push(
-                short_path(path)
-                    .map_err(|_| {
-                        Failure::new(
-                            RunCode::BadOutput,
-                            "Could not verify the companion run folder's short path.",
-                        )
-                    })?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+            let short = short_name(path).map_err(|_| {
+                Failure::new(
+                    RunCode::BadOutput,
+                    "Could not verify the companion run folder's short path.",
+                )
+            })?;
+            roots.extend(folder_spellings(path, short));
         }
         Ok(Self::with_roots(verified, roots))
     }
 
-    fn with_roots(verified: Vec<File>, roots: impl IntoIterator<Item = String>) -> Self {
-        let mut spellings: Vec<Vec<char>> = Vec::new();
-        for root in roots {
-            for spelling in root_spellings(&root) {
-                let spelling: Vec<char> = spelling.chars().map(fold).collect();
-                if !spellings.contains(&spelling) {
-                    spellings.push(spelling);
+    /// `folders` holds one list per folder spelling group: the spellings in a group name the same
+    /// folders component by component, so each folder name may take any of its spellings.
+    fn with_roots(verified: Vec<File>, folders: impl IntoIterator<Item = Vec<String>>) -> Self {
+        let mut roots: Vec<Root> = Vec::new();
+        for spellings in folders {
+            let mut group: Vec<Root> = Vec::new();
+            for spelling in &spellings {
+                let Some(root) = Root::parse(spelling) else {
+                    continue;
+                };
+                match group.iter_mut().find(|known| known.aligns_with(&root)) {
+                    Some(known) => known.add_names(root),
+                    None => group.push(root),
+                }
+            }
+            for root in group {
+                if !roots.contains(&root) {
+                    roots.push(root);
                 }
             }
         }
-        // At one position, the most specific folder wins: a run folder inside the temporary
-        // folder is removed whole.
-        spellings.sort_by_key(|spelling| std::cmp::Reverse(spelling.len()));
         Self {
             _verified: verified,
-            spellings,
+            roots,
         }
     }
 
     /// Exactly the given folders, without the host's home and temporary folders.
     #[cfg(test)]
     pub(super) fn local(roots: &[&str]) -> Self {
-        Self::with_roots(Vec::new(), roots.iter().map(|root| (*root).to_owned()))
+        Self::with_roots(
+            Vec::new(),
+            roots.iter().map(|root| vec![(*root).to_owned()]),
+        )
     }
 
-    /// `text` with each occurrence of a private folder replaced by `REDACTED_PATH`. An occurrence
-    /// counts when it starts the text or follows a character other than a letter or digit, and
-    /// ends the text or is followed by a separator or a character that cannot continue a file
-    /// name (anything but a letter, digit, `-`, `_` or `.`). Matching ignores case, reads `/` and
-    /// `\` alike, and lets a separator inside a folder match a run of them, so `C:\\Users\\x`
-    /// is still `C:\Users\x`. One pass: each position is compared once with each spelling.
+    /// Exactly the given folders, each given as the spellings of its names (long and short).
+    #[cfg(test)]
+    pub(super) fn aliased(folders: &[&[&str]]) -> Self {
+        Self::with_roots(Vec::new(), test_groups(folders))
+    }
+
+    /// `text` with each occurrence of a private folder replaced by `REDACTED_PATH`. Matching reads
+    /// the text with percent-encoded characters decoded (`%2F` is `/`) and replaces the original,
+    /// still encoded, text. An occurrence counts when it starts the text or follows a character
+    /// other than a letter or digit, and ends the text or is followed by a separator or a
+    /// character that cannot continue a file name (anything but a letter, digit, `-`, `_` or
+    /// `.`); a drive root such as `D:\` counts only when a separator follows the drive. Matching
+    /// ignores case, reads `/` and `\` alike, and lets a run of separators stand for one, so
+    /// `C:\\Users\\x` is still `C:\Users\x`. At one position the longest folder wins. One pass:
+    /// each position is compared once with each folder.
     pub(super) fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.spellings.is_empty() {
+        if self.roots.is_empty() {
             return Cow::Borrowed(text);
         }
+        let units = units(text);
+        let offset = |index: usize| units.get(index).map_or(text.len(), |unit| unit.offset);
         let mut redacted = String::new();
         let mut copied = 0;
-        let mut at = 0;
-        let mut previous = None;
-        while let Some(character) = text[at..].chars().next() {
-            if let Some(end) = self.root_end(text, at, character, previous) {
-                redacted.push_str(&text[copied..at]);
+        let mut index = 0;
+        while index < units.len() {
+            step();
+            let standalone = index
+                .checked_sub(1)
+                .is_none_or(|previous| !units[previous].character.is_alphanumeric());
+            let end = standalone
+                .then(|| {
+                    self.roots
+                        .iter()
+                        .filter_map(|root| root.end(&units, index))
+                        .max()
+                })
+                .flatten();
+            if let Some(end) = end {
+                redacted.push_str(&text[copied..offset(index)]);
                 redacted.push_str(REDACTED_PATH);
-                copied = end;
-                previous = text[..end].chars().next_back();
-                at = end;
+                copied = offset(end);
+                index = end;
             } else {
-                previous = Some(character);
-                at += character.len_utf8();
+                index += 1;
             }
         }
         if copied == 0 {
@@ -1244,31 +1268,310 @@ impl RunRoots {
     fn names_root(&self, text: &str) -> bool {
         matches!(self.redact(text), Cow::Owned(_))
     }
+}
 
-    /// The byte end of the longest folder spelling that stands alone at byte `at`.
-    fn root_end(
-        &self,
-        text: &str,
-        at: usize,
-        character: char,
-        previous: Option<char>,
-    ) -> Option<usize> {
-        if previous.is_some_and(char::is_alphanumeric) {
-            return None;
-        }
-        let first = fold(character);
-        self.spellings.iter().find_map(|spelling| {
-            if spelling.first() != Some(&first) {
+/// How an absolute folder path starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// `/`, followed directly by the first folder name.
+    Posix,
+    /// A drive such as `c:`.
+    Drive,
+    /// A share `//server/share`.
+    Share,
+}
+
+/// One private folder as report text may spell it, folded (`fold`).
+#[derive(Debug, PartialEq)]
+struct Root {
+    start: Start,
+    /// The start as written and with the Windows verbatim prefix (`//?/`, `//?/unc/`). Leading
+    /// separators match one separator each, so in `file:///x` the folder `/x` starts at the last
+    /// slash; a later separator matches a run of them.
+    starts: Vec<Vec<char>>,
+    /// Each folder name after the start, with every known spelling of it (Windows: the long and
+    /// the short 8.3 name). Names are joined by runs of separators.
+    names: Vec<Vec<Vec<char>>>,
+}
+
+impl Root {
+    /// The absolute folder `root`, or `None` for a relative folder, a drive-relative path such as
+    /// `C:` or `C:x`, and `/` itself.
+    fn parse(root: &str) -> Option<Self> {
+        let path: String = root
+            .chars()
+            .map(|character| if character == '\\' { '/' } else { character })
+            .collect();
+        let names = |rest: &str| -> Vec<String> {
+            rest.split('/')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let share = |rest: &str| -> Option<(Start, String, Vec<String>)> {
+            let mut names = names(rest);
+            if names.len() < 2 {
                 return None;
             }
-            let end = spelling_end(spelling, text, at)?;
-            text[end..]
+            let rest = names.split_off(2);
+            Some((Start::Share, format!("//{}/{}", names[0], names[1]), rest))
+        };
+        let drive = |rest: &str| -> Option<(Start, String, Vec<String>)> {
+            (rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.get(1..3) == Some(":/"))
+            .then(|| (Start::Drive, rest[..2].to_owned(), names(&rest[3..])))
+        };
+        let (start, written, names) = if path
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/unc/"))
+        {
+            share(&path[8..])?
+        } else if let Some(rest) = path.strip_prefix("//?/") {
+            drive(rest)?
+        } else if let Some(rest) = path.strip_prefix("//") {
+            share(rest)?
+        } else if let Some(parsed) = drive(&path) {
+            parsed
+        } else {
+            // `/` itself is not a folder to remove.
+            let names = names(path.strip_prefix('/')?);
+            if names.is_empty() {
+                return None;
+            }
+            (Start::Posix, "/".to_owned(), names)
+        };
+        let written: Vec<char> = written.chars().map(fold).collect();
+        let verbatim: Vec<char> = match start {
+            Start::Posix => Vec::new(),
+            Start::Drive => "//?/".chars().chain(written.iter().copied()).collect(),
+            Start::Share => "//?/unc"
                 .chars()
-                .next()
-                .is_none_or(|next| is_separator(next) || !is_file_name_character(next))
-                .then_some(end)
-        })
+                .chain(written[1..].iter().copied())
+                .collect(),
+        };
+        let mut root = Self {
+            start,
+            starts: vec![written],
+            names: vec![Vec::new(); names.len()],
+        };
+        if !verbatim.is_empty() {
+            root.starts.push(verbatim);
+        }
+        for (spellings, name) in root.names.iter_mut().zip(&names) {
+            add_spelling(spellings, name);
+        }
+        Some(root)
     }
+
+    /// Whether `other` is a spelling of the same folders: the same start and as many names.
+    fn aligns_with(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.starts[0] == other.starts[0]
+            && self.names.len() == other.names.len()
+    }
+
+    fn add_names(&mut self, other: Self) {
+        for (spellings, more) in self.names.iter_mut().zip(other.names) {
+            for spelling in more {
+                if !spellings.contains(&spelling) {
+                    spellings.push(spelling);
+                }
+            }
+        }
+    }
+
+    /// The unit end of this folder where it starts at unit `at` (whose previous unit the caller
+    /// has checked), or `None`. Folder names are matched one after another, keeping the set of
+    /// positions the spellings of a name can reach, so the work is bounded by the spellings'
+    /// total length plus the separators they take in.
+    fn end(&self, units: &[Unit], at: usize) -> Option<usize> {
+        let mut best = None;
+        for start in &self.starts {
+            let Some(after) = start_end(start, units, at) else {
+                continue;
+            };
+            if self.names.is_empty() {
+                let ends = match self.start {
+                    Start::Drive => units.get(after).is_some_and(|unit| unit.character == '/'),
+                    Start::Posix | Start::Share => folder_ends(units, after),
+                };
+                if ends {
+                    best = best.max(Some(after));
+                }
+                continue;
+            }
+            let mut reached = vec![after];
+            for (index, spellings) in self.names.iter().enumerate() {
+                let separated = index > 0 || self.start != Start::Posix;
+                let mut next = Vec::new();
+                for &position in &reached {
+                    let position = if separated {
+                        match separators_end(units, position) {
+                            Some(position) => position,
+                            None => continue,
+                        }
+                    } else {
+                        position
+                    };
+                    for spelling in spellings {
+                        if let Some(end) = name_end(spelling, units, position) {
+                            if !next.contains(&end) {
+                                next.push(end);
+                            }
+                        }
+                    }
+                }
+                reached = next;
+            }
+            best = best.max(
+                reached
+                    .into_iter()
+                    .filter(|&end| folder_ends(units, end))
+                    .max(),
+            );
+        }
+        best
+    }
+}
+
+/// A folder name spelling, folded, and also as decoded when it contains a percent escape.
+fn add_spelling(spellings: &mut Vec<Vec<char>>, name: &str) {
+    let written: Vec<char> = name.chars().map(fold).collect();
+    let decoded: Vec<char> = units(name).into_iter().map(|unit| unit.character).collect();
+    for spelling in [written, decoded] {
+        if !spelling.contains(&'/') && !spellings.contains(&spelling) {
+            spellings.push(spelling);
+        }
+    }
+}
+
+/// One character of report text as matching reads it: decoded when percent-encoded, and folded.
+struct Unit {
+    /// Where the character, or its encoding, starts in the text.
+    offset: usize,
+    character: char,
+}
+
+/// `text` one character at a time, reading a percent-encoded UTF-8 character (`%2F`, `%c3%a9`)
+/// as the character it encodes. A `%` that does not start a valid encoding is itself.
+fn units(text: &str) -> Vec<Unit> {
+    let mut units = Vec::with_capacity(text.len());
+    let mut offset = 0;
+    while let Some(next) = text[offset..].chars().next() {
+        let (character, length) =
+            percent_decoded(text.as_bytes(), offset).unwrap_or((next, next.len_utf8()));
+        units.push(Unit {
+            offset,
+            character: fold(character),
+        });
+        offset += length;
+    }
+    units
+}
+
+/// The character percent-encoded at byte `at` and the length of its encoding.
+fn percent_decoded(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let byte = |index: usize| -> Option<u8> {
+        let at = at + 3 * index;
+        match bytes.get(at..at + 3)? {
+            [b'%', high, low] => Some((hex_value(*high)? << 4) | hex_value(*low)?),
+            _ => None,
+        }
+    };
+    let first = byte(0)?;
+    let length = match first {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    let mut encoded = [first, 0, 0, 0];
+    for (index, slot) in encoded.iter_mut().enumerate().take(length).skip(1) {
+        *slot = byte(index)?;
+    }
+    let character = std::str::from_utf8(&encoded[..length])
+        .ok()?
+        .chars()
+        .next()?;
+    Some((character, 3 * length))
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
+}
+
+/// The unit end of a folder start at unit `at`, or `None`.
+fn start_end(start: &[char], units: &[Unit], at: usize) -> Option<usize> {
+    let leading = start.iter().take_while(|&&c| c == '/').count();
+    let mut position = at;
+    for (index, &expected) in start.iter().enumerate() {
+        step();
+        if units.get(position)?.character != expected {
+            return None;
+        }
+        position += 1;
+        if expected == '/' && index >= leading {
+            position = separators_end(units, position).unwrap_or(position);
+        }
+    }
+    Some(position)
+}
+
+/// The unit end of the run of separators at unit `at`, or `None` when there is none.
+fn separators_end(units: &[Unit], at: usize) -> Option<usize> {
+    let mut position = at;
+    while units.get(position).is_some_and(|unit| {
+        step();
+        unit.character == '/'
+    }) {
+        position += 1;
+    }
+    (position > at).then_some(position)
+}
+
+/// The unit end of the folder name `spelling` at unit `at`, or `None`.
+fn name_end(spelling: &[char], units: &[Unit], at: usize) -> Option<usize> {
+    for (index, &expected) in spelling.iter().enumerate() {
+        step();
+        if units.get(at + index)?.character != expected {
+            return None;
+        }
+    }
+    Some(at + spelling.len())
+}
+
+/// Whether a folder may end before unit `at`: the text ends, or a separator or a character that
+/// cannot continue a file name follows.
+fn folder_ends(units: &[Unit], at: usize) -> bool {
+    units
+        .get(at)
+        .is_none_or(|unit| is_separator(unit.character) || !is_file_name_character(unit.character))
+}
+
+#[cfg(test)]
+thread_local! {
+    static REDACTION_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one comparison made by redaction (tests read the count).
+#[cfg(test)]
+fn step() {
+    REDACTION_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn step() {}
+
+/// The comparisons redaction makes on this thread while `run` runs.
+#[cfg(test)]
+pub(super) fn redaction_steps(run: impl FnOnce()) -> u64 {
+    let before = REDACTION_STEPS.with(std::cell::Cell::get);
+    run();
+    REDACTION_STEPS.with(std::cell::Cell::get) - before
 }
 
 #[cfg(windows)]
@@ -1293,39 +1596,76 @@ fn short_path(path: &Path) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&buf[..len as usize]).into())
 }
 
+/// The folder's short (8.3) path on Windows.
+#[cfg(windows)]
+fn short_name(path: &Path) -> io::Result<Option<String>> {
+    short_path(path).map(|short| Some(short.to_string_lossy().into_owned()))
+}
+
+/// Other systems have no short paths.
+#[cfg(not(windows))]
+fn short_name(_path: &Path) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// A folder as given, canonicalized and (Windows) short, in spelling groups (`with_roots`).
+fn folder_spellings(path: &Path, short: Option<String>) -> Vec<Vec<String>> {
+    let mut names = path_names(path);
+    names.extend(short);
+    spelling_groups(names)
+}
+
+/// On Windows every spelling of a folder names the same folders, each long or short, so the
+/// spellings form one group.
+#[cfg(windows)]
+fn spelling_groups(names: Vec<String>) -> Vec<Vec<String>> {
+    vec![names]
+}
+
+/// Elsewhere each spelling stands alone: a folder name has one spelling.
+#[cfg(not(windows))]
+fn spelling_groups(names: Vec<String>) -> Vec<Vec<String>> {
+    names.into_iter().map(|name| vec![name]).collect()
+}
+
 /// The home and temporary folders, as named by the host, plus their canonical and (Windows) short
 /// spellings.
-static HOST_ROOTS: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let mut roots = Vec::new();
-    for folder in std::env::home_dir()
+static HOST_ROOTS: LazyLock<Vec<Vec<String>>> = LazyLock::new(|| {
+    std::env::home_dir()
         .into_iter()
         .chain(Some(std::env::temp_dir()))
-    {
-        roots.extend(path_names(&folder));
-        #[cfg(windows)]
-        roots.extend(
-            short_path(&folder)
-                .ok()
-                .map(|short| short.to_string_lossy().into_owned()),
-        );
-    }
-    roots
+        .flat_map(|folder| folder_spellings(&folder, short_name(&folder).ok().flatten()))
+        .collect()
 });
 
 #[cfg(test)]
+fn test_groups(folders: &[&[&str]]) -> Vec<Vec<String>> {
+    folders
+        .iter()
+        .map(|spellings| spellings.iter().map(|root| (*root).to_owned()).collect())
+        .collect()
+}
+
+#[cfg(test)]
 thread_local! {
-    static TEST_HOST_ROOTS: std::cell::RefCell<Option<Vec<String>>> =
+    static TEST_HOST_ROOTS: std::cell::RefCell<Option<Vec<Vec<String>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Stands in for the home and temporary folders on this thread until dropped.
 #[cfg(test)]
-pub(super) struct TestHostRoots(Option<Vec<String>>);
+pub(super) struct TestHostRoots(Option<Vec<Vec<String>>>);
 
 #[cfg(test)]
 impl TestHostRoots {
     pub(super) fn set(roots: &[&str]) -> Self {
-        let roots = roots.iter().map(|root| (*root).to_owned()).collect();
+        let roots: Vec<&[&str]> = roots.iter().map(std::slice::from_ref).collect();
+        Self::aliased(&roots)
+    }
+
+    /// Each folder given as the spellings of its names (long and short).
+    pub(super) fn aliased(folders: &[&[&str]]) -> Self {
+        let roots = test_groups(folders);
         Self(TEST_HOST_ROOTS.with(|current| current.replace(Some(roots))))
     }
 }
@@ -1337,7 +1677,7 @@ impl Drop for TestHostRoots {
     }
 }
 
-fn host_roots() -> Vec<String> {
+fn host_roots() -> Vec<Vec<String>> {
     #[cfg(test)]
     if let Some(roots) = TEST_HOST_ROOTS.with(|current| current.borrow().clone()) {
         return roots;
@@ -1354,96 +1694,6 @@ fn path_names(path: &Path) -> Vec<String> {
             .map(|canonical| canonical.to_string_lossy().into_owned()),
     );
     names
-}
-
-/// Every way report text may spell the absolute folder `root`, with `/` separators: as given,
-/// with and without a Windows verbatim prefix (`\\?\`, `\\?\UNC\`), and percent-encoded as in a
-/// file URL (both the minimal and the strict encoding). A relative folder, a drive or share root
-/// and `/` have no spellings.
-fn root_spellings(root: &str) -> Vec<String> {
-    let mut path = String::with_capacity(root.len());
-    for character in root.chars() {
-        let character = if character == '\\' { '/' } else { character };
-        // Keep a leading `//` (a share or verbatim prefix); collapse every other run.
-        if character == '/' && path.len() > 1 && path.ends_with('/') {
-            continue;
-        }
-        path.push(character);
-    }
-    let path = path.trim_end_matches('/');
-    let bare = if path
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/unc/"))
-    {
-        format!("//{}", &path[8..])
-    } else {
-        path.strip_prefix("//?/").unwrap_or(path).to_owned()
-    };
-    let drive = bare.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && bare.get(1..3) == Some(":/");
-    let (prefix, verbatim, folders) = if let Some(share) = bare.strip_prefix("//") {
-        // The server and share name a drive; a folder must follow them.
-        (2, format!("//?/UNC/{share}"), 3)
-    } else if drive {
-        (3, format!("//?/{bare}"), 1)
-    } else if bare.starts_with('/') {
-        (1, String::new(), 1)
-    } else {
-        return Vec::new();
-    };
-    if bare[prefix..]
-        .split('/')
-        .filter(|name| !name.is_empty())
-        .count()
-        < folders
-    {
-        return Vec::new();
-    }
-    let mut spellings = vec![
-        percent_encoded(&bare, |byte| {
-            byte > b' '
-                && byte < 0x7f
-                && !matches!(byte, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
-        }),
-        percent_encoded(&bare, |byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':')
-        }),
-        bare,
-    ];
-    if !verbatim.is_empty() {
-        spellings.push(verbatim);
-    }
-    spellings
-}
-
-fn percent_encoded(path: &str, keep: fn(u8) -> bool) -> String {
-    let mut encoded = String::with_capacity(path.len());
-    for &byte in path.as_bytes() {
-        if keep(byte) {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
-/// The byte end of `spelling` in `text` at byte `at`, or `None` when it does not occur there. The
-/// spelling's leading separators match one each, so in `file:///x` the folder `/x` starts at the
-/// last slash; any later separator takes in a run of separators in the text.
-fn spelling_end(spelling: &[char], text: &str, at: usize) -> Option<usize> {
-    let leading = spelling.iter().take_while(|&&c| c == '/').count();
-    let mut rest = text[at..].char_indices().peekable();
-    for (index, &expected) in spelling.iter().enumerate() {
-        let (_, character) = rest.next()?;
-        if fold(character) != expected {
-            return None;
-        }
-        if expected == '/' && index >= leading {
-            while rest.next_if(|&(_, next)| is_separator(next)).is_some() {}
-        }
-    }
-    Some(at + rest.peek().map_or(text.len() - at, |&(offset, _)| offset))
 }
 
 /// One character as folder matching compares it: lower case, with `\` read as `/`.
@@ -1467,26 +1717,40 @@ fn is_file_name_character(character: char) -> bool {
 }
 
 /// The SDK's request-time restriction on declared retry labels (API 0.1.29), the same rule as
-/// plugin-api `companionPathLike`.
+/// plugin-api `companionPathLike`. It covers every label report redaction could rewrite: a
+/// backslash, `file:`, a percent-encoded separator (`%2F`, `%5C`), or a `/` at the start, after
+/// a percent escape, or after a character other than a letter or digit.
 pub(super) fn path_like(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     // Keep crystallography strings such as P2(1)/c and ordinary numeric fractions.
     text.contains('\\')
         || text.contains("file:")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
         || text.char_indices().any(|(index, ch)| {
             ch == '/'
-                && text[..index].chars().next_back().is_none_or(|previous| {
-                    // Parenthesized screw axes can precede a glide plane or mirror planes.
-                    let screw_axis = previous == ')'
-                        && text[..index - 1]
-                            .rsplit_once('(')
-                            .is_some_and(|(axis, subscript)| {
-                                axis.ends_with(|c: char| c.is_ascii_digit())
-                                    && !subscript.is_empty()
-                                    && subscript.bytes().all(|c| c.is_ascii_digit())
-                            });
-                    !previous.is_alphanumeric() && !screw_axis
-                })
+                && (after_percent_escape(&text[..index])
+                    || text[..index].chars().next_back().is_none_or(|previous| {
+                        // Parenthesized screw axes can precede a glide plane or mirror planes.
+                        let screw_axis = previous == ')'
+                            && text[..index - 1].rsplit_once('(').is_some_and(
+                                |(axis, subscript)| {
+                                    axis.ends_with(|c: char| c.is_ascii_digit())
+                                        && !subscript.is_empty()
+                                        && subscript.bytes().all(|c| c.is_ascii_digit())
+                                },
+                            );
+                        !previous.is_alphanumeric() && !screw_axis
+                    }))
         })
+}
+
+/// Whether `before` ends with a percent escape such as `%3A`.
+fn after_percent_escape(before: &str) -> bool {
+    matches!(
+        before.as_bytes(),
+        [.., b'%', high, low] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit()
+    )
 }
 
 #[cfg(test)]
@@ -1795,32 +2059,167 @@ mod tests {
     }
 
     #[test]
-    fn drive_roots_relative_folders_and_slash_have_no_spellings() {
+    fn relative_folders_drive_relative_paths_and_slash_are_not_folders() {
         for root in [
             "/",
             "",
-            "C:\\",
-            "C:/",
             "C:",
-            r"\\?\C:\",
-            r"\\server\share",
+            "C:x",
             "tmp",
             "./x",
+            r"\\server",
+            r"\\?\UNC\server",
         ] {
-            assert!(root_spellings(root).is_empty(), "{root}");
+            assert!(Root::parse(root).is_none(), "{root}");
         }
-        let roots = RunRoots::local(&["/", "C:\\", r"\\server\share"]);
-        assert!(roots.spellings.is_empty());
+        let roots = RunRoots::local(&["/", "C:", r"\\server"]);
+        assert!(roots.roots.is_empty());
         assert_kept("/x C:\\y \\\\server\\share\\z", &roots);
+        let share = Root::parse(r"\\server\share\Lab Data\").unwrap();
+        assert_eq!(share.start, Start::Share);
+        let text = |chars: &Vec<char>| chars.iter().collect::<String>();
         assert_eq!(
-            root_spellings(r"\\server\share\Lab Data\"),
-            [
-                "//server/share/Lab%20Data",
-                "//server/share/Lab%20Data",
-                "//server/share/Lab Data",
-                "//?/UNC/server/share/Lab Data",
-            ]
+            share.starts.iter().map(text).collect::<Vec<_>>(),
+            ["//server/share", "//?/unc/server/share"]
         );
+        assert_eq!(share.names, [vec!["lab data".chars().collect::<Vec<_>>()]]);
+        for root in [
+            "C:\\",
+            "C:/",
+            r"\\?\C:\",
+            r"\\server\share",
+            r"\\?\UNC\server\share",
+        ] {
+            assert!(Root::parse(root).unwrap().names.is_empty(), "{root}");
+        }
+    }
+
+    #[test]
+    fn drive_and_share_roots_replace_the_paths_under_them() {
+        let _host = TestHostRoots::set(&["D:\\", r"\\server\profiles"]);
+        let roots = RunRoots::default();
+        for (text, expected) in [
+            (r"D:\x\y.cif", r"[local path removed]\x\y.cif"),
+            ("wrote d:/x", "wrote [local path removed]/x"),
+            (r"\\?\D:\x", r"[local path removed]\x"),
+            ("file:///D:/x.cif", "file:///[local path removed]/x.cif"),
+            ("file:///D%3A/x.cif", "file:///[local path removed]/x.cif"),
+            (
+                r"\\server\profiles\alice\x",
+                r"[local path removed]\alice\x",
+            ),
+            ("//SERVER/Profiles/x", "[local path removed]/x"),
+            (r"\\server\profiles", "[local path removed]"),
+            (r"\\?\UNC\server\profiles\x", r"[local path removed]\x"),
+        ] {
+            assert_report_text(text, &roots, expected);
+        }
+        for text in [
+            "Phase D: done",
+            "D:",
+            "XD:/x",
+            "C:/x",
+            r"\\server\profiles-old\x",
+            r"\\server\other\x",
+            "//server/profilesx",
+        ] {
+            assert_kept(text, &roots);
+        }
+    }
+
+    #[test]
+    fn percent_encoded_text_is_matched_as_decoded() {
+        let roots = RunRoots::local(&["/Users/alice", r"C:\Users\Alice B", "/tmp/a%20b"]);
+        for (text, expected) in [
+            (
+                "https://example.org/?input=%2FUsers%2Falice%2Fx.cif",
+                "https://example.org/?input=[local path removed]%2Fx.cif",
+            ),
+            ("%2fusers%2FALICE", "[local path removed]"),
+            ("/Users/al%69ce/x", "[local path removed]/x"),
+            ("%2FUsers/alice%2F", "[local path removed]%2F"),
+            (
+                "file:///C%3A%5CUsers%5CAlice%20B%5Cx.cif",
+                "file:///[local path removed]%5Cx.cif",
+            ),
+            ("file:///c:/users/alice%20b", "file:///[local path removed]"),
+            ("/tmp/a%20b/x", "[local path removed]/x"),
+            ("file:///tmp/a%2520b/x", "file://[local path removed]/x"),
+        ] {
+            assert_report_text(text, &roots, expected);
+        }
+        for text in [
+            "file:///Users/alice%2Dold/x.cif",
+            "/Users/alice%2Eold",
+            "x%2FUsers%2Falice",
+            "%2FUsers%2Falicex",
+            "50%2Fs",
+            "100% /Users",
+            "%E2%2FUsers%2Falice%",
+        ] {
+            assert_kept(text, &roots);
+        }
+    }
+
+    #[test]
+    fn each_folder_name_may_take_its_long_or_short_spelling() {
+        let folders: &[&[&str]] = &[&[
+            r"D:\Lab Data\Run Folder",
+            r"D:\LABDAT~1\RUNFOL~1",
+            r"\\?\D:\Lab Data\Run Folder",
+        ]];
+        let roots = RunRoots::aliased(folders);
+        assert_eq!(roots.roots.len(), 1);
+        for (text, expected) in [
+            (
+                r"D:\LABDAT~1\Run Folder\out.cif",
+                r"[local path removed]\out.cif",
+            ),
+            (
+                r"d:/lab data/runfol~1/out.cif",
+                "[local path removed]/out.cif",
+            ),
+            (r"D:\LABDAT~1\RUNFOL~1", "[local path removed]"),
+            (r"D:\Lab Data\Run Folder", "[local path removed]"),
+            (
+                "file:///D:/Lab%20Data/RUNFOL~1/x",
+                "file:///[local path removed]/x",
+            ),
+        ] {
+            assert_report_text(text, &roots, expected);
+        }
+        for text in [
+            r"D:\LABDAT~1\Other\x",
+            r"D:\Lab Data\RUNFOL~2\x",
+            r"D:\Run Folder\LABDAT~1",
+        ] {
+            assert_kept(text, &roots);
+        }
+        // The same spellings standing in for the temporary folder.
+        let _host = TestHostRoots::aliased(folders);
+        let report = json!({"message": r"saved D:\LABDAT~1\Run Folder\out.cif"}).to_string();
+        let (value, _) = parse_output(report.as_bytes(), None).unwrap();
+        assert_eq!(value["message"], r"saved [local path removed]\out.cif");
+        // Without aliases the spellings stand apart.
+        let separate = RunRoots::local(&[r"D:\Lab Data\Run Folder", r"D:\LABDAT~1\RUNFOL~1"]);
+        assert_kept(r"D:\LABDAT~1\Run Folder\out.cif", &separate);
+    }
+
+    #[test]
+    fn percent_encoded_separators_make_a_label_path_like() {
+        for text in [
+            "%2FUsers",
+            "%2fUsers",
+            "a%5Cb",
+            "a%5cb",
+            "C%3A/Users/alice",
+            "x%41/y",
+        ] {
+            assert!(path_like(text), "{text}");
+        }
+        for text in ["10% yield", "a%2/b", "%2", "P2(1)/c"] {
+            assert!(!path_like(text), "{text}");
+        }
     }
 
     #[test]

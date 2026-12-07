@@ -1,5 +1,5 @@
 {
-  "description": "Path detection shared by the SDK and the native host. labels: the SDK refuses a retry label exactly when pathLike is true (appHandoff.ts companionPathLike), and the host's path_like (runner.rs) gives the same answer, so its retry check refuses the same labels. Each text is a plain label of up to 80 characters.",
+  "description": "Path detection shared by the SDK and the native host. labels: the SDK refuses a retry label exactly when pathLike is true (appHandoff.ts companionPathLike), and the host's path_like (runner.rs) gives the same answer, so its retry check refuses the same labels. A label is path-like when it holds a backslash, file:, or a percent-encoded separator (%2F, %5C, either case), or a / at the start, right after a percent escape, or after a character other than a letter or digit (except after a screw axis such as P2(1)/c). Each text is a plain label of up to 80 characters.",
   "labels": [
     {
       "text": "Saved:/Users/name/x.cif",
@@ -84,6 +84,33 @@
       "text": "Energy (eV)/atom",
       "pathLike": true,
       "note": "a slash after a parenthesis that is not a screw axis"
+    },
+    {
+      "text": "%2FUsers%2Falice",
+      "pathLike": true,
+      "note": "a percent-encoded slash, which host redaction decodes"
+    },
+    {
+      "text": "%2fusers",
+      "pathLike": true
+    },
+    {
+      "text": "Saved:%5CUsers",
+      "pathLike": true,
+      "note": "a percent-encoded backslash"
+    },
+    {
+      "text": "a%5cb",
+      "pathLike": true
+    },
+    {
+      "text": "C%3A/Users/alice",
+      "pathLike": true,
+      "note": "a slash right after a percent escape, here an encoded colon"
+    },
+    {
+      "text": "x%41/y",
+      "pathLike": true
     },
     {
       "text": "P2(a)/c",
@@ -182,12 +209,21 @@
       "note": "a hostRoots folder after a digit"
     },
     {
+      "text": "10% yield",
+      "pathLike": false
+    },
+    {
+      "text": "a%2/b",
+      "pathLike": false,
+      "note": "not a complete percent escape"
+    },
+    {
       "text": "Total energy",
       "pathLike": false
     }
   ],
   "hostRoots": {
-    "description": "Host only (runner.rs). The host replaces a known folder (the user's home folder, the system temporary folder, or one of the run's own folders) with [local path removed] in report values and in stderr returned to the plugin, keeping the text around it, and refuses a report key naming one. A folder counts where it starts the text or follows a character other than a letter or digit, and ends the text or is followed by a separator or a character other than a letter, digit, '-', '_' or '.'. Case and slash direction are ignored. The tests use these roots in place of the real ones; redacted is the text the plugin receives. Any text the SDK accepts as a retry label passes unchanged.",
+    "description": "Host only (runner.rs). The host replaces a known folder (the user's home folder, the system temporary folder, or one of the run's own folders) with [local path removed] in report values and in stderr returned to the plugin, keeping the text around it, and refuses a report key naming one. A folder counts where it starts the text or follows a character other than a letter or digit, and ends the text or is followed by a separator or a character other than a letter, digit, '-', '_' or '.'. Case and slash direction are ignored, a run of separators reads as one, and percent-encoded text is read as decoded with the encoded text replaced, so %2FUsers%2Falice%2Fx keeps %2Fx. The tests use these roots in place of the real ones; redacted is the text the plugin receives. Any text the SDK accepts as a retry label passes unchanged.",
     "roots": [
       "/Users/alice",
       "C:\\Users\\alice",
@@ -290,6 +326,26 @@
         "redacted": "[local path removed]/run/out.cif"
       },
       {
+        "text": "https://example.org/?input=%2FUsers%2Falice%2Fx.cif",
+        "redacted": "https://example.org/?input=[local path removed]%2Fx.cif"
+      },
+      {
+        "text": "%2fusers%2FALICE",
+        "redacted": "[local path removed]"
+      },
+      {
+        "text": "/Users/al%69ce/x",
+        "redacted": "[local path removed]/x"
+      },
+      {
+        "text": "file:///C%3A/Users/Alice%20B/x.cif",
+        "redacted": "file:///[local path removed]/x.cif"
+      },
+      {
+        "text": "C%3A%5CUsers%5Calice%5Cx",
+        "redacted": "[local path removed]%5Cx"
+      },
+      {
         "text": "https://example.org/?next=/dashboard",
         "redacted": "https://example.org/?next=/dashboard"
       },
@@ -308,6 +364,14 @@
       {
         "text": "/Users/alice-old/x",
         "redacted": "/Users/alice-old/x"
+      },
+      {
+        "text": "file:///Users/alice%2Dold/x.cif",
+        "redacted": "file:///Users/alice%2Dold/x.cif"
+      },
+      {
+        "text": "%2FUsers%2Falice%2Eold",
+        "redacted": "%2FUsers%2Falice%2Eold"
       },
       {
         "text": "/Users/alice.bak/x",
